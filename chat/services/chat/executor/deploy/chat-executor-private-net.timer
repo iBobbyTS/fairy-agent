@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep the VMM executor network attached after DSM changes
+
+[Timer]
+OnBootSec=5s
+OnUnitActiveSec=20s
+AccuracySec=2s
+Unit=chat-executor-private-net.service
+
+[Install]
+WantedBy=timers.target

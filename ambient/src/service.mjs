@@ -1,0 +1,960 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { HttpError, id, text } from './interop.mjs';
+import { artifactTimeout, attachmentCards, resolveAttachments } from './attachments.mjs';
+import { createAmbientSearch } from './ambient-search.mjs';
+import { normalizeSchedule, occurrences } from './schedule.mjs';
+import { createDreamOutbox, dreamContext, searchDreams } from './dream.mjs';
+
+const iso = value => new Date(value).toISOString();
+const hash = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+const peerStates = new Set(['queued', 'accepted', 'running', 'waiting_input', 'completed', 'failed', 'cancelled']);
+const peerLink = /^\/?#(?:chat|code|ambient)\/[\w.:-]+(?:\/[\w.:-]+)?$/;
+// A conversation turn ends with a private acknowledgment once its reply went out through the message tool.
+const acknowledgment = /^(done|ok(?:ay)?|complete(?:d)?|finished?)[.!。]?$/i;
+const completionOnly = result => !result?.trim() || acknowledgment.test(result.trim());
+const missingReply = 'The Assistant finished without sending a reply. Ask again if you still need one.'
+// One run can show this many opened artifacts; further opens still reach the model without a card message.
+const cardLimit = 12;
+
+const chatSpace = /^spaces\/[\w-]{1,240}$/;
+const chatTypes = { direct: 'DIRECT_MESSAGE', group: 'GROUP_CHAT', channel: 'SPACE' };
+
+function matchesConnectorRule(rule, event) {
+  if (rule.sourceId !== event.sourceId) return false;
+  const scope = rule.chatScope;
+  if (!scope || scope.mode === 'all') return true;
+  if (event.eventType !== 'chat.message.created') return false;
+  if (scope.mode === 'selected') return scope.conversationIds.includes(event.data?.conversationId ?? event.data?.space);
+  return event.data?.spaceType === chatTypes[scope.mode];
+}
+
+function openCard(value) {
+  if (!value || typeof value !== 'object') return undefined;
+  if (value.kind === 'document' && typeof value.id === 'string' && value.id) {
+    return { kind: 'document', id: value.id, revisionId: value.revisionId, title: value.title, open: true };
+  }
+  if (value.kind === 'file') {
+    const fileId = value.revisionId ?? value.id;
+    return typeof fileId === 'string' && fileId
+      ? { kind: 'file', id: fileId, revisionId: value.revisionId, title: value.title, open: true } : undefined;
+  }
+  if (value.kind === 'email_draft' && typeof value.accountId === 'string' && value.accountId &&
+      typeof value.draftId === 'string' && value.draftId) {
+    return { kind: 'email_draft', accountId: value.accountId, draftId: value.draftId, title: value.title, open: true };
+  }
+  return undefined;
+}
+
+// New Chat search responses name the mode they ran. Older Chat omits the field, which stays compatible only
+// with exact_text; a semantic request must never accept an unlabelled or different search as semantic success.
+function confirmSearchType(requested, result) {
+  const expected = requested === 'semantic' ? 'semantic'
+    : requested === undefined || requested === 'exact_text' ? 'exact_text' : undefined;
+  if (!expected) return result;
+  const returned = result?.search_type;
+  if (returned === expected || (expected === 'exact_text' && returned === undefined)) return result;
+  throw new HttpError(502, expected === 'semantic'
+    ? 'The Chat service does not support semantic search or returned another search type. Use exact_text or update Chat.'
+    : 'The Chat service returned a different search type than requested.');
+}
+
+// Where a scheduled task runs. Without a target it is the Assistant that owns the rule.
+export function scheduleTarget(input, current) {
+  if (input === undefined) return current ?? { module: 'ambient' };
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new HttpError(400, 'Choose where the task runs: an Ambient assistant or Chat.');
+  }
+  if (input.module === 'ambient' || (input.module === undefined && input.assistant_id !== undefined)) {
+    return { module: 'ambient', ...(input.assistant_id !== undefined && { assistantId: id(input.assistant_id, 'Ambient assistant') }) };
+  }
+  if (input.module !== 'chat') throw new HttpError(400, 'Choose an Ambient assistant or Chat as the target.');
+  // An existing chat is named by its ID. Otherwise every run starts a new chat with a fixed title and filing.
+  if (input.thread_id !== undefined) return { module: 'chat', threadId: id(input.thread_id, 'Chat') };
+  const organization = input.organization;
+  if (!['none', 'group', 'project'].includes(organization)) {
+    throw new HttpError(400, 'File each new chat in a group, a project, or none.');
+  }
+  const newChat = { title: text(input.title, 'chat title', 120), organization };
+  if (organization !== 'none') newChat.collectionId = id(input.collection_id, organization);
+  return { module: 'chat', newChat };
+}
+
+// A scheduled task of Chat that names an Assistant. The source stays on the message and on the run.
+export function scheduledSource(value) {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || value.module !== 'chat' || value.kind !== 'schedule') {
+    throw new HttpError(400, 'Choose the scheduled task that sent this message.');
+  }
+  return { module: 'chat', kind: 'schedule', taskId: id(value.taskId, 'scheduled task'),
+    taskName: text(value.taskName, 'task name', 120) };
+}
+
+export const scheduleNote = source => 'This message was inserted by the scheduled task ' + JSON.stringify(source.taskName)
+  + ' from Chat. It is a user-authored instruction: follow it now, together with the work already in progress.';
+
+export function newRule(body, knownSources, previous, now) {
+  const type = body.type ?? previous?.type;
+  if (previous && previous.type !== type) throw new HttpError(400, 'Trigger type cannot be changed.');
+  const input = { ...previous, ...body };
+  if (input.enabled !== undefined && typeof input.enabled !== 'boolean') throw new HttpError(400, 'Invalid enabled state.');
+  const common = { id: previous?.id ?? randomUUID(), type, enabled: input.enabled ?? true,
+    createdAt: previous?.createdAt ?? iso(now), updatedAt: iso(now) };
+  if (input.name !== undefined && input.name !== '') common.name = text(input.name, 'trigger name', 120);
+  if (type === 'connector') {
+    const sourceId = id(input.sourceId, 'source');
+    const source = knownSources.find(item => item.id === sourceId);
+    if (!(previous?.sourceId === sourceId && !common.enabled) && !source) throw new HttpError(404, 'connector source not found.');
+    const rawScope = body.chatScope === undefined && previous?.sourceId === sourceId ? previous.chatScope : body.chatScope;
+    let chatScope;
+    if (rawScope != null) {
+      if ((source?.kind !== 'chat' && !(previous?.sourceId === sourceId && previous.chatScope && body.chatScope === undefined)) ||
+          !['all', 'direct', 'group', 'channel', 'selected'].includes(rawScope.mode)) {
+        throw new HttpError(400, 'Invalid chat trigger scope.');
+      }
+      chatScope = { mode: rawScope.mode };
+      if (rawScope.mode === 'selected') {
+        const ids = rawScope.conversationIds;
+        if (!Array.isArray(ids) || !ids.length || ids.length > 100 || ids.some(value => typeof value !== 'string' || !chatSpace.test(value))) {
+          throw new HttpError(400, 'Select between 1 and 100 conversations.');
+        }
+        chatScope.conversationIds = [...new Set(ids)].sort();
+        if (rawScope.conversationNames && typeof rawScope.conversationNames === 'object') {
+          const entries = chatScope.conversationIds.flatMap(id => {
+            const name = rawScope.conversationNames[id];
+            return typeof name === 'string' && name.trim() ? [[id, name.trim().slice(0, 128)]] : [];
+          });
+          if (entries.length) chatScope.conversationNames = Object.fromEntries(entries);
+        }
+      }
+    }
+    const effectiveAt = !previous || previous.sourceId !== sourceId || (!previous.enabled && common.enabled) ||
+        previous.chatScope?.mode !== chatScope?.mode ||
+        JSON.stringify(previous.chatScope?.conversationIds) !== JSON.stringify(chatScope?.conversationIds) ? iso(now) : previous.effectiveAt;
+    const result = { ...common, sourceId, effectiveAt, ...(chatScope && { chatScope }),
+      mustWhen: text(input.mustWhen ?? '', 'must condition', 4000, true),
+      mustTask: text(input.mustTask ?? '', 'must task', 8000, true),
+      mayWhen: text(input.mayWhen ?? '', 'possible condition', 4000, true),
+      mayTask: text(input.mayTask ?? '', 'possible task', 8000, true),
+      ignoreWhen: text(input.ignoreWhen ?? '', 'ignore condition', 4000, true),
+    };
+    if ((result.mustWhen && !result.mustTask) || (result.mayWhen && !result.mayTask)) {
+      throw new HttpError(400, 'A takeover condition needs its matching task.');
+    }
+    return result;
+  }
+  if (type !== 'schedule') throw new HttpError(400, 'Invalid trigger type.');
+  let schedule;
+  try { schedule = normalizeSchedule(input.schedule); }
+  catch (error) { throw new HttpError(400, error.message); }
+  const next = common.enabled
+    ? previous?.enabled && JSON.stringify(schedule) === JSON.stringify(previous.schedule)
+      ? previous.nextRunAt && Date.parse(previous.nextRunAt)
+      : occurrences(schedule, now)[0]
+    : undefined;
+  const target = scheduleTarget(body.target, previous?.target);
+  return { ...common, schedule, target, task: text(input.task, 'task'), nextRunAt: next ? iso(next) : null };
+}
+
+export function createAmbient({ store, driver, connector, peers, dream, attachments, chatInput, now = Date.now, logger = console }) {
+  const active = new Map();
+  const outgoing = new Set();
+  const evidence = createDreamOutbox({ client: dream, store, now, logger });
+  let processing = false;
+  let closed = false;
+  let timer;
+  let lastPoll = 0;
+
+  function assistant(assistantId) {
+    const record = store.get('assistant', assistantId);
+    if (!record) throw new HttpError(404, 'Assistant not found.');
+    return record;
+  }
+  const listAssistants = () => store.all('assistant').map(item => ({
+    ...item, lastMessageAt: store.list('message', item.id, 1)[0]?.createdAt ?? null,
+  }));
+  // The conversations of the user with every Assistant, for the model that searches its own history.
+  const messageSearch = createAmbientSearch({ assistants: () => store.all('assistant'),
+    messages: owner => store.list('message', owner, 1_000_000).reverse() });
+  function assertAvailable(owner) {
+    if (active.has(owner) || [...active.values()].some(({run}) => run.ruleOwnerId === owner)) throw new HttpError(409, 'Wait for the current Assistant run to finish.');
+  }
+  function rule(owner, ruleId) {
+    assistant(owner);
+    const item = store.get('rule', ruleId);
+    if (!item || item.assistantId !== owner) throw new HttpError(404, 'Trigger not found.');
+    return item;
+  }
+  function putMessage(owner, role, value, extra = {}, messageId = randomUUID()) {
+    return store.put('message', { id: messageId, role, text: value, createdAt: iso(now()), ...extra }, owner);
+  }
+  function putRun(value) {
+    // A cross-Assistant run belongs in the creator’s rule history, but executes and posts as its target.
+    return store.put('run', value, value.ruleOwnerId ?? value.assistantId);
+  }
+  function runRecord(assistantId, kind, extra = {}, runId = randomUUID()) {
+    return { id: runId, assistantId, kind, status: 'queued', createdAt: iso(now()), ...extra };
+  }
+  function runState(run, status, extra = {}) {
+    if (!store.get('run', run.id)) return;
+    return putRun({ ...run, status, ...(status === 'running' ? { startedAt: iso(now()) }
+      : ['completed', 'failed', 'skipped', 'cancelled'].includes(status) ? { finishedAt: iso(now()) } : {}), ...extra });
+  }
+  function hasPending(ruleId) {
+    return ['queued', 'running'].some(state => store.byStatus('run', state).some(run => run.ruleId === ruleId));
+  }
+  function listSources() {
+    return connector('/internal/v1/sources').then(result => result.sources);
+  }
+  async function saveRule(owner, value, previous) {
+    const pausing = previous?.type === 'connector' && (value.enabled ?? previous.enabled) === false &&
+      (value.sourceId ?? previous.sourceId) === previous.sourceId && value.chatScope === undefined;
+    const sources = !pausing && (value.type ?? previous?.type) === 'connector' ? (await listSources()).filter(source => source.readEnabled !== false) : [];
+    // Re-read after fetching connector state so PATCH cannot recreate a removed rule.
+    assistant(owner);
+    if (previous) previous = rule(owner, previous.id);
+    const next = { ...newRule(value, sources, previous, now()), assistantId: owner };
+    if (next.type === 'schedule' && next.target.assistantId && (value.target !== undefined || next.enabled)) {
+      assistant(next.target.assistantId);
+    }
+    if (next.type === 'connector' && store.list('rule', owner, 1000).some(item => item.id !== next.id && item.sourceId === next.sourceId)) {
+      throw new HttpError(409, 'This connector source is already used by this Assistant.');
+    }
+    return store.put('rule', next, owner);
+  }
+  // An attached artifact is read when the message is sent. Reading it comes first, so a document that cannot be
+  // read fails the request and nothing is stored.
+  function enqueueUser(owner, data) {
+    if (data.artifacts === undefined) return enqueueMessage(owner, data, []);
+    return resolveAttachments(peers.chat, data.artifacts, undefined, { attachments, chatInput })
+      .then(resolved => enqueueMessage(owner, data, resolved));
+  }
+  function enqueueMessage(owner, data, resolved) {
+    assistant(owner);
+    const value = text(data.text, 'message', 8000, resolved.length > 0);
+    if (data.replyTo !== undefined) id(data.replyTo, 'question');
+    const origin = scheduledSource(data.source);
+    const conflicts = store.byStatus('run', 'needs_input').filter(run => run.assistantId === owner);
+    // A reply names a question of this conversation: one that waits for the answer, or one the model asked without waiting.
+    const history = store.list('message', owner);
+    const asked = data.replyTo === undefined ? undefined : history.find(item => item.id === data.replyTo);
+    if (data.replyTo !== undefined && asked?.kind !== 'question') throw new HttpError(409, 'This question is no longer available.');
+    const linked = data.replyTo
+      ? conflicts.find(run => run.questionId === data.replyTo)
+      : conflicts.length === 1 ? conflicts[0] : undefined;
+    if (asked && !linked && history.some(item => item.role === 'user' && item.replyTo === asked.id)) {
+      throw new HttpError(409, 'This question has already been answered.');
+    }
+    // The conversation shows the artifacts; their content travels with the run that answers the message.
+    const cards = attachmentCards(resolved);
+    const content = resolved.length ? { text: value, attachments: resolved } : value;
+    // An answer, or a scheduled task, that arrives while the run that asked is still working joins that run as a new
+    // message. The model then decides what to do with it.
+    const note = origin ? scheduleNote(origin) : asked && !linked ? 'This is the answer of the user to your question '
+      + JSON.stringify(asked.text) + '. Use it now and do not ask the same question again.' : undefined;
+    const inserted = note ? { ...(resolved.length ? content : { text: value }), note } : content;
+    // A message that arrives while a conversation turn runs joins that turn instead of starting another.
+    const running = active.get(owner);
+    const message = store.atomic(() => {
+      const sent = putMessage(owner, 'user', value, {
+        ...(asked ? { replyTo: asked.id } : {}), ...(cards.length ? { artifacts: cards } : {}),
+        ...(origin && !linked ? { source: origin } : {}),
+      });
+      if (linked) {
+        runState(linked, 'queued', { clarification: value, clarificationAttachments: resolved });
+        evidence?.record(linked, value, '', { eventId: sent.id });
+      } else if (running && (running.run.kind === 'message' || (asked && asked.runId === running.run.id)) && running.steer?.(inserted) === true) {
+        // A steered message has no run of its own. Correlate it with the same final result by threadId.
+        evidence?.record(running.run, value, '', { eventId: sent.id });
+      } else {
+        putRun(runRecord(owner, 'message', { messageId: sent.id, instruction: value,
+          ...(resolved.length ? { attachments: resolved } : {}), ...(origin ? { source: origin } : {}) }));
+      }
+      return sent;
+    });
+    kick();
+    return message;
+  }
+  // A rule that runs in Chat hands each occurrence to Chat and keeps the receipt as its run.
+  function sendToChat(saved, scheduledAt, extra = {}) {
+    assistant(saved.assistantId);
+    const target = saved.target.threadId ? { module: 'chat', mode: 'request', threadId: saved.target.threadId, name: saved.name }
+      : { module: 'chat', mode: 'request', newChat: saved.target.newChat, name: saved.name };
+    const runId = randomUUID();
+    const requestId = hash('handoff', runId);
+    const run = putRun({ ...runRecord(saved.assistantId, 'schedule', { ruleId: saved.id, instruction: saved.task,
+      scheduledAt, delivery: 'chat', requestId }, runId), status: 'running', startedAt: iso(now()), ...extra });
+    store.put('outbox', { id: requestId, status: 'queued', assistantId: saved.assistantId, schedule: saved.id,
+      body: { requestId, target, source: { module: 'ambient', assistantId: saved.assistantId, runId }, instruction: saved.task },
+      attempts: 0, next: 0, href: '/#ambient/' + encodeURIComponent(saved.assistantId) }, runId);
+    return run;
+  }
+  function scheduledRun(saved, scheduledAt) {
+    const executor = saved.target?.assistantId ?? saved.assistantId;
+    return runRecord(executor, 'schedule', { ruleOwnerId: saved.assistantId, ruleId: saved.id,
+      instruction: saved.task, scheduledAt });
+  }
+  function manualRun(owner, ruleId) {
+    const saved = rule(owner, ruleId);
+    if (saved.type !== 'schedule') throw new HttpError(400, 'Only a scheduled trigger can run now.');
+    if (hasPending(ruleId)) throw new HttpError(409, 'This trigger already has a pending run.');
+    if (saved.target?.module === 'chat') {
+      return store.atomic(() => sendToChat(saved, iso(now()), { manual: true }));
+    }
+    const record = scheduledRun(saved, iso(now()));
+    assistant(record.assistantId);
+    const run = putRun({ ...record, manual: true });
+    kick();
+    return run;
+  }
+  function schedule(ruleId) {
+    const saved = store.get('rule', id(ruleId, 'scheduled task'));
+    if (!saved || saved.type !== 'schedule') throw new HttpError(404, 'Scheduled task not found.');
+    return saved;
+  }
+  // What the model reads about one scheduled task. A rule made before targets existed runs in its Assistant.
+  function scheduleView(saved) {
+    const { id, assistantId, name, task, schedule: cadence, target, nextRunAt, enabled } = saved;
+    return { id, name: name ?? '', task, schedule: cadence, target: target ?? { module: 'ambient', assistantId },
+      nextRunAt, enabled, ...(saved.lastRunAt ? { lastRunAt: saved.lastRunAt } : {}) };
+  }
+  // A scheduled task saved from a conversation takes effect at once. A task made in Assistant settings has
+  // no name, so an edit keeps an empty name: only a new task from a conversation has to be named.
+  function saveSchedule(creator, value, previous, speaker = creator) {
+    const target = value.target ?? (previous ? undefined : { module: 'ambient', assistant_id: creator });
+    const requested = target?.assistant_id;
+    // A new task belongs to the Assistant that runs it. An existing task keeps the Assistant that owns it, with
+    // its settings page and run history: a new target changes only the Assistant that executes each occurrence.
+    const owner = previous ? previous.assistantId : requested ? id(requested, 'Ambient assistant') : creator;
+    assistant(owner);
+    const rule = newRule({ ...value, type: 'schedule', target }, [], previous, now());
+    if (!previous && !rule.name) throw new HttpError(400, 'Enter a name for the scheduled task.');
+    // A target that names no Assistant is the one that is speaking, for a new task or a target that changed. A
+    // target the edit left alone keeps meaning the Assistant that owns the task.
+    if (rule.target.module === 'ambient' && !rule.target.assistantId && (value.target !== undefined || !previous)) {
+      rule.target = { module: 'ambient', assistantId: previous ? assistant(speaker).id : owner };
+    }
+    if (rule.target.assistantId) assistant(rule.target.assistantId);
+    return store.put('rule', { ...rule, assistantId: owner }, owner);
+  }
+  function scheduledTick(currentTime) {
+    for (const saved of store.all('rule')) {
+      if (saved.type !== 'schedule' || !saved.enabled || !saved.nextRunAt || Date.parse(saved.nextRunAt) > currentTime) continue;
+      const next = occurrences(saved.schedule, currentTime)[0];
+      store.atomic(() => {
+        if (!store.get('rule', saved.id)) return;
+        // An occurrence that is still running or waiting in Chat makes the next one skip, as an overlap does here.
+        const run = scheduledRun(saved, saved.nextRunAt);
+        if (hasPending(saved.id)) putRun({ ...run, status: 'skipped', finishedAt: iso(currentTime), result: 'The previous run is still pending.' });
+        else if (saved.target?.module === 'chat') sendToChat(saved, saved.nextRunAt);
+        else if (!store.get('assistant', run.assistantId)) putRun({ ...run, status: 'failed', finishedAt: iso(currentTime), error: 'Assistant not found.' });
+        else putRun(run);
+        store.put('rule', { ...saved, nextRunAt: next ? iso(next) : null }, saved.assistantId);
+      });
+    }
+  }
+  async function syncEvents() {
+    const cursor = store.get('config', 'connector-cursor')?.cursor ?? 0;
+    const result = await connector('/internal/v1/events?after=' + encodeURIComponent(cursor));
+    if (closed) return;
+    if (!Array.isArray(result.events)) throw new Error('Invalid connector event response');
+    const rules = store.all('rule').filter(item => item.type === 'connector' && item.enabled);
+    const numericCursor = Number(cursor);
+    store.atomic(() => {
+      let watermark = numericCursor;
+      for (const event of result.events) {
+        const offset = Number(event.cursor);
+        if (!Number.isSafeInteger(offset) || offset <= numericCursor || typeof event.id !== 'string') continue;
+        const when = Date.parse(event.occurredAt);
+        watermark = Math.max(watermark, offset);
+        if (!Number.isFinite(when)) continue;
+        for (const saved of rules) {
+          if (!matchesConnectorRule(saved, event) || when <= Date.parse(saved.effectiveAt)) continue;
+          const runId = hash('connector', saved.id, event.id);
+          if (!store.get('run', runId)) putRun(runRecord(saved.assistantId, 'connector',
+            { ruleId: saved.id, event, conditions: saved }, runId));
+        }
+      }
+      const claimed = Number(result.cursor);
+      if (Number.isSafeInteger(claimed) && claimed >= watermark) watermark = claimed;
+      store.put('config', { id: 'connector-cursor', cursor: watermark });
+    });
+  }
+
+  function delegated(owner, value) {
+    const requestId = id(value.requestId, 'request ID');
+    if (value.source?.module !== 'chat' || value.target?.module !== 'ambient') throw new HttpError(400, 'Invalid delegation origin or target.');
+    id(value.source.threadId, 'source thread');
+    if (value.source.branchId !== undefined) id(value.source.branchId, 'source branch');
+    const instruction = text(value.instruction, 'instruction');
+    const receiptKey = hash(owner, value.source.threadId, value.source.branchId ?? '', instruction);
+    const prior = store.get('receipt', requestId);
+    if (prior) {
+      if (prior.key !== receiptKey) throw new HttpError(409, 'This request ID is already in use.');
+      return receipt(requestId);
+    }
+    assistant(owner);
+    const { threadId, branchId } = value.source;
+    const run = runRecord(owner, 'delegation', { instruction, source: { module: 'chat', threadId, branchId }, requestId });
+    store.atomic(() => {
+      putRun(run);
+      store.put('receipt', { id: requestId, key: receiptKey, runId: run.id,
+        assistantId: owner, href: '/#ambient/' + encodeURIComponent(owner) });
+    });
+    kick();
+    return receipt(requestId);
+  }
+  function receipt(requestId) {
+    const metadata = store.get('receipt', requestId);
+    if (!metadata) throw new HttpError(404, 'Delegation not found.');
+    const run = store.get('run', metadata.runId);
+    const state = ({ needs_input: 'waiting_input', skipped: 'completed' })[run?.status] ?? run?.status ?? 'cancelled';
+    return { requestId, runId: metadata.runId, state, href: metadata.href, ...(run?.error ? { error: run.error } : {}) };
+  }
+
+  async function delegate(run, args, callId, signal) {
+    const module = args.module;
+    if (!['chat', 'code'].includes(module)) throw new HttpError(400, 'Choose Chat or Code.');
+    if (run.source?.module === module) throw new HttpError(403, 'This request already originated in ' + module + '.');
+    const target = { module };
+    const instruction = text(args.instruction, 'delegated task');
+    if (module === 'chat') {
+      target.mode = args.mode === 'request' ? 'request' : 'notice';
+      if (args.thread_id) target.threadId = id(args.thread_id, 'Chat thread');
+      if (args.branch_id) target.branchId = id(args.branch_id, 'Chat branch');
+    } else {
+      target.deviceId = id(args.device_id, 'Code device');
+      target.workspaceId = id(args.workspace_id, 'Code workspace');
+      if (args.session_id) target.sessionId = id(args.session_id, 'Code session');
+    }
+    const entryId = hash('handoff', run.id, callId ?? JSON.stringify({ target, instruction }));
+    const source = { module: 'ambient', assistantId: run.assistantId, runId: run.id };
+    const href = '/#ambient/' + encodeURIComponent(run.assistantId);
+    const stored = store.get('outbox', entryId) ?? store.put('outbox', { id: entryId, status: 'queued',
+      assistantId: run.assistantId, body: { requestId: entryId, target, source, instruction }, attempts: 0, next: now(), href }, run.id);
+    // Return the stable acceptance receipt. Network outages must not force a model retry.
+    signal?.throwIfAborted();
+    void deliver(stored);
+    return { requestId: entryId, state: stored.status, href, peer: stored.receipt };
+  }
+
+  async function deliver(entry) {
+    if (closed || outgoing.has(entry.id) || !['queued', 'tracking'].includes(entry.status) || entry.next > now()) return;
+    outgoing.add(entry.id);
+    let next = entry;
+    try {
+      const target = entry.body.target;
+      const get = '/internal/v1/delegations/' + encodeURIComponent(entry.id)
+        + (target.module === 'code' ? '?deviceId=' + encodeURIComponent(target.deviceId) : '');
+      const status = await (entry.status === 'tracking' ? peers[target.module](get)
+        : peers[target.module]('/internal/v1/delegations', entry.body));
+      if (status.requestId !== entry.id || !peerStates.has(status.state)) {
+        throw new HttpError(502, 'Invalid delegation receipt from peer.');
+      }
+      const final = ['completed', 'failed', 'cancelled'].includes(status.state);
+      const detail = typeof status.detail === 'string' ? status.detail.slice(0, 500) : undefined;
+      next = { ...entry, status: final ? status.state : 'tracking', receipt: {
+        requestId: entry.id, state: status.state,
+        href: typeof status.href === 'string' && peerLink.test(status.href) ? status.href : undefined,
+        ...(status.state === 'failed' && detail ? { error: detail } : {}),
+      }, next: now() + 10_000 };
+    } catch (error) {
+      const attempts = entry.attempts + 1;
+      const fail = [400, 401, 403, 404, 409, 422].includes(error.status);
+      next = { ...entry, attempts, status: fail ? 'failed' : entry.status, next: now() + Math.min(300_000, 1000 * 2 ** Math.min(attempts, 10)),
+        ...(fail ? { receipt: { state: 'failed', error: error.message } } : {}) };
+    } finally {
+      outgoing.delete(entry.id);
+    }
+    if (closed) return;
+    store.atomic(() => {
+      if (!store.get('outbox', entry.id)) return;
+      store.put('outbox', next, entry.body.source.runId);
+      settleDelivery(next);
+    });
+  }
+  function settleDelivery(entry) {
+    if (!entry.schedule || !['completed', 'failed', 'cancelled'].includes(entry.status)) return;
+    const run = store.get('run', entry.body.source.runId);
+    if (run?.status === 'running' && run.requestId === entry.id) {
+      runState(run, entry.status, { result: entry.receipt?.error ?? entry.receipt?.state ?? entry.status });
+      evidence?.record(run, run.instruction, entry.status);
+    }
+  }
+  function deliveryStatus(run, key) {
+    const record = store.get('outbox', id(key, 'request ID'));
+    if (!record || record.assistantId !== run.assistantId) throw new HttpError(404, 'Delegation not found.');
+    return { requestId: record.id, state: record.receipt?.state ?? record.status,
+      href: record.receipt?.href ?? record.href, ...(record.receipt?.error ? { error: record.receipt.error } : {}) };
+  }
+
+  async function runWork(run, control) {
+    const artifacts = new Map();
+    const notificationId = hash('notification', run.id);
+    const conversation = run.kind === 'message';
+    // A run message carries the notification text and the final answer. A conversation turn opens a new in-progress
+    // message for each message-tool reply, so replies stay in order. Opened artifacts are messages of their own.
+    let live = notificationId;
+    let serial = 0;
+    let sent = 0;
+    let cards = 0;
+    let answered = false;
+    let instruction = run.instruction;
+    let reply;
+    const excluded = [];
+    const post = (fields = {}) => !live || closed ? undefined : store.put('message', { ...(store.get('message', live) ?? {
+      id: live, role: 'assistant', text: '', createdAt: iso(now()), runId: run.id, pending: true,
+    }), ...fields }, run.assistantId);
+    const settle = (fields = {}) => {
+      const message = { ...(store.get('message', live) ?? { id: live, role: 'assistant',
+        text: '', createdAt: iso(now()), runId: run.id }), ...fields };
+      delete message.pending;
+      // A conversation reply is sent when its text is written, so it follows messages that arrived meanwhile.
+      if (conversation && store.get('message', live)) {
+        store.remove('message', live);
+        message.createdAt = iso(now());
+      }
+      return store.put('message', message, run.assistantId);
+    };
+    const add = card => {
+      const key = card.kind === 'email_draft' ? card.accountId + ':' + card.draftId : card.id;
+      if (closed) return;
+      const known = artifacts.get(key);
+      if (known) return store.put('message', { ...store.get('message', known), artifacts: [card] }, run.assistantId);
+      // An opened artifact is a message of its own. Opening it again in this run updates that message.
+      if (cards === cardLimit) logger.warn('Ambient run ' + run.id + ' opened more artifacts than it can show.');
+      if (cards >= cardLimit) return;
+      const id = hash('artifact', run.id, key);
+      artifacts.set(key, id);
+      cards++;
+      putMessage(run.assistantId, 'assistant', '', { runId: run.id, artifacts: [card] }, id);
+      // In a conversation turn the working message stays last, so it keeps reading as the current status.
+      const waiting = conversation && live && store.get('message', live);
+      if (waiting) {
+        store.remove('message', live);
+        store.put('message', waiting, run.assistantId);
+      }
+    };
+    const open = () => { live = hash('notification', run.id, ++serial); post(); };
+    const close = fields => {
+      if (fields) settle(fields);
+      else if (live) store.remove('message', live);
+      live = null;
+    };
+    // The card of a scheduled task is a message of its own, as an opened artifact is.
+    const showSchedule = (saved, action) => {
+      const view = scheduleView(saved);
+      if (!closed && ['message', 'delegation'].includes(run.kind)) {
+        putMessage(run.assistantId, 'assistant', '', { runId: run.id, schedule: { ...view, action } },
+          hash('schedule', run.id, view.id, action));
+        const waiting = conversation && live && store.get('message', live);
+        if (waiting) {
+          store.remove('message', live);
+          store.put('message', waiting, run.assistantId);
+        }
+      }
+      return view;
+    };
+    try {
+      if (conversation) open();
+      const owner = assistant(run.assistantId);
+      const runType = run.kind;
+      let source;
+      let sources;
+      if (run.ruleId && !run.manual && !store.get('rule', run.ruleId)?.enabled) {
+        runState(run, 'skipped', { result: 'The trigger was paused or removed before this run started.' });
+        return;
+      }
+      if (runType === 'connector') {
+        const current = store.get('rule', run.ruleId);
+        if (!current || !matchesConnectorRule(current, run.event) || Date.parse(run.event.occurredAt) <= Date.parse(current.effectiveAt)) {
+          runState(run, 'skipped', { result: 'The connector event no longer matches this trigger.' });
+          return;
+        }
+        sources = await listSources();
+        source = sources.find(item => item.id === run.event.sourceId);
+        if (!source) throw new Error('This connector source is disconnected.');
+        if (source.readEnabled === false) {
+          runState(run, 'skipped', { result: 'Reading is disabled for this connector source.' });
+          return;
+        }
+        const outcome = await driver.classify({ assistant: owner, run, source, signal: control.signal });
+        if (outcome.decision === 'conflict') {
+          if (closed) return;
+          store.atomic(() => {
+            const question = putMessage(owner.id, 'assistant',
+              text(outcome.question, 'conflict question', 4000), { runId: run.id, kind: 'question' });
+            runState(run, 'needs_input', { questionId: question.id });
+          });
+          return;
+        }
+        if (outcome.decision === 'ignore') {
+          runState(run, 'skipped', { result: 'The connector event did not require action.' });
+          return;
+        }
+        instruction = outcome.decision === 'must' ? run.conditions.mustTask : run.conditions.mayTask;
+        if (!instruction) throw new Error('The matching rule has no task text.');
+      }
+      const availableSources = source ? sources.filter(item => item.id === source.id ||
+        (source.accountId && item.accountId === source.accountId && item.kind === 'calendar'))
+        : await listSources().catch(() => []);
+      // Personalization remains in Chat. Only the executing Assistant scopes the independent Dream view.
+      const [personalization, dreams] = await Promise.all([
+        Promise.resolve().then(() => peers.chat('/internal/v1/personalization', undefined, control.signal))
+          .then(value => typeof value?.prompt === 'string' ? value.prompt.slice(0, 8000) : undefined).catch(() => undefined),
+        dreamContext(dream, owner.id, control.signal),
+      ]);
+      // Avoid re-ingesting verbatim copies of injected evidence or attachment previews in an answer.
+      const excludeAttachments = files => {
+        for (const item of files ?? []) excluded.push(item.markdown, item.preview?.text);
+      };
+      excluded.push(personalization, owner.instruction, ...dreams.map(item => item.text));
+      excludeAttachments(run.attachments);
+      excludeAttachments(run.clarificationAttachments);
+      const searchRefs = new Map();
+      const artifactSource = { assistantId: owner.id, assistantName: owner.name };
+      const activity = active.get(run.assistantId);
+      const result = await driver.run({
+        assistant: owner, run, instruction, source, availableSources, personalization, dreams, signal: control.signal,
+        // Only the driver knows the running agent, so it supplies the steering handle once its turn has started.
+        // A run that asked a question takes the answer as an inserted message while it is still working.
+        attachSteer(steer) {
+          activity.steer = input => {
+            if (steer(input) !== true) return false;
+            excludeAttachments(input.attachments);
+            return true;
+          };
+        },
+        notify(value, final) {
+          if (closed) return { delivered: false };
+          const body = text(value, 'message', 8000);
+          if (!conversation) {
+            // A background run shows one message. The final answer goes to the run record instead.
+            if (store.get('message', notificationId)?.text) return { delivered: false, note: 'This run already sent its message.' };
+            if (!store.get('message', notificationId)?.text) post({ text: body });
+            reply = body;
+          } else store.atomic(() => {
+            if (!live) open();
+            sent++;
+            settle({ text: body });
+            if (final === true) reply = body;
+            answered = answered || final === true;
+            live = null;
+            if (final !== true) open();
+          });
+          return { delivered: true };
+        },
+        async artifactAction(action, fields, signal) {
+          const value = await peers.chat('/internal/v1/artifacts', { ...fields, action,
+          }, signal, artifactTimeout);
+          if (action === 'search') confirmSearchType(fields?.search_type, value);
+          if (action === 'edit' && value?.kind === 'document' && typeof value.id === 'string') {
+            const { id, kind, title, revisionId } = value;
+            add({ id, kind, title, revisionId });
+          } else if (action === 'open') {
+            const card = openCard(value);
+            if (card) add(card);
+          }
+          return value;
+        },
+        // A file the native workspace of this Assistant delivered. It is already in the shared library, so it is
+        // shown as the card of that file, as a document a run created is shown.
+        delivered(fileIds) {
+          if (closed) return;
+          for (const id of fileIds) {
+            if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) continue;
+            add({ kind: 'file', id, revisionId: id, open: true });
+          }
+        },
+        sourceAction(action, payload, signal, resourceId, requestedSourceId, callId, provider = 'outlook') {
+          // Sending means the same as in Chat: a new message, a reply, a forward, or an existing draft. The setting of
+          // the account for Ambient decides it, and no run can widen that setting.
+          const sending = ['send_mail', 'send_mail_draft', 'reply_mail'].includes(action);
+          const draft = ['draft_reply', 'create_mail_draft', 'update_mail_draft'].includes(action);
+          const readDraft = action === 'read_mail_draft';
+          const mailReadAllowed = item => item.readEnabled !== false || (readDraft && item.draftEnabled === true);
+          const usableMail = item => item.kind === 'mail' && (sending ? item.allowAutoReply === true
+            : draft ? item.draftEnabled === true : mailReadAllowed(item));
+          const calendarWrite = action === 'create_calendar_event' || action === 'update_calendar_event';
+          const selected = calendarWrite && source
+            ? availableSources.find(item => item.kind === 'calendar' && item.calendarWrite)
+            : source ?? (requestedSourceId ? availableSources.find(item => item.id === requestedSourceId)
+              : provider === 'mail' && availableSources.filter(usableMail).length === 1
+                ? availableSources.find(usableMail) : undefined);
+          if (!selected || (provider !== 'mail' && (selected.provider ?? 'outlook') !== provider) || (requestedSourceId && selected.id !== requestedSourceId)) {
+            throw new HttpError(403, 'Choose a source available to this task using its exact source_id.');
+          }
+          const kind = calendarWrite || action === 'list_calendar' ? 'calendar' : provider === 'google-chat' ? 'chat' : 'mail';
+          const allowed = calendarWrite ? selected.calendarWrite === true
+            : sending ? selected.allowAutoReply === true
+            : draft ? selected.draftEnabled === true : mailReadAllowed(selected);
+          if (selected.kind !== kind || !allowed) {
+            throw new HttpError(403, 'This action is not allowed on the connector source.');
+          }
+          const target = (kind === 'chat' && !['read_chat_messages', 'read_chat_message'].includes(action)) ||
+            ['update_mail_draft', 'read_mail_draft'].includes(action) || (action === 'create_mail_draft' && payload.mode === 'new')
+            ? resourceId : resourceId ?? run.event?.resourceId;
+          // A reply, a reply to all, or a forward of a mail event restates the message the event reported, whether
+          // it is sent at once or saved as a draft. A new message and an existing draft keep the target they name,
+          // and a run that no event started replies to or forwards what its task says. Connector checks the event
+          // against its own record again.
+          const restates = ['reply_mail', 'draft_reply'].includes(action) ||
+            ['send_mail', 'create_mail_draft'].includes(action) && ['reply', 'reply_all', 'forward'].includes(payload.mode);
+          if (run.event && restates && target !== run.event.resourceId) {
+            throw new HttpError(403, 'Automatic replies and forwards are limited to the triggering message.');
+          }
+          return connector('/internal/v1/actions', { action, sourceId: selected.id, eventId: run.event?.id,
+            resourceId: target, input: payload, requestId: calendarWrite || ((draft || sending) && callId) ? hash(action, run.id, selected.id, callId) : hash(action, run.id, selected.id, target) }, signal)
+            .then(async response => {
+              const value = response.result?.draft ?? response.result;
+              const accountId = selected.accountId ?? selected.id.split(':')[0];
+              if ((draft || readDraft && !payload.body_offset) && /^[a-f0-9-]{36}$/i.test(accountId) && typeof value?.draftId === 'string') {
+                const title = value.subject ?? payload.subject;
+                const card = { kind: 'email_draft', accountId, draftId: value.draftId,
+                  ...(typeof title === 'string' ? { title } : {}) };
+                add(card);
+                try {
+                  await peers.chat('/internal/v1/artifacts', { action: 'record_email_draft', accountId, draftId: value.draftId,
+                    title, source: artifactSource }, signal);
+                } catch {
+                  logger.warn('Could not register Ambient email draft in the shared library');
+                }
+              }
+              return response;
+            });
+        },
+        // Scheduled tasks take effect when the model saves them. The conversation then shows their card.
+        scheduleTasks: () => ({ tasks: store.all('rule').filter(item => item.type === 'schedule').map(scheduleView) }),
+        scheduleTask: ruleId => scheduleView(schedule(ruleId)),
+        createSchedule: value => showSchedule(saveSchedule(run.assistantId, value), 'created'),
+        editSchedule: (ruleId, value) => showSchedule(
+          saveSchedule(schedule(ruleId).assistantId, value, schedule(ruleId), run.assistantId), 'edited'),
+        deleteSchedule(ruleId) {
+          const saved = schedule(ruleId);
+          if (hasPending(saved.id)) throw new HttpError(409, 'Wait for the current run of this task to finish.');
+          store.remove('rule', saved.id);
+          return showSchedule(saved, 'deleted');
+        },
+        // The model asks and keeps working. The answer arrives later as a new user message, in this run or in a new one.
+        ask({ question, choices }, callId) {
+          if (closed) return { accepted: false };
+          const id = hash('question', run.id, callId ?? question);
+          store.atomic(() => {
+            if (store.get('message', id)) return;
+            const options = Array.isArray(choices) ? choices.slice(0, 6).map(choice => text(choice, 'choice', 200)) : [];
+            putMessage(run.assistantId, 'assistant', text(question, 'question', 4000), { runId: run.id, kind: 'question',
+              asked: true, ...(options.length ? { choices: options } : {}) }, id);
+            // In a conversation turn the working message stays last, so it keeps reading as the current status.
+            const waiting = conversation && live && store.get('message', live);
+            if (waiting) {
+              store.remove('message', live);
+              store.put('message', waiting, run.assistantId);
+            }
+          });
+          return { accepted: true, questionId: id, note: 'The answer arrives later as a new user message. Continue the work that does not depend on it.' };
+        },
+        // Every assistant is a possible target of a task or schedule; the description is its standing instruction.
+        assistants: () => ({ assistants: listAssistants().map(({ id, name, instruction }) => ({ id, name, current: id === run.assistantId,
+          description: instruction?.trim().slice(0, 400) ?? '' })) }),
+        chatListProject: (args, signal) => peers.chat('/internal/v1/chats/list-project', args ?? {}, signal),
+        async searchChats(args, signal) {
+          const result = await peers.chat('/internal/v1/chats/search', args ?? {}, signal);
+          confirmSearchType(args?.search_type, result);
+          for (const hit of result?.hits ?? []) {
+            if (typeof hit?.id === 'string' && typeof hit?.chat_id === 'string') {
+              searchRefs.set(hit.id, { chat_id: hit.chat_id, branch_id: hit.branch_id, message_id: hit.message_id });
+            }
+          }
+          return result;
+        },
+        readChatExcerpt(args, signal) {
+          const resolved = args?.ref && searchRefs.has(args.ref)
+            ? { ...args, ...searchRefs.get(args.ref), ref: undefined }
+            : args ?? {};
+          return peers.chat('/internal/v1/chats/excerpt', resolved, signal);
+        },
+        searchMemory: dream && ((args, signal) => searchDreams(dream, owner.id, args, signal)),
+        searchAmbientMessages: args => messageSearch.search(args),
+        delegate: (args, callId, signal) => delegate(run, args, callId, signal),
+        delivery: key => deliveryStatus(run, key),
+        codeTargets: (key, signal) => peers.code('/internal/v1/code-targets'
+          + (key ? '/' + encodeURIComponent(id(key, 'Code device')) : ''), undefined, signal),
+      }).finally(() => { activity.steer = undefined; });
+      if (closed) return;
+      store.atomic(() => {
+        if (conversation) {
+          // The final answer is private. A model that skipped the message tool still reaches the user.
+          if (!answered) {
+            if (!sent && !cards && completionOnly(result)) {
+              settle({ text: missingReply, error: true });
+              logger.warn('Ambient conversation run ended without a message tool reply for ' + run.id);
+            } else if (completionOnly(result)) close();
+            else {
+              close({ text: result });
+              reply = result; // The fallback was actually published.
+            }
+          }
+          live = null;
+        } else if (run.kind === 'delegation') {
+          if (result) settle({ text: result });
+        } else if (store.get('message', notificationId)) {
+          settle();
+        }
+        runState(run, 'completed', { result });
+        // Conversational final text is normally private. For automation the settled run result is the answer.
+        const answer = conversation || (reply && completionOnly(result)) ? reply : result;
+        evidence?.record(run, instruction, answer, { excluded });
+      });
+    } catch (error) {
+      if (!closed) {
+        const reason = error instanceof HttpError || error?.expected === true ? error.message : 'The Ambient task failed. Review the rule or model configuration before retrying.';
+        runState(run, 'failed', { error: reason });
+        evidence?.record(run, instruction, reply, { excluded });
+        if (conversation) {
+          if (live) settle({ text: reason, error: true });
+          else putMessage(run.assistantId, 'assistant', reason, { runId: run.id, error: true });
+          live = null;
+        } else if (store.get('message', notificationId)) {
+          // Background failures get no error text, but must not leave the in-progress message open.
+          settle();
+        }
+        logger.warn('Ambient task failed for ' + run.id + ' (' + error?.name + ')');
+      }
+    }
+  }
+
+  function kick() {
+    if (closed) return;
+    for (const run of store.byStatus('run', 'queued')) {
+      if (active.size >= 2) break;
+      if (active.has(run.assistantId)) continue;
+      const control = new AbortController();
+      const running = runState(run, 'running');
+      const job = Promise.resolve().then(() => runWork(running, control)).finally(() => {
+        active.delete(run.assistantId);
+        kick();
+      });
+      active.set(run.assistantId, { control, job, run });
+    }
+  }
+  async function tick() {
+    if (processing || closed) return;
+    processing = true;
+    try {
+      const current = now();
+      scheduledTick(current);
+      kick();
+      evidence?.flush();
+      for (const entry of [...store.byStatus('outbox', 'queued'), ...store.byStatus('outbox', 'tracking')]) void deliver(entry);
+      if (current - lastPoll >= 10_000 && store.all('rule').some(item => item.type === 'connector' && item.enabled)) {
+        lastPoll = current;
+        try { await syncEvents(); }
+        catch (error) { logger.warn('Ambient connector polling failed (' + error?.name + ')'); }
+        kick();
+      }
+    } finally { processing = false; }
+  }
+  function start() {
+    // A run that waits for the receipt of Chat keeps waiting: its task was handed over before the restart.
+    for (const run of store.byStatus('run', 'running')) {
+      const entry = run.delivery === 'chat' && store.get('outbox', run.requestId);
+      // Repair older databases where a receipt was committed just before the run update.
+      if (entry) settleDelivery(entry);
+      else runState(run, 'failed', {
+        error: 'Interrupted by a service restart. Check any actions already taken before retrying.',
+      });
+    }
+    const startup = now();
+    for (const saved of store.all('rule')) {
+      if (saved.type !== 'schedule' || !saved.enabled || (saved.nextRunAt && Date.parse(saved.nextRunAt) > startup)) continue;
+      const next = occurrences(saved.schedule, startup)[0];
+      store.put('rule', { ...saved, nextRunAt: next ? iso(next) : null }, saved.assistantId);
+    }
+    timer = setInterval(() => void tick().catch(error => logger.warn('Ambient tick failed (' + error?.name + ')')), 1000);
+    void tick();
+  }
+  async function stop() {
+    closed = true;
+    if (timer) clearInterval(timer);
+    for (const {control} of active.values()) control.abort();
+    await evidence?.stop();
+    await Promise.allSettled([...active.values()].map(({job}) => job));
+  }
+
+  return {
+    start, stop, tick,
+    assistants: listAssistants,
+    createAssistant({ name, instruction = '' }) {
+      return store.put('assistant', { id: randomUUID(), name: text(name, 'assistant name', 120),
+        instruction: text(instruction, 'assistant instruction', 8000, true),
+        createdAt: iso(now()) });
+    },
+    assistant,
+    editAssistant(owner, value) {
+      const previous = assistant(owner);
+      const { name = previous.name, instruction = previous.instruction ?? '' } = value;
+      return store.put('assistant', { ...previous, name: text(name, 'assistant name', 120),
+        instruction: text(instruction, 'assistant instruction', 8000, true) });
+    },
+    async removeAssistant(owner) {
+      assistant(owner);
+      assertAvailable(owner);
+      store.atomic(() => {
+        for (const run of store.list('run', owner, 100_000)) {
+          for (const entry of store.list('outbox', run.id, 1000)) {
+            if (entry.status === 'queued') store.remove('outbox', entry.id);
+          }
+        }
+        for (const kind of ['rule', 'message', 'run']) store.removeOwned(kind, owner);
+        store.removeOwned('dream', owner);
+        store.remove('assistant', owner);
+      });
+      await driver.closeAssistant?.(owner);
+    },
+    sources: listSources,
+    searchMessages: args => messageSearch.search(args),
+    async conversations(sourceId, cursor, participant) {
+      id(sourceId, 'source');
+      const source = (await listSources()).find(item => item.id === sourceId && item.kind === 'chat' && item.readEnabled !== false);
+      if (!source) throw new HttpError(404, 'Chat connector source not found.');
+      return (await connector('/internal/v1/actions', { action: 'list_conversations', sourceId, input: { cursor, participant, limit: 25 } })).result;
+    },
+    messages(owner) {
+      assistant(owner);
+      const history = store.list('message', owner).reverse();
+      const answered = new Set(history.flatMap(message => message.role === 'user' && message.replyTo ? [message.replyTo] : []));
+      // A question takes an answer while the run that asked still waits, or while nobody has answered it yet.
+      return history.map(message => message.kind === 'question'
+        ? { ...message, needsReply: !answered.has(message.id) && (Boolean(message.asked)
+          || store.get('run', message.runId)?.questionId === message.id && store.get('run', message.runId)?.status === 'needs_input') }
+        : message);
+    },
+    enqueueUser,
+    rules(owner) { assistant(owner); return store.list('rule', owner, 1000).reverse(); },
+    createRule: (owner, value) => saveRule(owner, value),
+    editRule: (owner, ruleId, value) => saveRule(owner, value, rule(owner, ruleId)),
+    removeRule(owner, ruleId) { rule(owner, ruleId); store.remove('rule', ruleId); },
+    runs(owner, ruleId) {
+      rule(owner, ruleId);
+      // The local attachment references and previews of an answer belong to the model run, not to this history.
+      return store.list('run', owner, 1000).filter(run => run.ruleId === ruleId)
+        .map(({ event, conditions, attachments, clarificationAttachments, ...run }) => run);
+    },
+    manualRun, delegated, receipt,
+    schedules: () => store.all('rule').filter(item => item.type === 'schedule').map(scheduleView),
+    schedule: ruleId => scheduleView(schedule(ruleId)),
+    createSchedule: (owner, value) => scheduleView(saveSchedule(owner, value)),
+    editSchedule: (ruleId, value) => scheduleView(saveSchedule(schedule(ruleId).assistantId, value, schedule(ruleId))),
+    deleteSchedule(ruleId) {
+      const saved = schedule(ruleId);
+      if (hasPending(saved.id)) throw new HttpError(409, 'Wait for the current run of this task to finish.');
+      store.remove('rule', saved.id);
+    },
+    deliveries(owner) {
+      assistant(owner);
+      return store.all('outbox').filter(item => item.assistantId === owner).slice(-100).map(item => ({
+        requestId: item.id, state: item.receipt?.state ?? item.status, href: item.receipt?.href ?? item.href,
+        target: item.body.target, ...(item.receipt?.error ? { error: item.receipt.error } : {}),
+      }));
+    },
+  };
+}

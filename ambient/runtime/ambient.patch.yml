@@ -1,0 +1,92 @@
+- id: plugin-manager
+  disabled: true
+- id: tool-plugin-manager
+  disabled: true
+- id: hmr
+  disabled: true
+- id: tool-registry-ptc
+  disabled: true
+- id: ptc-runtime
+  disabled: true
+- id: workflow-ptc
+  disabled: true
+- id: tool-workflow
+  disabled: true
+- id: tool-bash
+  disabled: true
+- id: tool-pwsh
+  disabled: true
+- id: tool-fs
+  disabled: true
+- id: tool-fs-search
+  disabled: true
+- id: web
+  config:
+    searchProvider: deepseek-search-api
+    fetchProvider: deepseek-fetch-api
+- id: web-deepseek-api
+  config:
+    searchApiKeyEnv: DEEPSEEK_API_KEY
+    fetchApiKeyEnv: DEEPSEEK_API_KEY
+    sendOriginalQuestion: false
+- id: web-fetch-http
+  disabled: true
+- id: tool-web
+  config:
+    search: true
+    fetch: true
+    fetchTimeoutMs: 20000
+    fetchMaxOutputChars: 24000
+    searchMaxQueries: 2
+    searchMaxResults: 6
+    searchTimeoutMs: 15000
+- id: tool-skill
+  disabled: true
+- id: tool-jobs
+  disabled: true
+- id: tool-subagent
+  disabled: true
+- id: tool-subagent-fork
+  disabled: true
+- id: tool-subagent-control
+  disabled: true
+- id: tool-todo
+  disabled: true
+- id: tool-goal
+  disabled: true
+- id: plan-mode
+  disabled: true
+- id: agent-instructions
+  disabled: true
+- id: skill-filesystem
+  disabled: true
+- id: session-telemetry-otel
+  disabled: true
+- id: session-title-llm
+  disabled: true
+- id: llm-deepseek-account
+  disabled: true
+# Keep the base Ambient fallback route; the model assignment is read from the projection.
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: deepseek-flash
+- id: llm-openai-codex
+  name: dsh-codex
+  config:
+    credentialFile: /run/fairy-models/codex-auth.json
+    credentialRefresh: external
+    searchPolicy: external
+    useCodexSearch: true
+    searchMode: live
+    shareImagegenWithOtherModels: true
+    imagegenOutput: attachment
+- id: openai-codex-tui
+  disabled: true
+- id: system-prompt
+  config:
+    includeHarnessIdentity: false
+    includeRuntimeContext: false
+- insert:
+    - id: fairy-ambient-application
+      name: /app/src/plugin.mjs

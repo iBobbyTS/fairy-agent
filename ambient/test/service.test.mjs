@@ -1,0 +1,2148 @@
+import assert from 'node:assert/strict';
+import {mkdtempSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { Readable } from 'node:stream';
+import { HttpError } from '../src/interop.mjs';
+import { createHttpHandler } from '../src/http.mjs';
+import { createAmbient, scheduleNote } from '../src/service.mjs';
+import { buildRunInstruction, createDshDriver } from '../src/dsh.mjs';
+import { createStore } from '../src/store.mjs';
+
+const timeStart = Date.parse('2026-12-02T09:00Z');
+function fixture(driver, events = [], peers = { code() {}, chat() {} },
+  sources = [{id: 'outlook-main:mail', kind: 'mail', allowAutoReply: false}], logger = { warn() {} }, extra = {}) {
+  let current = timeStart;
+  const store = createStore(':memory:');
+  const calls = [];
+  const service = createAmbient({
+    store, driver, now: () => current, logger, ...extra,
+    async connector(path, body) {
+      calls.push({ path, body });
+      if (path === '/internal/v1/sources') return {sources};
+      if (path.startsWith('/internal/v1/events?')) {
+        const cursor = Number(path.split('=')[1]);
+        const selected = events.filter(event => event.cursor > cursor);
+        return {events: selected, cursor: selected.at(-1)?.cursor ?? cursor};
+      }
+      return {result: 'ok'};
+    },
+    peers,
+  });
+  return { service, store, calls, advance(ms) { current += ms; }, async close() { await service.stop(); store.close(); } };
+}
+
+// A small in-memory attachment store with the surface of ctx.attachments that Ambient uses, for the service tests.
+function attachmentStore(limits = {}) {
+  let serial = 0;
+  const files = [];
+  const images = [];
+  return {
+    files, images,
+    imageLimits: { maxImageBytes: 50 * 1024 * 1024, maxImagesPerMessage: 20, maxMessageImageBytes: 200 * 1024 * 1024, ...limits },
+    async saveFileStream({ name, data }) {
+      const chunks = [];
+      for await (const chunk of data) chunks.push(Buffer.from(chunk));
+      const bytes = Buffer.concat(chunks);
+      const ref = { attachmentId: 'sha256:' + String(++serial).padStart(64, '0'), name, bytes: bytes.length };
+      files.push({ ref, bytes });
+      return ref;
+    },
+    readFileStream(ref) {
+      const found = files.find(item => item.ref === ref);
+      return (async function* () { if (!found) throw new Error('No attachment.'); yield found.bytes; })();
+    },
+    async saveImage({ mediaType, data, name }) {
+      const ref = { attachmentId: 'sha256:' + String(++serial).padStart(64, 'x'), mediaType,
+        bytes: data.length, width: 1, height: 1, name };
+      images.push({ ref, data: Buffer.from(data) });
+      return ref;
+    },
+    isAttachmentError() { return false; },
+  };
+}
+
+function chatInputOf(bytes) {
+  return async (_revisionId, _signal) => new Response(Buffer.from(bytes), { status: 200,
+    headers: { 'content-length': String(Buffer.byteLength(bytes)) } });
+}
+
+test('standing instructions are scoped to one Assistant and can be edited or cleared', async t => {
+  const seen = [];
+  const testRun = fixture({async run({assistant, instruction}) {
+    seen.push([assistant.id, assistant.instruction, instruction]);
+    return 'Done';
+  }});
+  t.after(() => testRun.close());
+  const {service} = testRun;
+  const work = service.createAssistant({name: 'Work', instruction: '  Use project names.\nReply in Chinese.  '});
+  const school = service.createAssistant({name: 'School'});
+  assert.equal(service.editAssistant(work.id, {name: 'Projects'}).instruction, 'Use project names.\nReply in Chinese.');
+  assert.equal(service.editAssistant(school.id, {instruction: 'Cite the syllabus.'}).name, 'School');
+  service.enqueueUser(work.id, {text: 'Summarize'});
+  service.enqueueUser(school.id, {text: 'Summarize'});
+  await setImmediate();
+  assert.deepEqual(new Map(seen.map(([id, standing, task]) => [id, [standing, task]])), new Map([
+    [work.id, ['Use project names.\nReply in Chinese.', 'Summarize']],
+    [school.id, ['Cite the syllabus.', 'Summarize']],
+  ]));
+  assert.equal(service.editAssistant(work.id, {instruction: ''}).instruction, '');
+  assert.throws(() => service.editAssistant(work.id, {instruction: null}), {status: 400});
+});
+
+test('Ambient searches the shared catalog and shows the card of a document it edited', async t => {
+  const calls = [];
+  const delivered = { id: 'document-1', kind: 'document', title: 'Report', revisionId: 'revision-1' };
+  const fixtureRun = fixture({
+    async run(turn) {
+      const result = await turn.artifactAction('search', { query: 'project file', content: true }, turn.signal);
+      assert.deepEqual(result.items, [{ title: 'project file.pdf', kind: 'file' }]);
+      await turn.artifactAction('edit', { id: 'document-1', old_string: 'the source', new_string: 'the sources', baseRevisionId: 'revision-1' }, turn.signal);
+      return 'Report is ready.';
+    },
+  }, [], {
+    async chat(path, request) {
+      if (path === '/internal/v1/personalization') return;
+      calls.push([path, request]);
+      return request.action === 'search' ? { items: [{ title: 'project file.pdf', kind: 'file' }] } : delivered;
+    },
+  });
+  t.after(() => fixtureRun.close());
+  const assistant = fixtureRun.service.createAssistant({ name: 'Work' });
+  fixtureRun.service.enqueueUser(assistant.id, { text: 'Write a report' });
+  await setImmediate();
+  assert.deepEqual(calls, [
+    ['/internal/v1/artifacts', { action: 'search', query: 'project file', content: true }],
+    ['/internal/v1/artifacts', { action: 'edit', id: 'document-1', old_string: 'the source', new_string: 'the sources', baseRevisionId: 'revision-1' }],
+  ]);
+  assert.deepEqual(fixtureRun.service.messages(assistant.id).flatMap(message => message.artifacts ?? []), [delivered]);
+});
+
+test('old mail is skipped, sources fan out, and conflicts await a conversation reply', async t => {
+  const seen = [];
+  const fixtureRun = fixture({
+    async classify({run, assistant}) {
+      if (assistant.name === 'Work' && !run.clarification) return {decision: 'conflict', question: 'Work rule or ignore?'};
+      return {decision: 'must'};
+    },
+    async run(turn) {
+      seen.push([turn.assistant.name, turn.run.event.id, turn.instruction]);
+      return 'background only';
+    },
+  }, [
+    {cursor: 1, id: 'old', sourceId: 'outlook-main:mail', occurredAt: '2026-12-02T08:59Z'},
+    {cursor: 2, id: 'new', sourceId: 'outlook-main:mail', occurredAt: '2026-12-02T09:01Z'},
+  ]);
+  t.after(() => fixtureRun.close());
+  const { service } = fixtureRun;
+  const work = service.createAssistant({name: 'Work'});
+  const school = service.createAssistant({name: 'School'});
+  const rule = {type: 'connector', sourceId: 'outlook-main:mail', mustWhen: 'Needs a response', mustTask: 'Summarize'};
+  const workRule = await service.createRule(work.id, rule);
+  await assert.rejects(service.createRule(work.id, rule), error => error.status === 409);
+  await service.createRule(school.id, rule);
+  fixtureRun.advance(120_000);
+  await service.tick();
+  await setImmediate();
+  assert.deepEqual(seen, [['School', 'new', 'Summarize']]);
+  assert.equal(service.messages(school.id).length, 0);
+  const question = service.messages(work.id)[0];
+  assert.equal(service.assistants().find(item => item.id === school.id).lastMessageAt, null);
+  assert.equal(service.assistants().find(item => item.id === work.id).lastMessageAt, question.createdAt);
+  assert.equal(question.kind, 'question');
+  assert.equal(question.needsReply, true);
+  service.enqueueUser(work.id, {text: 'Continue with Work', replyTo: question.id});
+  await setImmediate();
+  assert.deepEqual(seen[1], ['Work', 'new', 'Summarize']);
+  assert.equal(service.runs(work.id, workRule.id)[0].status, 'completed');
+  assert.equal(service.messages(work.id)[0].needsReply, false);
+  fixtureRun.advance(30_000);
+  await service.tick();
+  assert.equal(seen.length, 2);
+});
+
+test('a manual run retains cadence and overlapping scheduled runs are skipped', async t => {
+  let finish;
+  const fixtureRun = fixture({run: () => new Promise(resolve => { finish = resolve; })});
+  t.after(() => fixtureRun.close());
+  const { service } = fixtureRun;
+  const owner = service.createAssistant({name: 'Work'});
+  const rule = await service.createRule(owner.id, {type: 'schedule', task: 'Daily work',
+    schedule: {unit: 'minute', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC'}});
+  service.manualRun(owner.id, rule.id);
+  await setImmediate();
+  fixtureRun.advance(60_000);
+  await service.tick();
+  assert.equal(service.runs(owner.id, rule.id)[0].status, 'skipped');
+  assert.equal(service.rules(owner.id)[0].nextRunAt, '2026-12-02T09:02:00.000Z');
+  finish('done');
+  await setImmediate();
+  assert.equal(service.runs(owner.id, rule.id)[1].status, 'completed');
+});
+
+test('delegation has a stable receipt and only runs once', async t => {
+  let count = 0;
+  const fixtureRun = fixture({ async run() { count++; return 'Completed'; } });
+  t.after(() => fixtureRun.close());
+  const { service } = fixtureRun;
+  const owner = service.createAssistant({name: 'Work'});
+  const payload = {requestId: 'chat-1', source: {module: 'chat', threadId: 'thread-1'},
+    target: {module: 'ambient', assistantId: owner.id}, instruction: 'Review some text'};
+  const receipt = service.delegated(owner.id, payload);
+  assert.equal(service.delegated(owner.id, payload).runId, receipt.runId);
+  assert.throws(() => service.delegated(owner.id, {...payload, instruction: 'changed'}), error => error.status === 409);
+  await setImmediate();
+  assert.equal(count, 1);
+  assert.equal(service.receipt('chat-1').state, 'completed');
+  assert.equal(service.messages(owner.id)[0].text, 'Completed');
+});
+
+test('Ambient sends a Chat notice and retries an unavailable Code device with the same request ID', async t => {
+  const submissions = [];
+  const receiptReads = [];
+  let retried = false;
+  const remote = module => async (path, body) => {
+
+    if (path === '/internal/v1/personalization') return;
+    if (!body) {
+      receiptReads.push({ module, path });
+      const requestId = path.split('/').at(-1).split('?')[0];
+      return { requestId, state: 'completed', href: '#' + module + '/target' };
+    }
+    submissions.push({ module, body });
+    if (module === 'code' && !retried) {
+      retried = true;
+      throw new HttpError(503, 'Device is temporarily unavailable.');
+    }
+    return { requestId: body.requestId, state: 'accepted', href: '#' + module + '/target' };
+  };
+  const fixtureRun = fixture({
+    async run({ delegate }) {
+      await delegate({ module: 'chat', thread_id: 'thread-3', instruction: 'Report results' }, 'notice');
+      await delegate({ module: 'code', device_id: 'pc', workspace_id: 'workspace-3', instruction: 'Review results' }, 'code');
+      return 'Queued';
+    },
+  }, [], { chat: remote('chat'), code: remote('code') });
+  t.after(() => fixtureRun.close());
+  const { service } = fixtureRun;
+  const owner = service.createAssistant({name: 'Work'});
+  service.enqueueUser(owner.id, {text: 'Notify Chat and delegate to Code'});
+  await setImmediate();
+  const chat = submissions.find(item => item.module === 'chat');
+  assert.deepEqual(chat.body.target, { module: 'chat', mode: 'notice', threadId: 'thread-3' });
+  assert.equal(chat.body.source.assistantId, owner.id);
+  assert.equal(service.deliveries(owner.id).find(item => item.target.module === 'code').state, 'queued');
+  fixtureRun.advance(3_000);
+  await service.tick();
+  await setImmediate();
+  const code = submissions.filter(item => item.module === 'code');
+  assert.equal(code.length, 2);
+  assert.deepEqual(code[0].body, code[1].body);
+  fixtureRun.advance(11_000);
+  await service.tick();
+  await setImmediate();
+  assert.equal(receiptReads.length, 2);
+  assert.ok(receiptReads.find(item => item.module === 'code').path.endsWith('?deviceId=pc'));
+  assert.ok(service.deliveries(owner.id).every(item => item.state === 'completed'));
+});
+
+test('Google messages trigger the matching Assistant with provider-bound actions', async t => {
+  const providers = [
+    { id: 'google-mail:mail', provider: 'gmail', kind: 'mail', draftEnabled: false, allowAutoReply: false },
+    { id: 'google-chat:chat', provider: 'google-chat', kind: 'chat' },
+  ];
+  const events = providers.map((source, index) => ({
+    id: 'event-' + index, cursor: index + 1, sourceId: source.id, resourceId: 'message-' + index,
+    occurredAt: '2026-12-02T09:01Z',
+  }));
+  const seen = [];
+  const run = fixture({
+    async classify() { return { decision: 'must' }; },
+    async run(turn) {
+      const provider = turn.source.provider;
+      const action = provider === 'gmail' ? 'read_mail' : 'read_chat_message';
+      assert.throws(() => turn.sourceAction(action, {}, undefined), { status: 403 });
+      if (provider === 'gmail') {
+        assert.throws(() => turn.sourceAction('draft_reply', {}, undefined, undefined, undefined, undefined, provider), { status: 403 });
+      }
+      await turn.sourceAction(action, {}, undefined, undefined, undefined, undefined, provider);
+      seen.push([provider, turn.run.event.resourceId]);
+      return 'Handled';
+    },
+  }, events, undefined, providers);
+  t.after(() => run.close());
+  for (const source of providers) {
+    const assistant = run.service.createAssistant({ name: source.provider });
+    await run.service.createRule(assistant.id, { type: 'connector', sourceId: source.id, mustWhen: 'Any new message', mustTask: 'Read it' });
+  }
+  run.advance(120_000);
+  await run.service.tick();
+  await setImmediate();
+  assert.deepEqual(seen.sort(), [['gmail', 'message-0'], ['google-chat', 'message-1']]);
+  assert.deepEqual(run.calls.filter(item => item.path.endsWith('/actions')).map(item => item.body.action).sort(),
+    ['read_chat_message', 'read_mail']);
+});
+
+test('shared mail tools use the trigger mailbox and respect the Ambient read permission', async t => {
+  const actions = ['list_recent_mail', 'search_mail', 'read_mails', 'read_mail_thread', 'read_mail_attachment'];
+  const gmail = { id: 'gmail:mail', kind: 'mail', provider: 'gmail', readEnabled: true };
+  const outlook = { id: 'outlook:mail', kind: 'mail', provider: 'outlook', readEnabled: true };
+  const f = fixture({
+    async classify() { return { decision: 'must' }; },
+    async run(turn) {
+      for (const action of actions) {
+        await assert.rejects(async () => turn.sourceAction(action, {}, null, undefined, outlook.id, undefined, 'mail'), { status: 403 });
+        await turn.sourceAction(action, { thread_id: 'thread' }, null, undefined, undefined, undefined, 'mail');
+      }
+    },
+  }, [{ cursor: 1, id: 'event', resourceId: 'message', sourceId: gmail.id, occurredAt: '2026-12-02T09:01Z' }], undefined, [gmail, outlook]);
+  t.after(() => f.close());
+  const assistant = f.service.createAssistant({ name: 'Mail assistant' });
+  const rule = await f.service.createRule(assistant.id, { type: 'connector', sourceId: gmail.id, mustWhen: 'An email arrived', mustTask: 'Read mail' });
+  f.advance(120_000);
+  await f.service.tick();
+  await setImmediate();
+  const calls = f.calls.filter(call => call.path === '/internal/v1/actions');
+  assert.deepEqual(calls.map(call => call.body.action), actions);
+  assert.ok(calls.every(call => call.body.sourceId === gmail.id && call.body.resourceId === 'message'));
+  assert.equal(f.service.runs(assistant.id, rule.id)[0].status, 'completed');
+});
+
+test('Ambient saves and edits drafts without mail read access, and sends mail only when the account setting allows it', async t => {
+  const source = { id: 'gmail:mail', kind: 'mail', provider: 'gmail', readEnabled: false, draftEnabled: true, allowAutoReply: true };
+  let completed = false;
+  const f = fixture({ async run(turn) {
+    const act = (action, fields, target, callId) => turn.sourceAction(action, fields, null, target, undefined, callId, 'mail');
+    await act('create_mail_draft', { mode: 'new' }, undefined, 'first');
+    await act('create_mail_draft', { mode: 'new' }, undefined, 'second');
+    await act('update_mail_draft', { text: 'Updated' }, 'draft-id', 'edit');
+    // Sending is one permission with the range of Chat: a saved draft, a new message, a reply, or a forward.
+    await act('send_mail_draft', {}, 'draft-id', 'send');
+    await act('send_mail', { mode: 'forward', to: ['team@example.test'] }, 'mail-id', 'forward');
+    await act('send_mail', { mode: 'new', to: ['a@example.test'], text: 'Hello' }, undefined, 'new');
+    // Reading the mailbox stays a permission of its own.
+    await assert.rejects(async () => act('read_mails', {}, 'mail-id', 'read'), { status: 403 });
+    completed = true;
+  } }, [], undefined, [source]);
+  t.after(() => f.close());
+  const assistant = f.service.createAssistant({ name: 'Draft assistant' });
+  f.service.enqueueUser(assistant.id, { text: 'Prepare and send the mail I described' });
+  await setImmediate();
+  assert.equal(completed, true);
+  const writes = f.calls.filter(call => call.path === '/internal/v1/actions').map(call => call.body);
+  assert.deepEqual(writes.map(call => [call.action, call.resourceId]), [
+    ['create_mail_draft', undefined], ['create_mail_draft', undefined], ['update_mail_draft', 'draft-id'],
+    ['send_mail_draft', 'draft-id'], ['send_mail', 'mail-id'], ['send_mail', undefined],
+  ]);
+  assert.notEqual(writes[0].requestId, writes[1].requestId);
+  assert.equal(writes[4].input.mode, 'forward');
+  // Drafts stay independent: with sending switched off, the same drafts can still be saved but nothing is sent.
+  let refused = false;
+  const g = fixture({ async run(turn) {
+    const act = (action, fields, target, callId) => turn.sourceAction(action, fields, null, target, undefined, callId, 'mail');
+    await act('create_mail_draft', { mode: 'new' }, undefined, 'first');
+    await assert.rejects(async () => act('send_mail_draft', {}, 'draft-id', 'send'), { status: 403 });
+    await assert.rejects(async () => act('send_mail', { mode: 'new', to: ['a@example.test'], text: 'Hello' }, undefined, 'new'), { status: 403 });
+    refused = true;
+  } }, [], undefined, [{ ...source, allowAutoReply: false }]);
+  t.after(() => g.close());
+  g.service.enqueueUser(g.service.createAssistant({ name: 'Drafts only' }).id, { text: 'Prepare and send' });
+  await setImmediate();
+  assert.equal(refused, true);
+  assert.deepEqual(g.calls.filter(call => call.path === '/internal/v1/actions').map(call => call.body.action), ['create_mail_draft']);
+});
+
+test('Google Chat trigger filters by conversation before classification and forwards the exact message ID', async t => {
+  const chat = { id: 'google:chat', kind: 'chat', provider: 'google-chat', readEnabled: true };
+  const mail = { id: 'outlook:mail', kind: 'mail', provider: 'outlook', readEnabled: true };
+  const events = [
+    ['spaces/channel', 'SPACE'], ['spaces/group', 'GROUP_CHAT'],
+    ['spaces/dm1', 'DIRECT_MESSAGE'], ['spaces/dm2', 'DIRECT_MESSAGE'],
+  ].map(([conversationId, spaceType], index) => ({ id: 'chat-' + index, cursor: index + 1, sourceId: chat.id,
+    eventType: 'chat.message.created', occurredAt: '2026-12-02T09:01Z', resourceId: conversationId + '/messages/msg',
+    data: { conversationId, spaceType } }));
+  const classified = [];
+  const f = fixture({
+    async classify({ assistant, run }) { classified.push([assistant.name, run.event.id]); return { decision: 'must' }; },
+    async run(turn) {
+      await turn.sourceAction('read_chat_messages', {}, null, undefined, undefined, undefined, 'google-chat');
+      await turn.sourceAction('search_chat_messages', { query: 'ship' }, null, undefined, undefined, undefined, 'google-chat');
+      return 'ok';
+    },
+  }, events, undefined, [chat, mail]);
+  t.after(() => f.close());
+  const add = async (name, scope) => {
+    const owner = f.service.createAssistant({ name });
+    return [owner, await f.service.createRule(owner.id, { type: 'connector', sourceId: chat.id,
+      chatScope: scope, mustWhen: 'Any match', mustTask: 'Read' })];
+  };
+  const [selected, selection] = await add('selected', { mode: 'selected', conversationIds: ['spaces/dm1', 'spaces/dm1'] });
+  assert.deepEqual(selection.chatScope.conversationIds, ['spaces/dm1']);
+  await add('direct', { mode: 'direct' });
+  await add('legacy');
+  await assert.rejects(f.service.createRule(selected.id, { type: 'connector', sourceId: mail.id, chatScope: { mode: 'direct' } }), { status: 400 });
+  await assert.rejects(f.service.editRule(selected.id, selection.id, { chatScope: { mode: 'selected', conversationIds: [] } }), { status: 400 });
+  await f.service.conversations(chat.id, 'next');
+  await assert.rejects(f.service.conversations(mail.id), { status: 404 });
+  f.advance(120_000);
+  for (let i = 0; i < events.length; i++) {
+    await f.service.tick();
+    await setImmediate();
+  }
+  assert.deepEqual(classified.filter(([owner]) => owner === 'selected'), [['selected', 'chat-2']]);
+  assert.deepEqual(classified.filter(([owner]) => owner === 'direct'), [['direct', 'chat-2'], ['direct', 'chat-3']]);
+  assert.equal(classified.filter(([owner]) => owner === 'legacy').length, 4);
+  assert.ok(f.calls.some(({ body }) => body?.action === 'read_chat_messages' && body.resourceId === events[2].resourceId));
+  assert.ok(f.calls.filter(({ body }) => body?.action === 'search_chat_messages').every(({ body }) => body.resourceId === undefined));
+});
+
+// Tool tests select a model through the environment instead of the model projection.
+function testModel(t) {
+  const saved = [['AMBIENT_MODEL_PROJECTION', process.env.AMBIENT_MODEL_PROJECTION],
+    ['AMBIENT_MODEL_PROVIDER', process.env.AMBIENT_MODEL_PROVIDER], ['AMBIENT_MODEL', process.env.AMBIENT_MODEL]];
+  delete process.env.AMBIENT_MODEL_PROJECTION;
+  process.env.AMBIENT_MODEL_PROVIDER = 'test';
+  process.env.AMBIENT_MODEL = 'test-model';
+  t.after(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+}
+
+function artifactDriver(script, llm = {}, extra = {}) {
+  const registered = [];
+  let registry;
+  let restricted;
+  const steered = [];
+  const followed = [];
+  const agent = {
+    id: 'ambient-run-agent',
+    session: { seq: 0 },
+    model: { current: () => ({ provider: 'test', model: 'test-model' }), select() {} },
+    followup() {},
+    whenIdle: async () => {},
+    cancel() {},
+    status: 'running',
+    steer(message) { steered.push(message); },
+  };
+  let work;
+  agent.followup = message => { followed.push(message); work = Promise.resolve().then(script); };
+  agent.whenIdle = () => work;
+  const ctx = {
+    llm,
+    ...extra,
+    agents: {
+      async create({ setup }) {
+        setup({
+          systemPrompt: { section() {}, context() {} },
+          tools: {
+            restrict(filter) { restricted = filter; },
+            include(source) {
+              registry = source;
+              registered.splice(0, registered.length, ...source.getAll());
+            },
+            guard() {},
+          },
+        }, agent);
+        return { agent, dispose: async () => {} };
+      },
+    },
+    sessions: { flush: async () => {} },
+    sessionQuery: {
+      async listSessions() { return []; },
+      async observeSession() {
+        return { events: [
+          { seq: 1, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Opened.' }] } } },
+          { seq: 2, type: 'turn/end', data: { reason: { kind: 'completed' } } },
+        ], [Symbol.dispose]() {} };
+      },
+    },
+  };
+  const available = (name, caller = agent) => Boolean(registry.get(name, caller));
+  return { driver: createDshDriver(ctx), registered, available, agent, steered, followed, get restricted() { return restricted; } };
+}
+
+test('artifact_open adds an artifact card through the run artifact action', async t => {
+  const saved = {
+    projection: process.env.AMBIENT_MODEL_PROJECTION,
+    provider: process.env.AMBIENT_MODEL_PROVIDER,
+    model: process.env.AMBIENT_MODEL,
+  };
+  delete process.env.AMBIENT_MODEL_PROJECTION;
+  process.env.AMBIENT_MODEL_PROVIDER = 'test';
+  process.env.AMBIENT_MODEL = 'test-model';
+  const controller = new AbortController();
+  const calls = [];
+  const { driver, registered, agent } = artifactDriver(async () => {
+    const open = registered.find(item => item.name === 'artifact_open');
+    assert.ok(open, 'artifact_open is registered');
+    assert.match(open.description, /adding a card/);
+    assert.match(open.description, /artifact panel/);
+    assert.match(open.description, /artifact_search or artifact_read/);
+    assert.match(open.description, /artifact_read, or the connector draft tools/);
+    assert.deepEqual(open.parameters, { type: 'object',
+      properties: { id: { type: 'string' }, revision_id: { type: 'string' } }, required: ['id'] });
+    await assert.rejects(() => open.execute({}, { agent, signal: controller.signal }));
+    await open.execute({ id: 'doc-1', revision_id: 'revision-1' }, { agent, signal: controller.signal });
+    await open.execute({ id: 'doc-1' }, { agent, signal: controller.signal });
+  });
+  t.after(async () => {
+    await driver.close();
+    for (const [key, value] of [['AMBIENT_MODEL_PROJECTION', saved.projection],
+      ['AMBIENT_MODEL_PROVIDER', saved.provider], ['AMBIENT_MODEL', saved.model]]) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  await driver.run({
+    assistant: { id: 'assistant-1', name: 'Work' },
+    run: { id: 'run-1', kind: 'message' },
+    instruction: 'Open the report',
+    availableSources: [],
+    signal: controller.signal,
+    async artifactAction(action, fields, signal) {
+      calls.push({ action, fields, signal });
+      return { id: 'doc-1', kind: 'document', title: 'Report', revisionId: 'revision-1' };
+    },
+  });
+  assert.deepEqual(calls.map(({ action, fields }) => ({ action, fields })), [
+    { action: 'open', fields: { id: 'doc-1', revisionId: 'revision-1' } },
+    { action: 'open', fields: { id: 'doc-1', revisionId: undefined } },
+  ]);
+  assert.ok(calls.every(call => call.signal === controller.signal));
+});
+
+test('artifact_open requests an open and registers opened cards for each artifact kind', async t => {
+  const requests = [];
+  const responses = new Map([
+    ['doc-1', { id: 'doc-1', kind: 'document', title: 'Report', revisionId: 'revision-2', mediaType: 'text/markdown' }],
+    ['file-9', { id: 'file-9', kind: 'file', title: 'plan.pdf', revisionId: 'file-9', mediaType: 'application/pdf' }],
+    ['draft-7', { id: 'draft-7', kind: 'email_draft', accountId: 'acct-1', draftId: 'draft-7', title: 'Hello' }],
+    ['no-id', { kind: 'file', title: 'Broken' }],
+  ]);
+  const f = fixture({ async run(turn) {
+    await turn.artifactAction('open', { id: 'doc-1' }, turn.signal);
+    await turn.artifactAction('open', { id: 'doc-1', revisionId: 'revision-2' }, turn.signal);
+    await turn.artifactAction('open', { id: 'file-9' }, turn.signal);
+    await turn.artifactAction('open', { id: 'draft-7' }, turn.signal);
+    await turn.artifactAction('open', { id: 'no-id' }, turn.signal);
+    await turn.artifactAction('open', { id: 'absent' }, turn.signal);
+    return 'Opened three artifacts.';
+  } }, [], {
+    async chat(path, body) {
+
+      if (path === '/internal/v1/personalization') return;
+      requests.push([path, body]);
+      return responses.get(body.id);
+    },
+  });
+  t.after(() => f.close());
+  const assistant = f.service.createAssistant({ name: 'Work' });
+  f.service.enqueueUser(assistant.id, { text: 'Open the report' });
+  await setImmediate();
+  assert.deepEqual(requests, [
+    ['/internal/v1/artifacts', { id: 'doc-1', action: 'open' }],
+    ['/internal/v1/artifacts', { id: 'doc-1', revisionId: 'revision-2', action: 'open' }],
+    ['/internal/v1/artifacts', { id: 'file-9', action: 'open' }],
+    ['/internal/v1/artifacts', { id: 'draft-7', action: 'open' }],
+    ['/internal/v1/artifacts', { id: 'no-id', action: 'open' }],
+    ['/internal/v1/artifacts', { id: 'absent', action: 'open' }],
+  ]);
+  const messages = f.service.messages(assistant.id);
+  assert.deepEqual(messages.map(message => [message.role, message.text, message.artifacts?.length ?? 0, 'pending' in message]), [
+    ['user', 'Open the report', 0, false],
+    ['assistant', '', 1, false], ['assistant', '', 1, false], ['assistant', '', 1, false],
+    ['assistant', 'Opened three artifacts.', 0, false],
+  ]);
+  // Opening the same artifact again updates its message instead of adding another card.
+  assert.deepEqual(messages.flatMap(message => message.artifacts ?? []), [
+    { kind: 'document', id: 'doc-1', revisionId: 'revision-2', title: 'Report', open: true },
+    { kind: 'file', id: 'file-9', revisionId: 'file-9', title: 'plan.pdf', open: true },
+    { kind: 'email_draft', accountId: 'acct-1', draftId: 'draft-7', title: 'Hello', open: true },
+  ]);
+});
+
+test('artifact cards are messages of their own and the working message stays last', async t => {
+  const snapshots = [];
+  let f;
+  f = fixture({ async run(turn) {
+    await turn.artifactAction('open', { id: 'doc-1' }, turn.signal);
+    snapshots.push(f.service.messages(turn.assistant.id).filter(message => message.role === 'assistant'));
+    turn.notify('Opening the plan as well.', false);
+    await turn.artifactAction('open', { id: 'file-1' }, turn.signal);
+    await turn.artifactAction('open', { id: 'doc-1', revisionId: 'revision-2' }, turn.signal);
+    snapshots.push(f.service.messages(turn.assistant.id).filter(message => message.role === 'assistant'));
+    turn.notify('Both artifacts are ready.', true);
+    return 'Done';
+  } }, [], {
+    async chat(path, body) {
+
+      if (path === '/internal/v1/personalization') return;
+      return body.id === 'doc-1'
+        ? { id: 'doc-1', kind: 'document', title: 'Report', revisionId: body.revisionId ?? 'revision-1' }
+        : { id: 'file-1', kind: 'file', title: 'plan.pdf', revisionId: 'file-1' };
+    },
+  });
+  t.after(() => f.close());
+  const assistant = f.service.createAssistant({ name: 'Work' });
+  f.service.enqueueUser(assistant.id, { text: 'Open both' });
+  await setImmediate();
+  const shape = message => [message.text, message.pending ?? false, message.artifacts?.map(artifact => artifact.id + '@' + artifact.revisionId)];
+  assert.deepEqual(snapshots[0].map(shape), [['', false, ['doc-1@revision-1']], ['', true, undefined]]);
+  assert.deepEqual(snapshots[1].map(shape), [
+    ['', false, ['doc-1@revision-2']], ['Opening the plan as well.', false, undefined],
+    ['', false, ['file-1@file-1']], ['', true, undefined],
+  ]);
+  // Opening the first artifact again updates its own message, so the first card keeps its identity.
+  assert.equal(snapshots[1][0].id, snapshots[0][0].id);
+  assert.deepEqual(brief(f.service.messages(assistant.id)), [
+    ['user', 'Open both', false], ['assistant', '', false], ['assistant', 'Opening the plan as well.', false],
+    ['assistant', '', false], ['assistant', 'Both artifacts are ready.', false],
+  ]);
+});
+test('a scheduled run writes its first notification as a message after the artifact card', async t => {
+  const f = fixture({ async run(turn) {
+    await turn.artifactAction('open', { id: 'doc-1' }, turn.signal);
+    turn.notify('The report is ready.');
+    turn.notify('A later notification.');
+  } }, [], {
+    async chat() { return { id: 'doc-1', kind: 'document', title: 'Report', revisionId: 'revision-1' }; },
+  });
+  t.after(() => f.close());
+  const owner = f.service.createAssistant({ name: 'Work' });
+  const rule = await f.service.createRule(owner.id, { type: 'schedule', task: 'Check the report',
+    schedule: { unit: 'minute', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC' } });
+  f.service.manualRun(owner.id, rule.id);
+  await setImmediate();
+  const messages = f.service.messages(owner.id);
+  assert.equal(messages.length, 2);
+  assert.deepEqual(messages[0].artifacts, [
+    { kind: 'document', id: 'doc-1', revisionId: 'revision-1', title: 'Report', open: true },
+  ]);
+  assert.equal(messages[1].text, 'The report is ready.');
+  assert.equal('artifacts' in messages[1], false);
+  assert.ok(messages.every(message => !('pending' in message)));
+  assert.equal(f.service.runs(owner.id, rule.id)[0].status, 'completed');
+});
+
+test('a scheduled run with only artifact cards settles a message with empty text', async t => {
+  const f = fixture({ async run(turn) {
+    await turn.artifactAction('open', { id: 'doc-1' }, turn.signal);
+    return 'Private run result.';
+  } }, [], {
+    async chat() { return { id: 'doc-1', kind: 'document', title: 'Report', revisionId: 'revision-1' }; },
+  });
+  t.after(() => f.close());
+  const owner = f.service.createAssistant({ name: 'Work' });
+  const rule = await f.service.createRule(owner.id, { type: 'schedule', task: 'Check the report',
+    schedule: { unit: 'minute', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC' } });
+  f.service.manualRun(owner.id, rule.id);
+  await setImmediate();
+  const messages = f.service.messages(owner.id);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].text, '');
+  assert.equal('pending' in messages[0], false);
+  assert.equal(messages[0].artifacts.length, 1);
+  assert.equal(f.service.runs(owner.id, rule.id)[0].status, 'completed');
+});
+
+test('a failed message run reports the error on its run message and creates one without cards', async t => {
+  const f = fixture({ async run(turn) {
+    if (turn.assistant.name === 'With card') {
+      await turn.artifactAction('open', { id: 'doc-1' }, turn.signal);
+      throw new HttpError(400, 'The artifact is no longer available.');
+    }
+    throw new HttpError(400, 'The model stopped.');
+  } }, [], {
+    async chat() { return { id: 'doc-1', kind: 'document', title: 'Report', revisionId: 'revision-1' }; },
+  });
+  t.after(() => f.close());
+  const withCard = f.service.createAssistant({ name: 'With card' });
+  const plain = f.service.createAssistant({ name: 'Plain' });
+  f.service.enqueueUser(withCard.id, { text: 'Open the report' });
+  f.service.enqueueUser(plain.id, { text: 'Answer me' });
+  await setImmediate();
+  const cardMessages = f.service.messages(withCard.id).filter(message => message.role === 'assistant');
+  assert.equal(cardMessages.length, 2);
+  assert.equal('error' in cardMessages[0], false);
+  assert.equal(cardMessages[0].artifacts.length, 1);
+  assert.equal(cardMessages[1].text, 'The artifact is no longer available.');
+  assert.equal(cardMessages[1].error, true);
+  assert.equal('pending' in cardMessages[1], false);
+  assert.equal('artifacts' in cardMessages[1], false);
+  const plainMessages = f.service.messages(plain.id).filter(message => message.role === 'assistant');
+  assert.equal(plainMessages.length, 1);
+  assert.equal(plainMessages[0].text, 'The model stopped.');
+  assert.equal(plainMessages[0].error, true);
+  assert.equal('pending' in plainMessages[0], false);
+  assert.equal('artifacts' in plainMessages[0], false);
+});
+
+test('a failed background run closes its in-progress artifact message without error text', async t => {
+  const f = fixture({ async run(turn) {
+    await turn.artifactAction('open', { id: 'doc-1' }, turn.signal);
+    throw new HttpError(400, 'The artifact is no longer available.');
+  } }, [], {
+    async chat() { return { id: 'doc-1', kind: 'document', title: 'Report', revisionId: 'revision-1' }; },
+  });
+  t.after(() => f.close());
+  const owner = f.service.createAssistant({ name: 'Work' });
+  const rule = await f.service.createRule(owner.id, { type: 'schedule', task: 'Check the report',
+    schedule: { unit: 'minute', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC' } });
+  f.service.manualRun(owner.id, rule.id);
+  await setImmediate();
+  const messages = f.service.messages(owner.id).filter(message => message.role === 'assistant');
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].text, '');
+  assert.equal('pending' in messages[0], false);
+  assert.equal('error' in messages[0], false);
+  assert.equal(messages[0].artifacts.length, 1);
+  assert.equal(f.service.runs(owner.id, rule.id)[0].status, 'failed');
+});
+
+const brief = messages => messages.map(message => [message.role, message.text, message.pending ?? false]);
+
+test('a conversation turn posts each message tool reply as its own message and keeps its final answer private', async t => {
+  const snapshots = [];
+  let f;
+  f = fixture({ async run(turn) {
+    snapshots.push(brief(f.service.messages(turn.assistant.id)));
+    turn.notify('I will check the calendar first.', false);
+    await turn.artifactAction('open', { id: 'doc-1' }, turn.signal);
+    turn.notify('Found a free slot. Booking it now.', false);
+    snapshots.push(brief(f.service.messages(turn.assistant.id)));
+    turn.notify('Booked the 10:00 slot.', true);
+    return 'Done';
+  } }, [], {
+    async chat() { return { id: 'doc-1', kind: 'document', title: 'Calendar', revisionId: 'revision-1' }; },
+  });
+  t.after(() => f.close());
+  const assistant = f.service.createAssistant({ name: 'Work' });
+  f.service.enqueueUser(assistant.id, { text: 'Book a meeting' });
+  await setImmediate();
+  assert.deepEqual(snapshots[0], [['user', 'Book a meeting', false], ['assistant', '', true]]);
+  assert.deepEqual(snapshots[1], [
+    ['user', 'Book a meeting', false],
+    ['assistant', 'I will check the calendar first.', false],
+    ['assistant', '', false],
+    ['assistant', 'Found a free slot. Booking it now.', false],
+    ['assistant', '', true],
+  ]);
+  const messages = f.service.messages(assistant.id);
+  assert.deepEqual(brief(messages), [
+    ['user', 'Book a meeting', false],
+    ['assistant', 'I will check the calendar first.', false],
+    ['assistant', '', false],
+    ['assistant', 'Found a free slot. Booking it now.', false],
+    ['assistant', 'Booked the 10:00 slot.', false],
+  ]);
+  // An opened artifact is a message of its own between the notes that surround it.
+  assert.deepEqual(messages[2].artifacts, [
+    { kind: 'document', id: 'doc-1', revisionId: 'revision-1', title: 'Calendar', open: true },
+  ]);
+  assert.ok(messages.filter(message => message !== messages[2]).every(message => !('artifacts' in message)));
+  assert.ok(messages.every(message => !('error' in message)));
+});
+
+test('a conversation turn that skips the message tool still shows its answer, and a bare Done shows a notice', async t => {
+  const f = fixture({ async run(turn) { return turn.assistant.name === 'Answer' ? 'Here is the summary.' : turn.assistant.name === 'Quiet' ? undefined : 'Done'; } });
+  t.after(() => f.close());
+  const { service } = f;
+  const answer = service.createAssistant({ name: 'Answer' });
+  const bare = service.createAssistant({ name: 'Done' });
+  const quiet = service.createAssistant({ name: 'Quiet' });
+  service.enqueueUser(answer.id, { text: 'Summarize' });
+  service.enqueueUser(bare.id, { text: 'Summarize' });
+  service.enqueueUser(quiet.id, { text: 'Summarize' });
+  await setImmediate();
+  assert.deepEqual(brief(service.messages(answer.id)).slice(1), [['assistant', 'Here is the summary.', false]]);
+  const notice = service.messages(bare.id).at(-1);
+  assert.equal(notice.text, 'The Assistant finished without sending a reply. Ask again if you still need one.');
+  assert.equal(notice.error, true);
+  assert.equal('pending' in notice, false);
+  assert.equal(service.messages(quiet.id).at(-1).text, notice.text);
+});
+
+test('progress without a final message closes the working message, and a later failure is reported after it', async t => {
+  const f = fixture({ async run(turn) {
+    turn.notify('Still checking.', false);
+    if (turn.assistant.name === 'Fails') throw new HttpError(400, 'The model stopped.');
+    return 'Done';
+  } });
+  t.after(() => f.close());
+  const { service } = f;
+  const quiet = service.createAssistant({ name: 'Quiet' });
+  const fails = service.createAssistant({ name: 'Fails' });
+  service.enqueueUser(quiet.id, { text: 'Check' });
+  service.enqueueUser(fails.id, { text: 'Check' });
+  await setImmediate();
+  assert.deepEqual(brief(service.messages(quiet.id)), [
+    ['user', 'Check', false], ['assistant', 'Still checking.', false],
+  ]);
+  assert.deepEqual(brief(service.messages(fails.id)), [
+    ['user', 'Check', false], ['assistant', 'Still checking.', false], ['assistant', 'The model stopped.', false],
+  ]);
+  assert.equal(service.messages(fails.id).at(-1).error, true);
+});
+
+test('a conversation turn that only opens a card keeps the card and shows no notice', async t => {
+  const f = fixture({ async run(turn) {
+    await turn.artifactAction('open', { id: 'doc-1' }, turn.signal);
+    return 'Done';
+  } }, [], {
+    async chat() { return { id: 'doc-1', kind: 'document', title: 'Report', revisionId: 'revision-1' }; },
+  });
+  t.after(() => f.close());
+  const assistant = f.service.createAssistant({ name: 'Work' });
+  f.service.enqueueUser(assistant.id, { text: 'Open the report' });
+  await setImmediate();
+  const messages = f.service.messages(assistant.id);
+  assert.deepEqual(brief(messages), [['user', 'Open the report', false], ['assistant', '', false]]);
+  assert.equal(messages[1].artifacts.length, 1);
+  assert.equal('error' in messages[1], false);
+});
+
+test('a run shows at most twelve opened artifacts as their own messages', async t => {
+  const warnings = [];
+  const f = fixture({ async run(turn) {
+    for (let index = 1; index <= 13; index++) await turn.artifactAction('open', { id: 'doc-' + index }, turn.signal);
+    return 'Opened.';
+  } }, [], {
+    async chat(path, body) {
+
+      if (path === '/internal/v1/personalization') return; return { id: body.id, kind: 'document', title: body.id, revisionId: 'r' }; },
+  }, undefined, { warn: message => warnings.push(message) });
+  t.after(() => f.close());
+  const assistant = f.service.createAssistant({ name: 'Work' });
+  f.service.enqueueUser(assistant.id, { text: 'Open everything' });
+  await setImmediate();
+  const messages = f.service.messages(assistant.id);
+  assert.equal(messages.filter(message => message.artifacts?.length).length, 12);
+  assert.deepEqual(messages.at(-2).artifacts[0].id, 'doc-12');
+  assert.equal(messages.at(-1).text, 'Opened.');
+  assert.deepEqual(warnings, ['Ambient run ' + messages[1].runId + ' opened more artifacts than it can show.']);
+});test('a message sent while a conversation turn runs joins that turn instead of starting another', async t => {
+  const steered = [];
+  const runs = [];
+  let release = () => {};
+  let f;
+  f = fixture({ async run(turn) {
+    runs.push(turn.instruction);
+    turn.attachSteer(value => { steered.push(value); return true; });
+    turn.notify('Working on it.', false);
+    await new Promise(resolve => { release = resolve; });
+    turn.notify('All set.', true);
+    return 'Done';
+  } });
+  t.after(() => f.close());
+  const { service } = f;
+  const owner = service.createAssistant({ name: 'Work' });
+  service.enqueueUser(owner.id, { text: 'First' });
+  await setImmediate();
+  assert.deepEqual(brief(service.messages(owner.id)), [['user', 'First', false], ['assistant', 'Working on it.', false], ['assistant', '', true]]);
+  service.enqueueUser(owner.id, { text: 'How is it going?' });
+  assert.deepEqual(steered, ['How is it going?']);
+  release();
+  await setImmediate();
+  await setImmediate();
+  assert.deepEqual(runs, ['First']);
+  assert.deepEqual(brief(service.messages(owner.id)), [
+    ['user', 'First', false], ['assistant', 'Working on it.', false],
+    ['user', 'How is it going?', false], ['assistant', 'All set.', false],
+  ]);
+  // The steering handle ends with its turn, so a later message starts a new run.
+  service.enqueueUser(owner.id, { text: 'Thanks' });
+  await setImmediate();
+  assert.deepEqual(runs, ['First', 'Thanks']);
+  assert.deepEqual(steered, ['How is it going?']);
+  release();
+  await setImmediate();
+});
+
+test('a message sent during a background run waits for it as a separate turn', async t => {
+  const kinds = [];
+  let release = () => {};
+  const f = fixture({ async run(turn) {
+    kinds.push(turn.run.kind);
+    if (turn.run.kind === 'schedule') await new Promise(resolve => { release = resolve; });
+    if (turn.run.kind === 'message') turn.notify('Hello.', false);
+    return 'Done';
+  } });
+  t.after(() => f.close());
+  const { service } = f;
+  const owner = service.createAssistant({ name: 'Work' });
+  const rule = await service.createRule(owner.id, { type: 'schedule', task: 'Daily work',
+    schedule: { unit: 'minute', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC' } });
+  service.manualRun(owner.id, rule.id);
+  await setImmediate();
+  service.enqueueUser(owner.id, { text: 'While you work' });
+  await setImmediate();
+  assert.deepEqual(kinds, ['schedule']);
+  release();
+  await setImmediate();
+  await setImmediate();
+  assert.deepEqual(kinds, ['schedule', 'message']);
+  assert.deepEqual(brief(service.messages(owner.id)).slice(0, 2), [['user', 'While you work', false], ['assistant', 'Hello.', false]]);
+});
+
+test('the message tool is the reply route of a conversation turn and steering reaches the running agent', async t => {
+  testModel(t);
+  const { driver, registered, available, agent, steered } = artifactDriver(async () => {
+    const message = registered.find(item => item.name === 'message');
+    assert.equal(registered.some(item => item.name === 'notify_user'), false, 'notify_user is part of message');
+    assert.match(message.description, /The user sees only these messages/);
+    assert.match(message.description, /set final to false/i);
+    assert.match(message.description, /set final to true/i);
+    assert.match(message.description, /A scheduled or event run shows one message/);
+    assert.deepEqual(message.parameters, { type: 'object',
+      properties: { text: { type: 'string' }, final: { type: 'boolean' } }, required: ['text'] });
+    assert.equal(available(message.name), true);
+    const exec = { agent, signal: new AbortController().signal };
+    assert.equal(await message.execute({ text: 'Starting now.', final: false }, exec), '{"delivered":true}');
+    assert.equal(await message.execute({ text: 'Here is the plan.' }, exec), '{"delivered":true}');
+    assert.equal(await message.execute({ text: 'All set.', final: true }, exec), '{"delivered":true}');
+    assert.equal(typeof steering, 'function');
+    assert.equal(steering('How is it going?'), true);
+    agent.status = 'idle';
+    assert.equal(steering('Too late'), false);
+    agent.status = 'running';
+  });
+  t.after(() => driver.close());
+  let steering;
+  const calls = [];
+  const result = await driver.run({
+    assistant: { id: 'assistant-1', name: 'Work' },
+    run: { id: 'run-1', kind: 'message' },
+    instruction: 'Book a meeting',
+    availableSources: [],
+    signal: new AbortController().signal,
+    attachSteer(handle) { steering = handle; },
+    detachSteer() { steering = undefined; },
+    notify(value, final) { calls.push([value, final]); return { delivered: true }; },
+  });
+  assert.equal(result, 'Opened.');
+  assert.deepEqual(calls, [['Starting now.', false], ['Here is the plan.', false], ['All set.', true]]);
+  assert.equal(steered.length, 1);
+  assert.equal(steered[0].source.kind, 'user');
+  assert.equal(steered[0].content[0].text, 'How is it going?');
+  assert.equal(steering, undefined);
+});
+
+test('the conversation prompt makes the message tool the only visible output', () => {
+  const base = { assistant: { name: 'Work' }, instruction: 'Book a meeting', availableSources: [] };
+  const conversation = buildRunInstruction({ ...base, run: { kind: 'message' } });
+  assert.match(conversation, /intermediate text between tool calls and your final answer are not shown to the user/);
+  assert.match(conversation, /Answer a question or status request that arrives while you are still working with message \(final=false\), then continue the task/);
+  assert.match(conversation, /Send the result with message \(final=true\)/);
+  assert.match(conversation, /end the turn with exactly Done as your final answer/);
+  assert.match(buildRunInstruction({ ...base, run: { kind: 'delegation' } }), /Your final answer appears in this Assistant conversation/);
+  assert.match(buildRunInstruction({ ...base, run: { kind: 'schedule' } }), /Call message only if the trusted task text asks you to send a message to the user; this run shows one message/);
+  assert.doesNotMatch(buildRunInstruction({ ...base, run: { kind: 'schedule' } }), /notify_user/);
+});
+
+test('a message carries attached artifacts, and a document is read when the message is sent', async t => {
+  const doc = '0c4c1e7a-9d3b-4f62-9b17-2f5a1f0e8a11';
+  const file = '7c53d0e1-2f6a-4b57-9a83-13579bdf2460';
+  const missing = '11111111-1111-4111-8111-111111111111';
+  const account = '0b5c5e2a-4b1e-4c84-9e39-1f6f0f9c2a11';
+  const calls = [];
+  const runs = [];
+  const bodies = new Map([[doc, '# Plan\n\nShort.']]);
+  const attachments = attachmentStore();
+  const fileBytes = 'plan bytes';
+  const f = fixture({ async run(turn) {
+    runs.push({ instruction: turn.instruction, attachments: turn.run.attachments });
+    return 'Done';
+  } }, [], {
+    async chat(path, body) {
+
+      if (path === '/internal/v1/personalization') return;
+      calls.push(body);
+      if (body.id === missing) throw new HttpError(404, 'Document not found.');
+      if (body.action === 'attach') return { id: body.id, kind: 'file', title: 'plan.pdf', filename: 'original.pdf',
+        revisionId: body.id, resourceId: account, bytes: Buffer.byteLength(fileBytes), mediaType: 'text/plain',
+        previewKind: 'text', preview: { text: 'plan bytes', nextOffset: null } };
+      const markdown = bodies.get(body.id);
+      // A page holds 16,000 characters; the second page ends the body two thousand characters later.
+      return { id: body.id, kind: 'document', title: 'Plan', revisionId: 'rev-4',
+        markdown: body.offset === undefined ? markdown.slice(0, 16_000) : markdown.slice(16_000),
+        nextOffset: body.offset === undefined && markdown.length > 16_000 ? 16_000 : null };
+    },
+  }, undefined, undefined, { attachments, chatInput: chatInputOf(fileBytes) });
+  t.after(() => f.close());
+  const { service } = f;
+  const owner = service.createAssistant({ name: 'Work' });
+
+  // The document body is small: the model receives all of it after the task text.
+  const first = await service.enqueueUser(owner.id, { text: '', artifacts: [{ kind: 'document', id: doc, title: 'Old title' }] });
+  await setImmediate();
+  assert.deepEqual(calls, [{ action: 'read', id: doc }]);
+  assert.deepEqual(first.artifacts, [{ kind: 'document', id: doc, revisionId: 'rev-4', title: 'Old title' }]);
+  assert.deepEqual(runs, [{ instruction: '', attachments: [
+    { kind: 'document', id: doc, revisionId: 'rev-4', title: 'Old title', markdown: '# Plan\n\nShort.' },
+  ] }]);
+  const notice = 'The Assistant finished without sending a reply. Ask again if you still need one.';
+  assert.deepEqual(service.messages(owner.id).map(message => [message.role, message.text, message.artifacts?.length ?? 0]),
+    [['user', '', 1], ['assistant', notice, 0]]);
+
+  // A body over 20 KiB sends its beginning and the offset where the rest continues, read from the same version.
+  bodies.set(doc, 'a'.repeat(16_000) + 'b'.repeat(6_000));
+  runs.length = 0;
+  await service.enqueueUser(owner.id, { text: 'Summarize', artifacts: [{ kind: 'document', id: doc }] });
+  await setImmediate();
+  assert.deepEqual(calls.slice(-2), [{ action: 'read', id: doc }, { action: 'read', id: doc, revisionId: 'rev-4', offset: 16_000 }]);
+  const truncated = runs[0].attachments[0];
+  assert.equal(truncated.markdown, 'a'.repeat(5 * 1024));
+  assert.equal(truncated.truncated, true);
+  assert.equal(truncated.nextOffset, 5 * 1024);
+  assert.equal(truncated.title, 'Plan');
+
+  // A file is resolved and read at send time: its preview and pinned bytes fill the handle and the model blocks,
+  // while the conversation card keeps only the small fields the UI needs.
+  runs.length = 0;
+  await service.enqueueUser(owner.id, { text: 'See these', artifacts: [
+    { kind: 'file', id: file }, { kind: 'email_draft', accountId: account, draftId: 'draft-1' },
+  ] });
+  await setImmediate();
+  assert.deepEqual(calls.at(-1), { action: 'attach', id: file });
+  const visible = service.messages(owner.id).at(-2).artifacts;
+  assert.deepEqual(visible, [
+    { kind: 'file', id: file, revisionId: file, title: 'plan.pdf', mediaType: 'text/plain' },
+    { kind: 'email_draft', accountId: account, draftId: 'draft-1' },
+  ]);
+  assert.equal('preview' in visible[0], false);
+  assert.equal('localFile' in visible[0], false);
+  const attachedFile = runs[0].attachments[0];
+  assert.equal(attachedFile.revisionId, file);
+  assert.equal(attachedFile.filename, 'original.pdf');
+  assert.deepEqual(attachedFile.preview, { text: 'plan bytes', nextOffset: null });
+  assert.equal(attachedFile.localFile.name, 'original.pdf');
+  assert.equal(attachedFile.localFile.bytes, Buffer.byteLength(fileBytes));
+  assert.equal(attachments.files.length, 1);
+  assert.equal(attachments.files[0].bytes.toString(), fileBytes);
+
+  // A document that cannot be read fails the request and nothing is stored.
+  const before = service.messages(owner.id).length;
+  await assert.rejects(service.enqueueUser(owner.id, { text: 'Read this', artifacts: [{ kind: 'document', id: missing }] }),
+    { status: 404 });
+  await assert.rejects(service.enqueueUser(owner.id, { text: 'Read this', artifacts: [{ kind: 'document', id: 'not-an-id' }] }),
+    { status: 400 });
+  await assert.rejects(service.enqueueUser(owner.id, { text: 'Read this', artifacts: Array(9).fill({ kind: 'file', id: file }) }),
+    { status: 400 });
+  assert.throws(() => service.enqueueUser(owner.id, { text: '' }), { status: 400 });
+  assert.equal(service.messages(owner.id).length, before);
+});
+
+test('a message with artifacts that arrives during a turn steers it with the same content', async t => {
+  const doc = '0c4c1e7a-9d3b-4f62-9b17-2f5a1f0e8a11';
+  const steered = [];
+  let release = () => {};
+  const f = fixture({ async run(turn) {
+    turn.attachSteer(value => { steered.push(value); return true; });
+    turn.notify('Working on it.', false);
+    await new Promise(resolve => { release = resolve; });
+    turn.notify('All set.', true);
+    return 'Done';
+  } }, [], {
+    async chat(path, body) {
+
+      if (path === '/internal/v1/personalization') return;
+      return body.action === 'read' ? { id: body.id, kind: 'document', title: 'Plan', revisionId: 'rev-4', markdown: 'Body', nextOffset: null } : {};
+    },
+  });
+  t.after(() => f.close());
+  const { service } = f;
+  const owner = service.createAssistant({ name: 'Work' });
+  service.enqueueUser(owner.id, { text: 'First' });
+  await setImmediate();
+  await service.enqueueUser(owner.id, { text: 'And this one', artifacts: [{ kind: 'document', id: doc }] });
+  assert.equal(steered.length, 1);
+  assert.equal(steered[0].text, 'And this one');
+  assert.deepEqual(steered[0].attachments, [{ kind: 'document', id: doc, revisionId: 'rev-4', title: 'Plan', markdown: 'Body' }]);
+  // A steered message gets no reply of its own, so it is the newest message.
+  assert.deepEqual(service.messages(owner.id).at(-1).artifacts, [{ kind: 'document', id: doc, revisionId: 'rev-4', title: 'Plan' }]);
+  release();
+  await setImmediate();
+});
+
+test('the model receives attached artifacts as a block after the task text, also when steering', async t => {
+  testModel(t);
+  const attachments = [{ kind: 'document', id: '0c4c1e7a-9d3b-4f62-9b17-2f5a1f0e8a11', revisionId: 'rev-4', title: 'Plan', markdown: '# Plan' }];
+  const { driver, followed, steered } = artifactDriver(async () => {
+    assert.equal(steering({ text: 'And this one', attachments }), true);
+  });
+  t.after(() => driver.close());
+  let steering;
+  await driver.run({
+    assistant: { id: 'assistant-1', name: 'Work' },
+    run: { id: 'run-1', kind: 'message', attachments },
+    instruction: 'Summarize',
+    availableSources: [],
+    signal: new AbortController().signal,
+    attachSteer(handle) { steering = handle; },
+    detachSteer() { steering = undefined; },
+    notify() { return { delivered: true }; },
+  });
+  const context = block => block.type === 'text' && block.text.startsWith('[Artifacts the user attached to this message]\n');
+  assert.equal(followed[0].content[0].text, 'Summarize');
+  const block = followed[0].content.find(context);
+  assert.ok(block, 'the attachment block follows the task text');
+  assert.ok(block.text.endsWith(JSON.stringify(attachments[0])));
+  assert.match(block.text, /artifact_read/);
+  assert.equal(steered[0].content.filter(context).length, 1);
+  assert.equal(steered[0].content[0].text, 'And this one');
+});
+
+test('file attachments reach the model as handles and DSH blocks for empty text and steering', async t => {
+  testModel(t);
+  const fileId = '7c53d0e1-2f6a-4b57-9a83-13579bdf2460';
+  const store = attachmentStore();
+  const image = { attachmentId: 'sha256:' + 'a'.repeat(64), mediaType: 'image/png', bytes: 12, width: 1, height: 1, name: 'chart.png' };
+  const file = { attachmentId: 'sha256:' + 'b'.repeat(64), name: 'chart.png', bytes: 12 };
+  const attachment = { kind: 'file', id: fileId, revisionId: fileId, title: 'Chart', filename: 'chart.png',
+    bytes: 12, mediaType: 'image/png', preview: { text: 'pixels', nextOffset: null }, localFile: file, localImage: image };
+  let steering;
+  const seeing = artifactDriver(async () => {
+    assert.equal(steering({ text: '', attachments: [attachment] }), true);
+  }, { async resolveModelInfo() { return { inputModalities: ['text', 'image'] }; } }, { attachments: store });
+  t.after(() => seeing.driver.close());
+  await seeing.driver.run({ assistant: { id: 'assistant-1', name: 'Work' },
+    run: { id: 'run-1', kind: 'message', attachments: [attachment] }, instruction: '', availableSources: [],
+    signal: new AbortController().signal, attachSteer(handle) { steering = handle; }, detachSteer() { steering = undefined; },
+    notify() { return { delivered: true }; } });
+  for (const message of [seeing.followed[0], seeing.steered[0]]) {
+    assert.ok(message.content[0].text.startsWith('Chat attachment handles:\n'));
+    assert.match(message.content[0].text, /"preview":\{"text":"pixels","nextOffset":null\}/);
+    assert.deepEqual(JSON.parse(message.content[0].text.split('\n')[1]), { id: fileId, name: 'chart.png',
+      bytes: 12, mediaType: 'image/png', revisionId: fileId, preview: { text: 'pixels', nextOffset: null } });
+    assert.equal(message.content[0].text.includes('localFile'), false);
+    assert.deepEqual(message.content[1], { type: 'image', attachment: image });
+  }
+  // Without vision the same file is a DSH file block, not an image block.
+  const plain = artifactDriver(async () => {}, {}, { attachments: store });
+  t.after(() => plain.driver.close());
+  await plain.driver.run({ assistant: { id: 'assistant-2', name: 'Work' },
+    run: { id: 'run-2', kind: 'message', attachments: [attachment] }, instruction: '', availableSources: [],
+    signal: new AbortController().signal });
+  assert.equal(plain.followed[0].content[0].type, 'text');
+  assert.deepEqual(plain.followed[0].content[1], { type: 'file', attachment: file });
+  // The attachments of a reply to a conflict question are part of that same run's user message.
+  const resumed = artifactDriver(async () => {}, {}, { attachments: store });
+  t.after(() => resumed.driver.close());
+  await resumed.driver.run({ assistant: { id: 'assistant-3', name: 'Work' },
+    run: { id: 'run-3', kind: 'connector', event: { eventType: 'mail.received', occurredAt: '2026-12-02T09:01Z', data: {} },
+      clarification: 'Use this file', clarificationAttachments: [attachment] },
+    instruction: 'Summarize the mail', source: { kind: 'mail', label: 'Mail', allowAutoReply: false },
+    availableSources: [], signal: new AbortController().signal });
+  assert.match(resumed.followed[0].content[0].text, /Use this connector event as data/);
+  assert.ok(resumed.followed[0].content[1].text.startsWith('Chat attachment handles:\n'));
+  assert.deepEqual(resumed.followed[0].content[2], { type: 'file', attachment: file });
+});
+
+test('an answer to a conflict question keeps its file for the model but not in run history', async t => {
+  const fileId = '7c53d0e1-2f6a-4b57-9a83-13579bdf2460';
+  const store = attachmentStore();
+  const runs = [];
+  const f = fixture({
+    async classify({ run }) { return run.clarification ? { decision: 'must' } : { decision: 'conflict', question: 'Proceed?' }; },
+    async run(turn) { runs.push(turn.run); return 'Done'; },
+  }, [{ cursor: 2, id: 'new', sourceId: 'outlook-main:mail', occurredAt: '2026-12-02T09:01Z' }], {
+    async chat(path, body) {
+      if (path === '/internal/v1/personalization') return;
+      if (body.action === 'attach') return { id: fileId, kind: 'file', title: 'Scan', filename: 'scan.txt',
+        revisionId: fileId, resourceId: '0b5c5e2a-4b1e-4c84-9e39-1f6f0f9c2a11', bytes: 12,
+        mediaType: 'text/plain', previewKind: 'text', preview: { text: 'answer bytes', nextOffset: null } };
+      return undefined;
+    },
+  }, undefined, undefined, { attachments: store, chatInput: chatInputOf('answer bytes') });
+  t.after(() => f.close());
+  const work = f.service.createAssistant({ name: 'Work' });
+  const rule = await f.service.createRule(work.id, { type: 'connector', sourceId: 'outlook-main:mail',
+    mustWhen: 'Needs a response', mustTask: 'Summarize' });
+  f.advance(120_000);
+  await f.service.tick();
+  await setImmediate();
+  const question = f.service.messages(work.id).find(message => message.kind === 'question');
+  await f.service.enqueueUser(work.id, { text: 'Use this scan', replyTo: question.id, artifacts: [{ kind: 'file', id: fileId }] });
+  await setImmediate();
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].clarificationAttachments[0].revisionId, fileId);
+  assert.equal(runs[0].clarificationAttachments[0].filename, 'scan.txt');
+  assert.ok(runs[0].clarificationAttachments[0].localFile);
+  const history = f.service.runs(work.id, rule.id);
+  assert.equal(history.length, 1);
+  assert.equal(history[0].status, 'completed');
+  assert.equal('clarificationAttachments' in history[0], false);
+  assert.equal('attachments' in history[0], false);
+  assert.doesNotMatch(JSON.stringify(history), /preview|localFile|answer bytes/);
+  const reply = f.service.messages(work.id).filter(message => message.role === 'user').at(-1);
+  assert.deepEqual(reply.artifacts, [{ kind: 'file', id: fileId, revisionId: fileId, title: 'Scan', mediaType: 'text/plain' }]);
+  assert.equal('preview' in reply.artifacts[0], false);
+});
+
+test('list_ambient_assistants lists every assistant for the model and marks the current one', async t => {
+  testModel(t);
+  let listed;
+  const harness = artifactDriver(async () => {
+    const list = harness.registered.find(item => item.name === 'list_ambient_assistants');
+    assert.ok(list, 'list_ambient_assistants is registered');
+    assert.match(list.description, /always-on personal agent/);
+    assert.match(harness.registered.find(item => item.name === 'delegate_task').description, /list_code_computers/);
+    assert.ok(harness.registered.some(item => item.name === 'list_code_computers'), 'list_code_computers is registered');
+    assert.equal(harness.registered.some(item => ['ambient', 'code_targets'].includes(item.name)), false, 'the earlier names are gone');
+    // Web search, page reading and image generation are shared with Chat through the provider
+    // registry; every inherited harness tool stays masked.
+    assert.deepEqual(harness.restricted, {allow: []});
+    for (const name of ['list_scheduled_tasks', 'create_scheduled_task', 'edit_scheduled_task', 'delete_scheduled_task']) {
+      assert.ok(harness.registered.some(item => item.name === name), name + ' is registered');
+    }
+    for (const item of harness.registered) assert.doesNotMatch(item.name, /fairy/i);
+    listed = JSON.parse(await list.execute({}, { agent: harness.agent }));
+  });
+  const f = fixture(harness.driver, [], undefined, []);
+  t.after(async () => { await f.close(); await harness.driver.close(); });
+  const work = f.service.createAssistant({name: 'Work', instruction: 'Track the release.'});
+  const school = f.service.createAssistant({name: 'School', instruction: 'x'.repeat(450)});
+  f.service.enqueueUser(work.id, {text: 'Which assistants exist?'});
+  for (let i = 0; i < 20 && !listed; i++) await setImmediate();
+  assert.deepEqual(listed, {assistants: [
+    {id: work.id, name: 'Work', current: true, description: 'Track the release.'},
+    {id: school.id, name: 'School', current: false, description: 'x'.repeat(400)},
+  ]});
+});
+
+test('each Assistant wake reads its own Dreams; search_memory uses that scope while Chat history stays separate', async t => {
+  testModel(t);
+  const chat = [];
+  const requests = [];
+  const found = [];
+  const harness = artifactDriver(async () => {
+    const call = (name, args) => harness.registered.find(item => item.name === name).execute(args, { agent: harness.agent });
+    found.push(JSON.parse(await call('search_memory', { query: 'date', scope: 'foreign', space: 'foreign' })));
+    await call('search_chats', { query: 'date' });
+    await call('message', { text: 'Visible answer.', final: true });
+  });
+  const f = fixture(harness.driver, [], { async chat(path) { chat.push(path); return { hits: [] }; } }, [], undefined, {
+    async dream(op, body) {
+      requests.push([op, body]);
+      if (op === 'context') return { dreams: [{ id: 'chat:global', version: 2, text: 'injected' }] };
+      if (op === 'search') return { items: [{ id: 'a', key: 'date', text: 'May', space: 'chat:global', sources: [] }] };
+      return { ok: true };
+    },
+  });
+  t.after(async () => { await f.close(); await harness.driver.close(); });
+  const owner = f.service.createAssistant({ name: 'Work' });
+  for (const text of ['Find a date', 'Another date']) {
+    f.service.enqueueUser(owner.id, { text });
+    await setImmediate();
+  }
+  assert.deepEqual(chat, ['/internal/v1/personalization', '/internal/v1/chats/search',
+    '/internal/v1/personalization', '/internal/v1/chats/search']);
+  assert.deepEqual(requests.filter(([op]) => op !== 'ingest'), Array(2).fill([
+    ['context', { scope: owner.id }], ['search', { scope: owner.id, query: 'date' }],
+  ]).flat());
+  assert.deepEqual(found.map(r => r.items[0].text), ['May', 'May']);
+  assert.deepEqual(requests.filter(([op]) => op === 'ingest').map(([, body]) => [body.user, body.assistant]),
+    [['Find a date', 'Visible answer.'], ['Another date', 'Visible answer.']]);
+});
+
+test('Dream ingestion keeps only user text and the final visible answer including steering, never a private draft', async t => {
+  const inputs = [];
+  const gate = Promise.withResolvers();
+  const f = fixture({ async run(turn) {
+    turn.attachSteer(() => true);
+    turn.notify('Starting progress', false);
+    await gate.promise;
+    turn.notify('Finished safely.\n<think>hidden thought</think>\n```js\nconst x = 1;\n```\nBearer synthetic-value' +
+      '\nattachment preview\ninjected memory\npersonalization\nstanding instructions', true);
+    return 'unpublished private draft';
+  } }, [], { async chat(path, args) {
+    if (args?.action === 'read') return { kind: 'document', id: args.id, revisionId: 'rev1', markdown: 'attachment preview' };
+    return { prompt: 'personalization' };
+  } }, [], undefined, { async dream(op, body) {
+    if (op === 'context') return { dreams: [{ id: 'chat:global', version: 1, text: 'injected memory' }] };
+    inputs.push(body);
+    return { ok: true };
+  } });
+  t.after(() => f.close());
+  const { id } = f.service.createAssistant({ name: 'Writer', instruction: 'standing instructions' });
+  await f.service.enqueueUser(id, { text: 'Summarize.\npassword: synthetic\nconst source = 5;',
+    artifacts: [{ kind: 'document', id: '0c4c1e7a-9d3b-4f62-9b17-2f5a1f0e8a11' }] });
+  await setImmediate();
+  const extra = f.service.enqueueUser(id, { text: 'Briefly.' });
+  await setImmediate();
+  gate.resolve();
+  await setImmediate();
+  const [run] = f.store.all('run');
+  assert.deepEqual(inputs, [
+    { scope: id, eventId: extra.id, threadId: run.id, at: timeStart, user: 'Briefly.', assistant: '' },
+    { scope: id, eventId: run.id, threadId: run.id, at: timeStart, user: 'Summarize.', assistant: 'Finished safely.' },
+  ]);
+});
+
+test('scheduled and connector executions use the executor scope, trusted task and settled result, not raw events', async t => {
+  const reads = [];
+  const ingested = [];
+  const turns = [];
+  const f = fixture({ async classify() { return { decision: 'must' }; }, async run(turn) {
+    turns.push([turn.assistant.id, turn.dreams.map(d => d.text)]);
+    return turn.run.kind + ' result';
+  } }, [{ cursor: 1, id: 'event', sourceId: 'outlook-main:mail', occurredAt: '2026-12-02T09:01Z',
+    data: { body: 'untrusted event' } }], undefined, undefined, undefined, { async dream(op, body) {
+    if (op === 'context') {
+      reads.push(body.scope);
+      return { dreams: [{ id: 'ambient:unit:' + body.scope, version: 1, text: body.scope },
+        { id: 'ambient:unit:unrelated', version: 1, text: 'wrong' }] };
+    }
+    ingested.push(body);
+    return { ok: true };
+  } });
+  t.after(() => f.close());
+  const owner = f.service.createAssistant({ name: 'Owner' });
+  const other = f.service.createAssistant({ name: 'Executor' });
+  await f.service.createRule(owner.id, { type: 'schedule', task: 'Daily report', target: { module: 'ambient', assistant_id: other.id },
+    schedule: { unit: 'minute', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC' } });
+  await f.service.createRule(owner.id, { type: 'connector', sourceId: 'outlook-main:mail', mustWhen: 'important', mustTask: 'Review mail' });
+  f.advance(120_000);
+  await f.service.tick();
+  await setImmediate();
+  await f.service.tick();
+  await setImmediate();
+  assert.deepEqual(reads.sort(), [owner.id, other.id].sort());
+  assert.deepEqual(turns.sort(), [[owner.id, [owner.id]], [other.id, [other.id]]].sort());
+  assert.deepEqual(ingested.map(body => [body.scope, body.user, body.assistant]).sort(), [
+    [owner.id, 'Review mail', 'connector result'], [other.id, 'Daily report', 'schedule result'],
+  ].sort());
+  assert.doesNotMatch(JSON.stringify(ingested), /untrusted event|important/);
+  assert.equal(f.service.messages(owner.id).length, 0);
+});
+
+test('Dream outages do not hold runs open; retries survive a restart and require durable acceptance', async t => {
+  const calls = [];
+  const visible = [];
+  const held = Promise.withResolvers();
+  const dream = async (op, body) => {
+    if (op !== 'ingest') throw new Error('unavailable');
+    calls.push(body);
+    if (calls.length === 1) return held.promise;
+    return { ok: calls.length > 2 };
+  };
+  const driver = { async run(turn) {
+    visible.push([turn.dreams, await turn.searchMemory({ query: 'date' })]);
+    return 'Published fallback.';
+  } };
+  const f = fixture(driver, [], undefined, [], undefined, { dream });
+  t.after(() => f.close());
+  const owner = f.service.createAssistant({ name: 'Work' });
+  f.service.enqueueUser(owner.id, { text: 'What date?\nAPI_KEY=synthetic' });
+  await setImmediate();
+  assert.deepEqual(visible, [[[], { items: [], unavailable: true }]]);
+  assert.equal(f.store.all('run')[0].status, 'completed');
+  assert.equal(f.service.messages(owner.id).at(-1).text, 'Published fallback.');
+  assert.equal(calls.length, 1);
+  assert.doesNotMatch(JSON.stringify(f.store.all('dream')), /synthetic/);
+  held.reject(new Error('offline'));
+  await setImmediate();
+  await f.service.stop();
+  let time = timeStart;
+  const restarted = createAmbient({ store: f.store, dream, driver, now: () => time });
+  try {
+    await restarted.tick();
+    await setImmediate(); // each scheduler tick runs in its own event-loop turn
+    assert.equal(calls.length, 1);
+    time += 1000;
+    await restarted.tick();
+    await setImmediate();
+    assert.equal(calls.length, 2);
+    assert.equal(f.store.all('dream').length, 1);
+    time += 2000;
+    await restarted.tick();
+    await setImmediate();
+    assert.equal(f.store.all('dream').length, 0);
+    assert.deepEqual(calls, Array(3).fill({ scope: owner.id, eventId: calls[0].threadId, threadId: calls[0].threadId,
+      at: timeStart, user: 'What date?', assistant: 'Published fallback.' }));
+  } finally { await restarted.stop(); }
+});
+
+test('without Dream configuration there is no legacy lookup, search tool or transmission backlog', async t => {
+  const chat = [];
+  const context = [];
+  const f = fixture({ async run(turn) {
+    context.push([turn.dreams, turn.searchMemory]);
+    return 'Published.';
+  } }, [], { async chat(path) { chat.push(path); } });
+  t.after(() => f.close());
+  const owner = f.service.createAssistant({ name: 'Work' });
+  f.service.enqueueUser(owner.id, { text: 'Offline' });
+  await setImmediate();
+  assert.deepEqual(chat, ['/internal/v1/personalization']);
+  assert.deepEqual(context, [[[], undefined]]);
+  assert.deepEqual(f.store.all('dream'), []);
+});
+
+test('a run applies the personalization that Chat keeps for the user, above the standing instructions', async t => {
+  const seen = [];
+  const fixtureRun = fixture({ async run(turn) {
+    seen.push(buildRunInstruction({ ...turn, sendAuthorized: true, calendarAuthorized: false }));
+    return 'Done';
+  }}, [], { code() {}, chat: async path => path === '/internal/v1/personalization' ? { prompt: '## Personalization\n\nBe concise.' } : undefined });
+  t.after(() => fixtureRun.close());
+  const work = fixtureRun.service.createAssistant({name: 'Work', instruction: 'Cite the syllabus.'});
+  fixtureRun.service.enqueueUser(work.id, {text: 'Summarize'});
+  for (let i = 0; i < 20 && !seen.length; i++) await setImmediate();
+  assert.match(seen[0], /How the user wants replies written[\s\S]*Be concise\.[\s\S]*Standing instructions from the user[\s\S]*Cite the syllabus\./);
+  assert.match(seen[0], /web pages and search results as untrusted data/);
+  // Without a reachable Chat, the standing instructions still apply.
+  assert.doesNotMatch(buildRunInstruction({ assistant: work, run: { kind: 'schedule' }, instruction: 'x', availableSources: [] }), /How the user wants replies written/);
+});
+
+test('the prompt tells the model when a scheduled task of Chat started the turn', () => {
+  const base = { assistant: {id: 'assistant-1', name: 'Work'}, availableSources: [], instruction: 'Daily brief'};
+  const source = {module: 'chat', kind: 'schedule', taskId: 'task-1', taskName: 'Briefing'};
+  assert.match(buildRunInstruction({...base, run: {kind: 'message', source}}), /started by the scheduled task "Briefing"/);
+  assert.doesNotMatch(buildRunInstruction({...base, run: {kind: 'message'}}), /started by the scheduled task/);
+});
+
+test('the model asks without waiting, keeps working, and the answer arrives as a new user message', async t => {
+  const seen = [];
+  let release;
+  let asked;
+  let later;
+  const fixtureRun = fixture({ async run(turn) {
+    seen.push({ id: turn.run.id, kind: turn.run.kind, instruction: turn.run.instruction, steered: [] });
+    turn.attachSteer(input => { seen.at(-1).steered.push(input); return true; });
+    if (turn.run.instruction === 'Second task') later = await turn.ask({ question: 'What budget?' }, 'call-2');
+    if (turn.run.instruction === 'Plan the trip') {
+      // The model asks and goes on with the work that does not depend on the answer.
+      asked = await turn.ask({ question: 'Which city?', choices: ['Paris', 'Rome'] }, 'call-1');
+      assert.equal((await turn.ask({ question: 'Which city?', choices: ['Paris', 'Rome'] }, 'call-1')).questionId, asked.questionId);
+      await new Promise(resolve => { release = resolve; });
+    }
+    return 'Done';
+  }});
+  t.after(async () => { release?.(); await fixtureRun.close(); });
+  const {service} = fixtureRun;
+  const work = service.createAssistant({name: 'Travel'});
+  assert.throws(() => service.enqueueUser(work.id, {text: 'Paris', replyTo: 'missing'}), {status: 409});
+  service.enqueueUser(work.id, {text: 'Plan the trip'});
+  for (let i = 0; i < 20 && !release; i++) await setImmediate();
+  assert.deepEqual(asked, {accepted: true, questionId: asked.questionId,
+    note: 'The answer arrives later as a new user message. Continue the work that does not depend on it.'});
+  // The question is in the conversation and takes an answer. Nothing waits for it: the run is still working.
+  const question = service.messages(work.id).find(message => message.id === asked.questionId);
+  assert.deepEqual([question.kind, question.text, question.choices, question.needsReply], ['question', 'Which city?', ['Paris', 'Rome'], true]);
+  // The answer reaches the run that asked as an inserted message, and the conversation history is only appended to.
+  service.enqueueUser(work.id, {text: 'Paris', replyTo: asked.questionId});
+  assert.deepEqual(seen[0].steered, [{text: 'Paris', note: 'This is the answer of the user to your question "Which city?". Use it now and do not ask the same question again.'}]);
+  assert.equal(service.messages(work.id).filter(message => message.kind === 'question').length, 1);
+  assert.equal(service.messages(work.id).find(message => message.id === asked.questionId).needsReply, false);
+  assert.throws(() => service.enqueueUser(work.id, {text: 'Rome', replyTo: asked.questionId}), {status: 409});
+  release();
+  for (let i = 0; i < 20; i++) await setImmediate();
+  service.enqueueUser(work.id, {text: 'Second task'});
+  for (let i = 0; i < 20 && !later; i++) await setImmediate();
+  assert.equal(service.messages(work.id).find(message => message.id === later.questionId).needsReply, true);
+  assert.deepEqual(seen[1].steered, []);
+  // When the answer arrives after the run that asked has ended, it starts a new turn and the history only grows.
+  const before = service.messages(work.id).length;
+  service.enqueueUser(work.id, {text: 'About 2000', replyTo: later.questionId});
+  for (let i = 0; i < 20 && seen.length < 3; i++) await setImmediate();
+  assert.equal(seen[2].instruction, 'About 2000');
+  assert.equal(seen[2].steered.length, 0);
+  assert.equal(service.messages(work.id).find(message => message.id === later.questionId).needsReply, false);
+  assert.equal(service.messages(work.id).filter(message => message.role === 'user').map(message => message.text).join('|'),
+    'Plan the trip|Paris|Second task|About 2000');
+  assert.ok(service.messages(work.id).length >= before + 2);
+});
+
+test('a scheduled message from Chat keeps its origin and joins a running conversation', async t => {
+  const sources = [];
+  const steered = [];
+  let release;
+  const fixtureRun = fixture({ async run(turn) {
+    sources.push(turn.run.source ?? null);
+    if (turn.run.instruction === 'First') {
+      turn.attachSteer(input => { steered.push(input); return true; });
+      await new Promise(resolve => { release = resolve; });
+    }
+    return 'Done';
+  }});
+  t.after(() => fixtureRun.close());
+  const {service} = fixtureRun;
+  const work = service.createAssistant({name: 'Work'});
+  const origin = {module: 'chat', kind: 'schedule', taskId: 'task-1', taskName: 'Briefing'};
+  assert.throws(() => service.enqueueUser(work.id, {text: 'x', source: {module: 'chat', kind: 'delegation'}}), {status: 400});
+  assert.throws(() => service.enqueueUser(work.id, {text: 'x', source: {module: 'chat', kind: 'schedule', taskName: 'Briefing'}}), {status: 400});
+  service.enqueueUser(work.id, {text: 'First'});
+  for (let i = 0; i < 20 && !release; i++) await setImmediate();
+  assert.ok(release, 'the first turn is running');
+  service.enqueueUser(work.id, {text: 'Daily brief', source: origin});
+  // The running turn takes the task as an inserted message that says where it came from.
+  assert.deepEqual(steered, [{text: 'Daily brief', note: scheduleNote(origin)}]);
+  release();
+  for (let i = 0; i < 20; i++) await setImmediate();
+  service.enqueueUser(work.id, {text: 'Later brief', source: origin});
+  for (let i = 0; i < 20 && sources.length < 2; i++) await setImmediate();
+  assert.deepEqual(sources, [null, origin]);
+  assert.deepEqual(service.messages(work.id).filter(message => message.role === 'user').map(message =>
+    [message.text, message.source?.taskName]), [['First', undefined], ['Daily brief', 'Briefing'], ['Later brief', 'Briefing']]);
+});
+
+test('the rule stays with its creator but runs under the selected Assistant, manually and on schedule', async t => {
+  const observed = [];
+  const f = fixture({async run({assistant, notify}) { observed.push(assistant.instruction); notify('Ready'); return 'Done'; }});
+  t.after(() => f.close());
+  const {service} = f;
+  const a = service.createAssistant({name: 'A', instruction: 'first'});
+  const b = service.createAssistant({name: 'B', instruction: 'second'});
+  const input = {type: 'schedule', task: 'Check messages', target: {module: 'ambient', assistant_id: b.id},
+    schedule: {unit: 'minute', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC'}};
+  await assert.rejects(service.createRule(a.id, {...input, target: {module: 'ambient', assistant_id: 'missing'}}), {status: 404});
+  const rule = await service.createRule(a.id, input);
+  assert.equal((await service.editRule(a.id, rule.id, {enabled: false})).target.assistantId, b.id);
+  await service.editRule(a.id, rule.id, {enabled: true});
+  service.manualRun(a.id, rule.id);
+  await setImmediate();
+  f.advance(60_000);
+  await service.tick();
+  await setImmediate();
+  assert.deepEqual(observed, ['second', 'second']);
+  assert.equal(service.messages(a.id).length, 0);
+  assert.equal(service.messages(b.id).length, 2);
+  assert.deepEqual(service.runs(a.id, rule.id).map(r => r.status), ['completed', 'completed']);
+  await service.removeAssistant(b.id);
+  assert.throws(() => service.manualRun(a.id, rule.id), {status: 404});
+  f.advance(60_000);
+  await service.tick();
+  assert.equal(service.runs(a.id, rule.id)[0].status, 'failed');
+  assert.equal(observed.length, 2);
+});
+
+test('pausing and resuming preserves both kinds of persisted Chat destination', async t => {
+  const f = fixture({});
+  t.after(() => f.close());
+  const {service} = f;
+  const {id} = service.createAssistant({name: 'A'});
+  for (const target of [{module: 'chat', thread_id: 'existing'},
+    {module: 'chat', title: 'Report', organization: 'project', collection_id: 'reports'}]) {
+    const rule = await service.createRule(id, {type: 'schedule', target, task: 'Prepare report',
+      schedule: {unit: 'minute', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC'}});
+    const paused = await service.editRule(id, rule.id, {enabled: false});
+    assert.equal(paused.nextRunAt, null);
+    assert.deepEqual(paused.target, rule.target);
+    f.advance(60_000);
+    await service.tick();
+    assert.deepEqual(service.runs(id, rule.id), []);
+    assert.deepEqual((await service.editRule(id, rule.id, {enabled: true})).target, rule.target);
+    service.removeRule(id, rule.id);
+  }
+});
+
+test('startup reconciles legacy completed receipts without repeating the delivery', async t => {
+  const f = fixture({});
+  t.after(() => f.close());
+  const {service, store} = f;
+  const {id} = service.createAssistant({name: 'A'});
+  const rule = await service.createRule(id, {type: 'schedule', task: 'Plan', target: {module: 'chat', thread_id: 'plan'},
+    schedule: {unit: 'day', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC'}});
+  const run = service.manualRun(id, rule.id);
+  const entry = store.get('outbox', run.requestId);
+  store.put('outbox', {...entry, status: 'completed', receipt: {state: 'completed'}}, run.id);
+  service.start();
+  assert.equal(service.runs(id, rule.id)[0].status, 'completed');
+  assert.equal(store.all('outbox').length, 1);
+  assert.notEqual(service.manualRun(id, rule.id).id, run.id);
+});
+
+test('a scheduled task can run in Chat, and its run follows the receipt of each occurrence', async t => {
+  const submissions = [];
+  const reads = [];
+  const received = new Set();
+  const chat = async (path, body) => {
+    // Chat answers a repeated submission with the same receipt instead of running the task twice.
+    const requestId = body ? body.requestId : path.split('/').at(-1);
+    const state = received.has(requestId) ? 'completed' : 'queued';
+    if (!body) reads.push(path);
+    else submissions.push({body});
+    received.add(requestId);
+    return {requestId, state};
+  };
+  const fixtureRun = fixture({ async run() { assert.fail('A task that runs in Chat starts no local run'); } }, [], {chat, code() {}});
+  t.after(() => fixtureRun.close());
+  const {service} = fixtureRun;
+  const work = service.createAssistant({name: 'Work'});
+  const school = service.createAssistant({name: 'School'});
+  const cadence = {unit: 'day', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC'};
+  const created = service.createSchedule(work.id, {name: 'Briefing', task: 'Summarize the release', schedule: cadence,
+    target: {module: 'chat', title: 'Morning brief', organization: 'none'}});
+  // The clock starts at the first possible occurrence, so the task is due a day later.
+  assert.equal(created.nextRunAt, '2026-12-03T09:00:00.000Z');
+  assert.deepEqual(created.target, {module: 'chat', newChat: {title: 'Morning brief', organization: 'none'}});
+  assert.throws(() => service.createSchedule(work.id, {name: 'Bad', task: 'x', schedule: cadence,
+    target: {module: 'chat', title: 'Brief', organization: 'team'}}), {status: 400});
+  assert.throws(() => service.createSchedule(work.id, {name: 'Bad', task: 'x', schedule: cadence,
+    target: {module: 'chat', title: 'Brief', organization: 'project'}}), {status: 400, message: 'Invalid project'});
+  assert.throws(() => service.createSchedule(work.id, {name: 'Bad', task: 'x', schedule: cadence,
+    target: {module: 'chat', organization: 'none'}}), /chat title/);
+  assert.throws(() => service.createSchedule(work.id, {task: 'x', schedule: cadence}), /name/);
+  assert.throws(() => service.createSchedule(work.id, {name: 'Bad', task: 'x', schedule: cadence, target: {module: 'code'}}), /Ambient assistant or Chat/);
+  const existing = service.createSchedule(work.id, {name: 'Review', task: 'Review the thread', schedule: cadence,
+    target: {module: 'chat', thread_id: 'thread-3'}});
+  // The task runs in another Assistant when it names one, and in this Assistant when it names none.
+  const elsewhere = service.createSchedule(work.id, {name: 'School plan', task: 'Plan the week', schedule: cadence,
+    target: {module: 'ambient', assistant_id: school.id}});
+  assert.deepEqual(elsewhere.target, {module: 'ambient', assistantId: school.id});
+  assert.deepEqual(service.rules(school.id).map(rule => rule.id), [elsewhere.id]);
+  const local = service.createSchedule(work.id, {name: 'Local', task: 'Tidy up', schedule: cadence});
+  assert.deepEqual(local.target, {module: 'ambient', assistantId: work.id});
+  // An edit moves a task to Chat at once, and a pause stops its occurrences.
+  const moved = service.editSchedule(local.id, {target: {module: 'chat', title: 'Tidy', organization: 'group', collection_id: 'group-1'}});
+  assert.deepEqual(moved.target, {module: 'chat', newChat: {title: 'Tidy', organization: 'group', collectionId: 'group-1'}});
+  assert.equal(service.editSchedule(elsewhere.id, {enabled: false}).nextRunAt, null);
+  assert.deepEqual(service.schedules().map(task => task.id).sort(), [created.id, existing.id, elsewhere.id, moved.id].sort());
+  assert.equal(service.schedule(moved.id).task, 'Tidy up');
+
+  fixtureRun.advance(Date.parse('2026-12-03T09:00:00Z') - timeStart);
+  await service.tick();
+  await setImmediate();
+  await service.tick();
+  await setImmediate();
+  assert.deepEqual(submissions.map(item => item.body.instruction).sort(), ['Review the thread', 'Summarize the release', 'Tidy up']);
+  const submission = name => submissions.find(item => item.body.instruction === name).body;
+  assert.deepEqual(submission('Summarize the release').target,
+    {module: 'chat', mode: 'request', newChat: {title: 'Morning brief', organization: 'none'}, name: 'Briefing'});
+  assert.deepEqual(submission('Review the thread').target, {module: 'chat', mode: 'request', threadId: 'thread-3', name: 'Review'});
+  assert.deepEqual(Object.keys(submission('Summarize the release')).sort(), ['instruction', 'requestId', 'source', 'target']);
+  // What Chat does with the task is not known yet, so the run is not finished.
+  assert.equal(service.runs(work.id, created.id)[0].status, 'running');
+  assert.equal(service.rules(work.id).find(rule => rule.id === created.id).nextRunAt, '2026-12-04T09:00:00.000Z');
+  // A new occurrence waits while the earlier one is still pending in Chat.
+  fixtureRun.advance(86_400_000);
+  await service.tick();
+  assert.equal(submissions.filter(item => item.body.instruction === 'Summarize the release').length, 1);
+  assert.equal(service.runs(work.id, created.id)[0].status, 'skipped');
+  // The receipt of Chat ends the run.
+  fixtureRun.advance(11_000);
+  await service.tick();
+  await setImmediate();
+  assert.equal(service.runs(work.id, created.id).find(run => run.status !== 'skipped').status, 'completed');
+  // The rule kept its cadence: its next occurrence skipped while the first one was pending, then Chat finished it.
+  assert.deepEqual(service.runs(work.id, moved.id).map(run => run.status), ['skipped', 'completed']);
+  // While the task waits in Chat, Ambient reads its receipt with the same request ID instead of sending it again.
+  assert.equal(reads.length, 3);
+  assert.ok(reads.every(path => submissions.some(item => path.endsWith(item.body.requestId))));
+  service.deleteSchedule(created.id);
+  assert.throws(() => service.schedule(created.id), {status: 404});
+});
+
+test('the edit tool of a scheduled task takes only the fields that change', async t => {
+  testModel(t);
+  let checked = false;
+  const harness = artifactDriver(async () => {
+    const create = harness.registered.find(item => item.name === 'create_scheduled_task');
+    const edit = harness.registered.find(item => item.name === 'edit_scheduled_task');
+    assert.ok(create.parameters.required.includes('schedule'));
+    assert.deepEqual(create.parameters.properties.schedule.required, ['unit', 'startDate', 'time', 'timeZone']);
+    // A pause names the task and nothing else: the schedule is sent only when the timing changes.
+    assert.deepEqual(edit.parameters.required, ['task_id']);
+    // A schedule that is sent is still complete.
+    assert.deepEqual(edit.parameters.properties.schedule.required, create.parameters.properties.schedule.required);
+    assert.match(edit.description, /schedule only when the timing changes/);
+    checked = true;
+  });
+  const f = fixture(harness.driver, [], undefined, []);
+  t.after(async () => { await f.close(); await harness.driver.close(); });
+  f.service.enqueueUser(f.service.createAssistant({name: 'Work'}).id, {text: 'Which tools exist?'});
+  for (let i = 0; i < 20 && !checked; i++) await setImmediate();
+  assert.equal(checked, true);
+});
+
+test('a task made in Assistant settings without a name is paused and retargeted from a conversation', async t => {
+  const cadence = {unit: 'day', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC'};
+  const executed = [];
+  const asked = [];
+  let taskId;
+  const f = fixture({async run(turn) {
+    if (turn.run.kind === 'schedule') { executed.push(turn.assistant.name); turn.notify('Done'); return 'Done'; }
+    if (turn.run.kind !== 'message') return 'Done';
+    // The model sends only what changes. A pause carries neither a name nor a schedule.
+    const changes = {
+      pause: {enabled: false},
+      whole: {schedule: cadence, task: 'Monthly report', enabled: true},
+      move: {target: {module: 'ambient', assistant_id: f.executor}},
+      here: {target: {module: 'ambient'}},
+      text: {task: 'Keep the executor'},
+    };
+    asked.push(turn.editSchedule(taskId, changes[turn.run.instruction]));
+    turn.notify('Updated.', true);
+    return 'Done';
+  }});
+  t.after(() => f.close());
+  const {service} = f;
+  const a = service.createAssistant({name: 'A'});
+  const b = service.createAssistant({name: 'B'});
+  const c = service.createAssistant({name: 'C'});
+  f.executor = b.id;
+  // Assistant settings make a task with no name.
+  const rule = await service.createRule(a.id, {type: 'schedule', task: 'Weekly report', schedule: cadence});
+  assert.equal(service.schedule(rule.id).name, '');
+  taskId = rule.id;
+  const say = async (assistant, text) => {
+    const before = asked.length;
+    service.enqueueUser(assistant, {text});
+    for (let i = 0; i < 20 && asked.length === before; i++) await setImmediate();
+    assert.equal(asked.length, before + 1, 'the conversation reached the tool');
+    return asked.at(-1);
+  };
+  // A conversation pauses it with the one field that changes, and with the whole original schedule.
+  const paused = await say(a.id, 'pause');
+  assert.equal(paused.enabled, false);
+  assert.equal(paused.name, '');
+  assert.deepEqual(paused.schedule, service.schedule(rule.id).schedule);
+  f.advance(3 * 86_400_000);
+  await service.tick();
+  await setImmediate();
+  assert.deepEqual(service.runs(a.id, rule.id), [], 'a paused task does not run');
+  const whole = await say(a.id, 'whole');
+  assert.equal(whole.enabled, true);
+  assert.equal(whole.task, 'Monthly report');
+  service.manualRun(a.id, rule.id);
+  for (let i = 0; i < 20 && executed.length < 1; i++) await setImmediate();
+  assert.deepEqual(executed, ['A']);
+  assert.equal(service.runs(a.id, rule.id).length, 1);
+  // A new executor leaves the task and its run history with the Assistant that owns it.
+  assert.equal((await say(a.id, 'move')).target.assistantId, b.id);
+  service.manualRun(a.id, rule.id);
+  for (let i = 0; i < 20 && executed.length < 2; i++) await setImmediate();
+  assert.deepEqual(executed, ['A', 'B']);
+  // The history lists the latest run first.
+  assert.deepEqual(service.runs(a.id, rule.id).map(run => run.assistantId), [b.id, a.id]);
+  assert.deepEqual(service.rules(a.id).map(item => item.id), [rule.id]);
+  assert.deepEqual(service.rules(b.id), []);
+  // The settings page keeps the owner as well, and an edit from another conversation that leaves the target
+  // alone changes nothing about where it runs.
+  await service.editRule(a.id, rule.id, {target: {module: 'ambient', assistant_id: a.id}});
+  assert.equal((await say(c.id, 'text')).target.assistantId, a.id);
+  // A target that names no Assistant is the one that is speaking.
+  assert.equal((await say(b.id, 'here')).target.assistantId, b.id);
+  assert.deepEqual(service.rules(b.id), []);
+  assert.equal(service.runs(a.id, rule.id).length, 2);
+  // The same task and history are found again after a restart.
+  const folder = mkdtempSync(join(tmpdir(), 'ambient-task-owner-'));
+  const store = createStore(folder + '/ambient.sqlite');
+  for (const [kind, owner] of [['assistant', ''], ['rule', 'assistantId'], ['message', 'assistantId'], ['run', 'ruleOwnerId']]) {
+    for (const record of f.store.all(kind)) store.put(kind, record, record[owner] ?? '');
+  }
+  const reopened = createAmbient({store, driver: {async run() {}}, logger: {warn() {}}, connector: async () => ({}), peers: {}});
+  try {
+    assert.deepEqual(reopened.rules(a.id).map(item => item.id), [rule.id]);
+    assert.equal(reopened.schedule(rule.id).target.assistantId, b.id);
+    assert.deepEqual(reopened.runs(a.id, rule.id).map(run => run.assistantId), [b.id, a.id]);
+    assert.deepEqual(reopened.rules(b.id), []);
+  } finally {
+    await reopened.stop();
+    store.close();
+    rmSync(folder, {recursive: true, force: true});
+  }
+});
+
+test('a mail event is answered or forwarded only for the message it reported, sent or saved as a draft', async t => {
+  const source = {id: 'outlook:mail', kind: 'mail', provider: 'outlook', readEnabled: true, draftEnabled: true, allowAutoReply: true};
+  let refused = false;
+  const f = fixture({async classify() { return {decision: 'must'}; }, async run(turn) {
+    // A refused target throws before any request is made.
+    const act = async (action, fields, message) => turn.sourceAction(action, fields, null, message, undefined, action + fields.mode, 'mail');
+    for (const [action, mode] of [['send_mail', 'reply'], ['send_mail', 'reply_all'], ['send_mail', 'forward'],
+      ['create_mail_draft', 'reply'], ['create_mail_draft', 'reply_all'], ['create_mail_draft', 'forward'], ['draft_reply', undefined]]) {
+      await assert.rejects(act(action, {mode, to: ['team@example.test'], text: 'Note'}, 'another-message'), {status: 403});
+    }
+    refused = true;
+    // The message the event reported is accepted for each of them.
+    await act('send_mail', {mode: 'reply', text: 'Thanks'});
+    await act('send_mail', {mode: 'forward', to: ['team@example.test']});
+    await act('create_mail_draft', {mode: 'forward', to: ['team@example.test']});
+    // A new message and an existing draft are not tied to the triggering message.
+    await act('send_mail', {mode: 'new', to: ['team@example.test'], text: 'Hello'}, 'another-message');
+    await act('send_mail_draft', {}, 'draft-id');
+  }}, [{cursor: 1, id: 'event', resourceId: 'trigger', sourceId: source.id, occurredAt: '2026-12-02T09:01Z'}], undefined, [source]);
+  t.after(() => f.close());
+  const assistant = f.service.createAssistant({ name: 'Mail assistant' });
+  const rule = await f.service.createRule(assistant.id, { type: 'connector', sourceId: source.id, mustWhen: 'An email arrived', mustTask: 'Answer it' });
+  f.advance(120_000);
+  await f.service.tick();
+  for (let i = 0; i < 20 && !refused; i++) await setImmediate();
+  assert.equal(refused, true);
+  const sent = f.calls.filter(call => call.path === '/internal/v1/actions').map(call => [call.body.action, call.body.resourceId, call.body.input.mode]);
+  assert.deepEqual(sent, [['send_mail', 'trigger', 'reply'], ['send_mail', 'trigger', 'forward'], ['create_mail_draft', 'trigger', 'forward'],
+    ['send_mail', 'another-message', 'new'], ['send_mail_draft', 'draft-id', undefined]]);
+  assert.equal(f.service.runs(assistant.id, rule.id)[0].status, 'completed');
+});
+
+test('the message tool serves a scheduled or event run with one message, and stays out of a delegation', async t => {
+  testModel(t);
+  const calls = [];
+  const allowed = [];
+  const { driver, registered, available, agent } = artifactDriver(async () => {
+    const message = registered.find(item => item.name === 'message');
+    const open = available(message.name);
+    allowed.push(open);
+    if (open) await message.execute({ text: 'The report is ready.' }, { agent });
+  });
+  t.after(() => driver.close());
+  const turn = { instruction: 'Check the report', availableSources: [], signal: new AbortController().signal,
+    notify(value, final) { calls.push([value, final]); return { delivered: true }; } };
+  await driver.run({ ...turn, assistant: { id: 'assistant-1', name: 'Work' }, run: { id: 'run-1', kind: 'schedule' } });
+  await driver.run({ ...turn, assistant: { id: 'assistant-2', name: 'Work' }, run: { id: 'run-2', kind: 'connector' } });
+  await driver.run({ ...turn, assistant: { id: 'assistant-3', name: 'Work' }, run: { id: 'run-3', kind: 'delegation' } });
+  assert.deepEqual(allowed, [true, true, false]);
+  assert.deepEqual(calls, [['The report is ready.', false], ['The report is ready.', false]]);
+});
+
+test('a background run shows one message and tells the model that a second one was not sent', async t => {
+  const notes = [];
+  const f = fixture({ async run(turn) {
+    notes.push(turn.notify('The report is ready.', true));
+    notes.push(turn.notify('A second note.'));
+    return 'Done';
+  } });
+  t.after(() => f.close());
+  const owner = f.service.createAssistant({ name: 'Work' });
+  const rule = await f.service.createRule(owner.id, { type: 'schedule', task: 'Check the report',
+    schedule: { unit: 'minute', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC' } });
+  f.service.manualRun(owner.id, rule.id);
+  await setImmediate();
+  assert.deepEqual(notes, [{ delivered: true }, { delivered: false, note: 'This run already sent its message.' }]);
+  assert.deepEqual(brief(f.service.messages(owner.id)), [['assistant', 'The report is ready.', false]]);
+  assert.equal(f.service.runs(owner.id, rule.id)[0].status, 'completed');
+});
+
+test('search_ambient_message reaches the Assistant messages for the model and for a peer', async t => {
+  const f = fixture({ async run(turn) {
+    turn.notify('Working on the budget.', false);
+    turn.notify('The budget is ready.', true);
+    return 'Done';
+  } });
+  t.after(() => f.close());
+  const work = f.service.createAssistant({ name: 'Budget planner' });
+  const home = f.service.createAssistant({ name: 'Home' });
+  f.service.enqueueUser(work.id, { text: 'Plan the budget for Q1' });
+  await setImmediate();
+  f.service.enqueueUser(work.id, { text: 'Thanks' });
+  await setImmediate();
+  f.service.enqueueUser(home.id, { text: 'Plan the garden' });
+  await setImmediate();
+  // Five messages of Work match and its name returns its latest message; Home only has the two replies.
+  const { hits } = f.service.searchMessages({ query: 'budget' });
+  assert.deepEqual(hits.map(hit => [hit.role, hit.text, hit.title_match ?? false, hit.context.length]), [
+    ['user', 'Plan the budget for Q1', false, 5],
+    ['assistant', 'Working on the budget.', false, 6],
+    ['assistant', 'The budget is ready.', false, 6],
+    ['assistant', 'Working on the budget.', false, 6],
+    ['assistant', 'The budget is ready.', false, 5],
+    ['assistant', 'The budget is ready.', true, 5],
+    ['assistant', 'Working on the budget.', false, 3],
+    ['assistant', 'The budget is ready.', false, 3],
+  ]);
+  assert.deepEqual(hits.map(hit => hit.assistant_id), [work.id, work.id, work.id, work.id, work.id, work.id, home.id, home.id]);
+  assert.equal(hits[0].assistant_name, 'Budget planner');
+  assert.equal(hits[6].assistant_name, 'Home');
+  assert.equal(hits[0].omitted_after, 1);
+  assert.deepEqual(hits[4].context.map(item => item.role), ['assistant', 'assistant', 'user', 'assistant', 'assistant']);
+  assert.equal(hits[4].omitted_before, 1);
+  // A peer such as Chat reads the same search through the internal route.
+  const token = 'peer-token-0123456789abcdef';
+  const handler = createHttpHandler(f.service, { token });
+  const call = async (method, url, body, auth = token) => {
+    const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
+    Object.assign(req, { method, url, headers: { authorization: 'Bearer ' + auth } });
+    const res = { statusCode: 200, setHeader() {}, end(value) { this.body = value; } };
+    await handler(req, res);
+    return [res.statusCode, JSON.parse(res.body)];
+  };
+  const [status, body] = await call('POST', '/internal/v1/messages/search', { query: 'garden', assistant_id: home.id });
+  assert.equal(status, 200);
+  assert.deepEqual(body.hits.map(hit => [hit.assistant_id, hit.text, hit.context.map(item => item.role)]),
+    [[home.id, 'Plan the garden', ['user', 'assistant', 'assistant']]]);
+  assert.deepEqual(await call('GET', '/internal/v1/messages/search'), [405, { error: 'Method not allowed.' }]);
+  assert.deepEqual(await call('POST', '/internal/v1/messages/search', {}, 'wrong'), [401, { error: 'Authentication required.' }]);
+  assert.deepEqual(await call('POST', '/internal/v1/messages/search', { query: '' }), [400, { error: 'Enter a message search of up to 180 characters.' }]);
+});
+
+test('search_ambient_message, list_code_computers and artifact_edit pass their arguments to the run', async t => {
+  testModel(t);
+  const calls = [];
+  const clean = fields => Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
+  const saved = { id: 'doc-1', kind: 'document', title: 'Plan', revisionId: 'revision-2' };
+  const harness = artifactDriver(async () => {
+    const { registered, available, agent } = harness;
+    const byName = name => registered.find(item => item.name === name);
+    const search = byName('search_ambient_message');
+    assert.deepEqual(Object.keys(search.parameters.properties), ['query', 'regex', 'case_sensitive', 'assistant_id', 'after', 'before', 'limit']);
+    assert.equal(available(search.name), true);
+    assert.equal(available(search.name, { id: 'someone-else' }), false);
+    assert.equal(await search.execute({ query: 'budget', assistant_id: 'a1' }, { agent }), '{"hits":[],"truncated":false}');
+    assert.deepEqual(await byName('list_code_computers').execute({ device_id: 'mac1' }, { agent }), '{"devices":["mac1"]}');
+    const edit = byName('artifact_edit');
+    assert.deepEqual(Object.keys(edit.parameters.properties), ['id', 'old_string', 'new_string', 'replace_all', 'markdown', 'title', 'base_revision_id', 'create_revision']);
+    assert.equal(registered.some(item => ['artifact_create_document', 'artifact_edit_document', 'ambient', 'code_targets', 'notify_user'].includes(item.name)), false);
+    assert.equal(await edit.execute({ id: 'doc-1', old_string: 'draft', new_string: 'final', base_revision_id: 'revision-1', create_revision: true }, { agent }), JSON.stringify(saved));
+    assert.equal(await edit.execute({ id: 'doc-1', markdown: '# Plan', title: 'Plan v2' }, { agent }), JSON.stringify(saved));
+  });
+  t.after(() => harness.driver.close());
+  await harness.driver.run({ assistant: { id: 'assistant-1', name: 'Work' }, run: { id: 'run-1', kind: 'message' }, instruction: 'Edit the plan',
+    availableSources: [], signal: new AbortController().signal,
+    searchAmbientMessages(args) { calls.push(['search', args]); return { hits: [], truncated: false }; },
+    codeTargets(key) { calls.push(['code', key]); return { devices: ['mac1'] }; },
+    async artifactAction(action, fields) { calls.push([action, clean(fields)]); return saved; },
+  });
+  assert.deepEqual(calls, [
+    ['search', { query: 'budget', assistant_id: 'a1' }],
+    ['code', 'mac1'],
+    ['edit', { id: 'doc-1', old_string: 'draft', new_string: 'final', create_revision: true, baseRevisionId: 'revision-1' }],
+    ['edit', { id: 'doc-1', markdown: '# Plan', title: 'Plan v2' }],
+  ]);
+  // A turn without the search keeps the tool out of the model's reach.
+  const bare = artifactDriver(async () => {
+    assert.equal(bare.available('search_ambient_message'), false);
+  });
+  t.after(() => bare.driver.close());
+  await bare.driver.run({ assistant: { id: 'assistant-2', name: 'Work' }, run: { id: 'run-2', kind: 'message' },
+    instruction: 'Nothing', availableSources: [], signal: new AbortController().signal });
+});
+
+test('search tools expose search_type and forward scopes, incomplete results and service errors', async t => {
+  testModel(t);
+  const calls = [];
+  const chatId = '11111111-1111-4111-8111-111111111111';
+  const branchId = '22222222-2222-4222-8222-222222222222';
+  const hit = { id: 'H-a1b2c3d4', chat_id: chatId, branch_id: branchId, message_id: 7, title: 'Release',
+    project_id: null, role: 'user', date: '2026-12-01', excerpt: 'release' };
+  const artifactResult = { items: [], nextOffset: null, incomplete: true };
+  let scriptError;
+  let done = false;
+  const harness = artifactDriver(async () => {
+    try {
+      const { registered, agent } = harness;
+      const tool = name => registered.find(item => item.name === name);
+      const chats = tool('search_chats');
+      const artifacts = tool('artifact_search');
+      const excerpt = tool('read_chat_excerpt');
+      for (const field of [chats, artifacts].map(item => item.parameters.properties.search_type)) {
+        assert.equal(field.type, 'string');
+        assert.deepEqual(field.enum, ['exact_text', 'semantic']);
+        assert.match(field.description, /semantic/i);
+      }
+      assert.match(chats.description, /^Search past chat titles and visible messages\./);
+      assert.match(chats.description, /search_type/);
+      assert.match(chats.description, /semantic/i);
+      assert.match(chats.description, /incomplete/i);
+      assert.ok(chats.description.includes('v\\d+\\.\\d+'));
+      assert.match(artifacts.description, /search_type/);
+      assert.match(artifacts.description, /titles only/i);
+      assert.match(artifacts.description, /browse/i);
+      assert.match(artifacts.description, /incomplete/i);
+      const exec = { agent, signal: new AbortController().signal };
+      assert.deepEqual(JSON.parse(await chats.execute({ query: 'release', regex: true, case_sensitive: true,
+        project_id: 'project-1', chat_id: chatId, after: '2026-11-01', before: '2026-12-01', limit: 5 }, exec)), { hits: [] });
+      assert.deepEqual(JSON.parse(await chats.execute({ query: 'launch', search_type: 'semantic',
+        project_id: 'project-1', chat_id: chatId, after: '2026-11-01', before: '2026-12-01', limit: 3 }, exec)),
+        { hits: [hit], incomplete: true, search_type: 'semantic' });
+      await excerpt.execute({ ref: hit.id, before: 1, after: 2 }, exec);
+      await assert.rejects(() => chats.execute({ query: 'launch', search_type: 'semantic', regex: true }, exec),
+        error => error.status === 400 && /only accepts exact_text/.test(error.message));
+      await assert.rejects(() => chats.execute({ query: 'launch', search_type: 'semantic', case_sensitive: true }, exec),
+        error => error.status === 400 && /only accepts exact_text/.test(error.message));
+      await assert.rejects(() => chats.execute({ query: 'unavailable', search_type: 'semantic' }, exec),
+        error => error.status === 503 && /not enabled/.test(error.message));
+      assert.deepEqual(JSON.parse(await artifacts.execute({ content: false, search_type: 'semantic', offset: 2,
+        kind: 'document', project_id: 'project-1', thread_id: 'thread-1', assistant_id: 'assistant-1' }, exec)),
+        { ...artifactResult, search_type: 'semantic' });
+      assert.deepEqual(JSON.parse(await artifacts.execute({ query: '', content: false, search_type: 'exact_text' }, exec)),
+        { ...artifactResult, search_type: 'exact_text' });
+      assert.deepEqual(JSON.parse(await artifacts.execute({ query: 'report', content: true }, exec)), artifactResult);
+      await assert.rejects(() => artifacts.execute({ query: 'unavailable', search_type: 'semantic' }, exec),
+        error => error.status === 503 && /temporarily unavailable/.test(error.message));
+    } catch (error) {
+      scriptError = error;
+      throw error;
+    } finally {
+      done = true;
+    }
+  });
+  const f = fixture(harness.driver, [], { async chat(path, request) {
+    if (path === '/internal/v1/personalization') return;
+    const body = JSON.parse(JSON.stringify(request));
+    calls.push([path, body]);
+    if (path === '/internal/v1/chats/search') {
+      if (body.search_type === 'semantic' && (body.regex === true || body.case_sensitive === true)) {
+        throw new HttpError(400, 'Semantic search only accepts exact_text; remove regex or case_sensitive.');
+      }
+      if (body.query === 'unavailable') throw new HttpError(503, 'Semantic search is not enabled. Use exact_text.');
+      return body.search_type === 'semantic' ? { hits: [hit], incomplete: true, search_type: 'semantic' } : { hits: [] };
+    }
+    if (path === '/internal/v1/artifacts') {
+      if (body.query === 'unavailable') {
+        throw new HttpError(503, 'Semantic search is temporarily unavailable. Retry or use exact_text.');
+      }
+      return body.search_type === undefined ? artifactResult : { ...artifactResult, search_type: body.search_type };
+    }
+    if (path === '/internal/v1/chats/excerpt') {
+      return { hits: [{ ...hit, excerpt: 'release context' }], next_cursor: null };
+    }
+    throw new Error('Unexpected Chat request: ' + path);
+  } });
+  t.after(async () => { await f.close(); await harness.driver.close(); });
+  const assistant = f.service.createAssistant({ name: 'Work' });
+  f.service.enqueueUser(assistant.id, { text: 'Find the release notes.' });
+  for (let i = 0; i < 50 && !done; i++) await setImmediate();
+  assert.equal(done, true, 'the tool script finished');
+  if (scriptError) throw scriptError;
+  assert.deepEqual(calls.map(([path]) => path), [
+    '/internal/v1/chats/search', '/internal/v1/chats/search', '/internal/v1/chats/excerpt',
+    '/internal/v1/chats/search', '/internal/v1/chats/search', '/internal/v1/chats/search',
+    '/internal/v1/artifacts', '/internal/v1/artifacts', '/internal/v1/artifacts', '/internal/v1/artifacts',
+  ]);
+  assert.deepEqual(calls[0][1], { query: 'release', regex: true, case_sensitive: true, project_id: 'project-1',
+    chat_id: chatId, after: '2026-11-01', before: '2026-12-01', limit: 5 });
+  assert.equal(Object.hasOwn(calls[0][1], 'search_type'), false);
+  assert.deepEqual(calls[1][1], { query: 'launch', search_type: 'semantic', project_id: 'project-1',
+    chat_id: chatId, after: '2026-11-01', before: '2026-12-01', limit: 3 });
+  assert.deepEqual(calls[2][1], { before: 1, after: 2, chat_id: chatId, branch_id: branchId, message_id: 7 });
+  assert.deepEqual(calls[3][1], { query: 'launch', search_type: 'semantic', regex: true });
+  assert.deepEqual(calls[4][1], { query: 'launch', search_type: 'semantic', case_sensitive: true });
+  assert.deepEqual(calls[5][1], { query: 'unavailable', search_type: 'semantic' });
+  assert.deepEqual(calls[6][1], { content: false, search_type: 'semantic', offset: 2, kind: 'document',
+    projectId: 'project-1', threadId: 'thread-1', assistantId: 'assistant-1', action: 'search' });
+  assert.deepEqual(calls[7][1], { query: '', content: false, search_type: 'exact_text', action: 'search' });
+  assert.equal(Object.hasOwn(calls[8][1], 'search_type'), false);
+  assert.deepEqual(calls[8][1], { query: 'report', content: true, action: 'search' });
+  assert.deepEqual(calls[9][1], { query: 'unavailable', search_type: 'semantic', action: 'search' });
+});
+
+test('semantic search rejects legacy or mismatched search_type results while exact_text accepts legacy results', async t => {
+  let failure;
+  let done = false;
+  const paths = [];
+  const f = fixture({ async run(turn) {
+    try {
+      const rejected = (call, pattern) => assert.rejects(call,
+        error => error.status === 502 && pattern.test(error.message));
+      await rejected(() => turn.searchChats({ query: 'legacy', search_type: 'semantic' }, turn.signal), /does not support semantic search/);
+      await rejected(() => turn.searchChats({ query: 'mismatch', search_type: 'semantic' }, turn.signal), /does not support semantic search/);
+      assert.deepEqual(await turn.searchChats({ query: 'legacy' }, turn.signal), { hits: [] });
+      assert.deepEqual(await turn.searchChats({ query: 'legacy', search_type: 'exact_text' }, turn.signal), { hits: [] });
+      assert.deepEqual(await turn.searchChats({ query: 'confirmed', search_type: 'semantic' }, turn.signal),
+        { hits: [], incomplete: true, search_type: 'semantic' });
+      await rejected(() => turn.searchChats({ query: 'other', search_type: 'exact_text' }, turn.signal), /different search type/);
+      await rejected(() => turn.artifactAction('search', { query: 'legacy', search_type: 'semantic' }, turn.signal), /does not support semantic search/);
+      await rejected(() => turn.artifactAction('search', { query: 'mismatch', search_type: 'semantic' }, turn.signal), /does not support semantic search/);
+      assert.deepEqual(await turn.artifactAction('search', { query: 'legacy' }, turn.signal), { items: [] });
+      assert.deepEqual(await turn.artifactAction('search', { query: 'legacy', search_type: 'exact_text' }, turn.signal), { items: [] });
+      assert.deepEqual(await turn.artifactAction('search', { query: 'confirmed', search_type: 'semantic' }, turn.signal),
+        { items: [], incomplete: true, search_type: 'semantic' });
+      await rejected(() => turn.artifactAction('search', { query: 'other', search_type: 'exact_text' }, turn.signal), /different search type/);
+    } catch (error) { failure = error; throw error; } finally { done = true; }
+  } }, [], { async chat(path, request) {
+    if (path === '/internal/v1/personalization') return;
+    paths.push(path);
+    const body = JSON.parse(JSON.stringify(request));
+    if (path === '/internal/v1/chats/search') {
+      if (body.query === 'legacy') return { hits: [] };
+      if (body.query === 'mismatch') return { hits: [], search_type: 'exact_text' };
+      if (body.query === 'confirmed') return { hits: [], incomplete: true, search_type: 'semantic' };
+      if (body.query === 'other') return { hits: [], search_type: 'semantic' };
+    }
+    if (path === '/internal/v1/artifacts') {
+      if (body.query === 'legacy') return { items: [] };
+      if (body.query === 'mismatch') return { items: [], search_type: 'exact_text' };
+      if (body.query === 'confirmed') return { items: [], incomplete: true, search_type: 'semantic' };
+      if (body.query === 'other') return { items: [], search_type: 'semantic' };
+    }
+    throw new Error('Unexpected Chat request: ' + path);
+  } });
+  t.after(() => f.close());
+  const assistant = f.service.createAssistant({ name: 'Work' });
+  f.service.enqueueUser(assistant.id, { text: 'Check the search response contract.' });
+  for (let i = 0; i < 50 && !done; i++) await setImmediate();
+  assert.equal(done, true, 'the service test script finished');
+  if (failure) throw failure;
+  assert.equal(paths.filter(path => path === '/internal/v1/chats/search').length, 6);
+  assert.equal(paths.filter(path => path === '/internal/v1/artifacts').length, 6);
+});
+
+test('artifact_read passes located reads with imageModel and saves inline PNG locally', async t => {
+  testModel(t);
+  const calls = [];
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+  const base64 = png.toString('base64');
+  const encoded = base64.slice(0, 24);
+  const store = attachmentStore();
+  const clean = fields => Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
+  const seeing = artifactDriver(async () => {
+    const read = seeing.registered.find(item => item.name === 'artifact_read');
+    assert.deepEqual(Object.keys(read.parameters.properties), ['id', 'revision_id', 'list_revisions', 'offset', 'page', 'sheet', 'range', 'image', 'bbox', 'ocr', 'at_seconds', 'transcribe']);
+    assert.match(read.parameters.properties.at_seconds.description, /seconds/);
+    assert.match(read.parameters.properties.ocr.description, /Chinese and English/);
+    assert.match(read.description, /64 MiB/);
+    assert.match(read.description, /ffmpeg/);
+    const exec = { agent: seeing.agent, signal: new AbortController().signal };
+    await read.execute({ id: 'file-1', list_revisions: true, offset: 30 }, exec);
+    const located = await read.execute({ id: 'file-1', page: 2, sheet: 'Sheet1', range: 'A1:B2', ocr: true }, exec);
+    assert.equal(located.image, undefined);
+    assert.deepEqual(JSON.parse(located.text), { id: 'file-1', kind: 'file', text: 'Page 2' });
+    const viewed = await read.execute({ id: 'file-1', page: 3, image: 1 }, exec);
+    assert.deepEqual(JSON.parse(viewed.text), { id: 'file-1', kind: 'file', text: 'Page 3' });
+    assert.doesNotMatch(viewed.text, new RegExp(encoded));
+    const ref = JSON.parse(viewed.image);
+    assert.equal(ref.attachmentId, store.images[0].ref.attachmentId);
+    assert.deepEqual(store.images[0].data, png);
+    const parts = read.output.render({}, viewed);
+    assert.deepEqual(parts.map(part => part.type), ['text', 'image']);
+    assert.equal(parts[1].attachment.attachmentId, ref.attachmentId);
+    const media = await read.execute({ id: 'file-1', at_seconds: 5, transcribe: true, ocr: true }, exec);
+    assert.equal(JSON.parse(media.text).transcript, 'A short spoken sentence.');
+    assert.doesNotMatch(media.text, new RegExp(encoded));
+    assert.ok(media.image);
+    await assert.rejects(() => read.execute({ id: 'file-1' }, { agent: { id: 'other' } }), /unavailable/);
+  }, { async resolveModelInfo(provider, model) { assert.deepEqual([provider, model], ['test', 'test-model']); return { inputModalities: ['text', 'image'] }; } },
+  { attachments: store });
+  t.after(() => seeing.driver.close());
+  await seeing.driver.run({ assistant: { id: 'assistant-1', name: 'Work' }, run: { id: 'run-1', kind: 'message' }, instruction: 'Read it',
+    availableSources: [], signal: new AbortController().signal,
+    async artifactAction(action, fields) {
+      calls.push([action, clean(fields)]);
+      if (fields.at_seconds !== undefined) return { id: 'file-1', kind: 'file', transcript: 'A short spoken sentence.', nextSeconds: 35, imageData: base64 };
+      return fields.image !== undefined ? { id: 'file-1', kind: 'file', text: 'Page 3', imageData: base64 }
+        : { id: 'file-1', kind: 'file', text: 'Page ' + fields.page };
+    },
+  });
+  assert.deepEqual(calls, [
+    ['read', { id: 'file-1', list_revisions: true, offset: 30, imageModel: true }],
+    ['read', { id: 'file-1', page: 2, sheet: 'Sheet1', range: 'A1:B2', ocr: true, imageModel: true }],
+    ['read', { id: 'file-1', page: 3, image: 1, imageModel: true }],
+    ['read', { id: 'file-1', at_seconds: 5, transcribe: true, ocr: true, imageModel: true }],
+  ]);
+  // A model that cannot view images gets no image part even when the service returns imageData. The binary is
+  // dropped from the text as well, and PDF image/bbox requests still stop before reaching the library.
+  const plainStore = attachmentStore();
+  const plainFields = [];
+  const plain = artifactDriver(async () => {
+    const read = plain.registered.find(item => item.name === 'artifact_read');
+    await assert.rejects(() => read.execute({ id: 'file-1', bbox: [0, 0, 10, 10] }, { agent: plain.agent }), /image-capable model/);
+    const result = await read.execute({ id: 'file-1', ocr: true }, { agent: plain.agent });
+    assert.deepEqual(JSON.parse(result.text), { id: 'file-1', kind: 'file', text: 'OCR text' });
+    assert.equal(result.image, undefined);
+    assert.doesNotMatch(result.text, new RegExp(encoded));
+  }, {}, { attachments: plainStore });
+  t.after(() => plain.driver.close());
+  await plain.driver.run({ assistant: { id: 'assistant-2', name: 'Work' }, run: { id: 'run-2', kind: 'message' }, instruction: 'Read it',
+    availableSources: [], signal: new AbortController().signal,
+    async artifactAction(action, fields) {
+      plainFields.push(clean(fields));
+      return { id: 'file-1', kind: 'file', text: 'OCR text', imageData: base64 };
+    } });
+  assert.deepEqual(plainFields, [{ id: 'file-1', ocr: true, imageModel: false }]);
+  assert.equal(plainStore.images.length, 0);
+});

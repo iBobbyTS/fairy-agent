@@ -1,0 +1,143 @@
+# Fairy DSH Remote Host
+
+Fairy's **Code** and **Port Forward** tabs reach DeepSeek Harness Desktop over the existing private Cloudflare Tunnel. Each computer runs a loopback bridge and a Desktop plugin. The plugin publishes the running Host's address to a private local registry and supplies notification events. This repository owns both device-side components. The [Web frontend](https://github.com/fairy-agent-system/web-frontend) owns the Worker routes, Access and notification delivery.
+
+## Build the Desktop plugin
+
+Use Node 22 or later and run from this repository.
+
+```sh
+npm ci
+npm run check:plugin
+npm test
+npm run pack:plugin
+```
+
+The output is `dsh-cloudflare-registry-<version>.tgz`. GitHub Actions also packages it as the `dsh-desktop-plugin` workflow artifact. Install the archive through **DeepSeek Harness Desktop → Plugin Manager**, then restart Desktop and check that the listed version matches the archive. Carry out this step on each computer. The macOS Desktop build can also install with `dsh plugin --profile desktop add -w /absolute/path/to/package.tgz` if it accepts CLI profile writes.
+
+Update the version in [the plugin manifest](integrations/dsh/plugin/package.json) when editing the plugin. Run `npm run build:plugin` to regenerate its checked-in JavaScript.
+
+## Optional Code Dream integration
+
+Set `FAIRY_DREAM_URL` (origin only) and `FAIRY_DREAM_TOKEN` (the Code credential) in the **Desktop Host** environment on each participating computer, not the browser or the bridge. Both are required. Use HTTPS; HTTP is restricted to loopback or trusted private IPv4 addresses. Redirects are not followed. The device calls only `/v1/dream/ingest` and `/v1/dream/context`; the service alone builds Dreams.
+
+The plugin uses the original session project directory, not the current shell directory. Only its own Git remote is considered (`origin` first, then a deterministic network remote). Equivalent SSH and HTTPS addresses share a hashed project key across devices and branches. Without a usable network remote or Git executable, the key is private to the device and project path. Parent and nested repositories are never searched.
+
+Only new top-level user messages and final visible assistant text are eligible. The plugin skips relays, injected context, reasoning, tool calls, raw attachments and interrupted responses. It filters common credential patterns, code and local paths before writing or sending. These checks cannot identify every secret in free text. Leave the integration disabled when messages must not leave the machine.
+
+Keep the `dreams/` directory beside the private Host registry local to each device. It contains a random device ID and a per-server outbox of filtered messages, not the service token. Delivery retries on startup, on new input and every 30 seconds until the service confirms receipt. No session history is uploaded on restart.
+
+Only the current project Dream is admitted. Current rules and explicit user requests or corrections take precedence. The Host retires missing or unavailable context, suppresses unchanged versions and rebuilds the current section after compaction. Context requests time out after 1.2 seconds.
+
+For an optional integration check from a Desktop shell after `npm run check:plugin`, run `ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" tests/dreams.dsh.mjs`. It uses the installed DSH services, in-memory sessions and a loopback fixture without loading a user profile.
+
+## Migrate an existing Mac or PC
+
+1. Keep the old checkout and the current plugin archive or installed version available for rollback. Allow a short interruption to that device's active Code and Port Forward connections.
+2. Install the new Fairy plugin archive through the Desktop Plugin Manager and restart Desktop. From release `0.4.5`, the plugin loads the code bundled in the installed archive. Changing a Bridge version has no effect on the installed plugin.
+3. Install the bridge from a trusted checkout of this repository using the existing dashboard host, loopback port and user account. Pass the existing Windows registry directory and task name if customized. The installer reuses the existing bridge key. The existing Tunnel and Port Forward registry stay in use.
+4. Check the local `/bridge/status` response for `state: ready` and the installed `pluginVersion`. For a managed bridge, also check the active commit in `bridge-updates/active.json`; releases built with the rollback support also report it as `commit` in `/bridge/status`. In Fairy, open an existing Code session, confirm live updates connect and open one configured Port Forward service.
+
+An existing managed bridge enrolls the new checkout in a separate `bridge-updates/` directory under the same local registry. Its Git history and `origin` can differ from the old checkout. The old `updates/` directory and release metadata remain available for compatibility with previous installers, but current supervisors do not read them. Managed bridge updates retain the last healthy release and require the new `origin/main` to be reachable from the device's logged-in user without prompts. An unenrolled bridge stays on the locally installed checkout unless the operator opts in.
+
+### Roll back a managed bridge
+
+Re-running an old checkout's installer is **not** a managed-bridge rollback. The existing `bridge-updates/repository` keeps its enrolled seed, the supervisor prefers the persisted `active.json`, and automatic promotion keeps following `origin/main`. A reinstall can therefore keep running the newer commit.
+
+To pin an older commit, run the installer from a trusted checkout that contains this rollback support. Put the full 40-character commit in a variable so the shell cannot parse a placeholder as redirection.
+
+macOS:
+
+```sh
+OLD_SHA='<old-commit-sha>'   # replace with the full 40-character commit
+node integrations/dsh/device/install.mjs "$HOME/.dsh-cloudflare" "$(command -v git)" \
+  --rollback "$OLD_SHA"
+```
+
+Windows:
+
+```powershell
+$OldSha = '<old-commit-sha>'
+node .\integrations\dsh\device\install.mjs "$env:USERPROFILE\.dsh-cloudflare" (Get-Command git).Source --rollback $OldSha
+```
+
+This writes `bridge-updates/pin.json` and replaces the installed supervisor, but it does not restart a running bridge. **On the first rollback of a device whose running supervisor predates this rollback support, restarting is mandatory.** That process never reads `pin.json` and keeps following `origin/main`, so waiting for its polling interval cannot apply the lock. A supervisor that already has this support applies the lock on its next cycle, but restarting is the reliable choice and applies it immediately:
+
+```sh
+launchctl kickstart -k "gui/$(id -u)/dev.dsh.cloudflare-bridge"
+```
+
+```powershell
+Stop-ScheduledTask -TaskName dsh-cloudflare-bridge
+Start-ScheduledTask -TaskName dsh-cloudflare-bridge
+```
+
+The installer only accepts a commit that is already in the managed repository. The supervisor health-checks the pinned commit, makes it active, persists it to `active.json`, and stops promoting `origin/main` until the lock is removed. The lock survives restarts and update cycles. Verify the old SHA in `bridge-updates/active.json` and `updates.log`; releases built with the rollback support also report it in `/bridge/status` as `commit`. The existing sessions, key, Tunnel, Desktop profile and Port Forward settings stay in use. If the pinned release fails its health check, the supervisor logs the failure and does not silently fall back to main.
+
+To leave the lock and resume managed promotion, run the same installer with `--resume` (or `--unlock`), then restart the service or wait for the next update cycle. The newest healthy `origin/main` descendant of the active commit is promoted:
+
+```sh
+node integrations/dsh/device/install.mjs "$HOME/.dsh-cloudflare" "$(command -v git)" --resume
+```
+
+```powershell
+node .\integrations\dsh\device\install.mjs "$env:USERPROFILE\.dsh-cloudflare" (Get-Command git).Source --resume
+```
+
+An unenrolled bridge has no `bridge-updates/` supervisor or lock; to roll it back, point its launch agent or scheduled task at the old checkout and restart it. To roll back the **Desktop plugin**, install the previous archive manually and restart Desktop. The plugin archive and bridge release are independent.
+
+### macOS
+
+Run from the normal logged-in user's session.
+
+```sh
+DSH_DASHBOARD_HOST=fairy.ibobby.app ./mac/install-launch-agent.sh
+```
+
+A standalone Mac bridge uses a loopback launchd socket at `127.0.0.1:39391`. Use `DSH_MANAGED_UPDATES=1` to opt in to resident, Bridge-only updates. If the Mac was already enrolled, rerunning the same installer migrates that enrollment. The separate Tunnel continues to run independently of Desktop.
+
+```sh
+curl -fsS -H "x-dsh-bridge-key: $(cat "$HOME/.dsh-cloudflare/bridge.key")" \
+  http://127.0.0.1:39391/bridge/status
+```
+
+### Windows
+
+Run in an ordinary PowerShell window as the user running Desktop.
+
+```powershell
+.\windows\install-bridge.ps1 -DashboardHost fairy.ibobby.app
+```
+
+The scheduled task stays resident and its retry trigger re-arms it if it stops. Use `-ManagedUpdates` to opt in to Bridge-only updates, or `-DryRun` to inspect the installation. Preserve any nondefault `-BridgePort`, `-RegistryDir`, `-TaskName` and `-WatchdogMinutes` values during an upgrade. Keep the same key by running the upgrade with the default key settings.
+
+```powershell
+$key = (Get-Content -Raw "$env:USERPROFILE\.dsh-cloudflare\bridge.key").Trim()
+Invoke-RestMethod -Headers @{ 'x-dsh-bridge-key' = $key } http://127.0.0.1:39391/bridge/status
+```
+
+The bridge runs in the same signed-in Windows session as Desktop. Local diagnostics are in `bridge.log` for a standalone bridge or `updates.log` for a managed bridge, inside the registry directory.
+
+### Add a new computer
+
+Install the official Desktop app, Node and the packaged plugin. Launch Desktop once and initialize the bridge with the appropriate installer above. In Cloudflare, create the computer's private Tunnel and VPC Service targeting the bridge's loopback address. Configure its Worker binding and matching bridge-key secret in the [Web frontend](https://github.com/fairy-agent-system/web-frontend). Keep device access behind the existing dashboard Access policy. Treat the local Host registry, bridge key and Tunnel credential as private.
+
+When enabling authentication for Desktop proxy traffic, release the Worker that sends the existing per-device Bridge Key before updating the bridge on either computer. Verify that the Worker proxies ordinary HTTP and WebSocket requests and that a direct request without the key receives 403. The Windows tunnel installer sets its public ingress to 404. The private VPC service still targets the bridge's loopback port.
+
+## Port Forward
+
+The per-device `port-forward.json` file lives beside the local Host registry. The default directory is `~/.dsh-cloudflare` on macOS and `%USERPROFILE%\.dsh-cloudflare` on Windows.
+
+```json
+[
+  {"title":"Local dashboard","port":8766,"protocol":"http"}
+]
+```
+
+Each port must be unique, between 1 and 65535, and different from the bridge's own port. The bridge reloads the file on request. It forwards HTTP, trusted HTTPS and WebSocket upgrades to services on `127.0.0.1`. Forwarded applications use a dedicated browser origin and Access application. Applications on that origin share its browser trust boundary. Use the [Web frontend's tests](https://github.com/fairy-agent-system/web-frontend) for end-to-end Worker routing checks.
+
+## Diagnostics
+
+A healthy bridge reports `ready` when Desktop and its Host registry are available. `app_stopped` means the bridge is reachable and Desktop is closed. `host_starting` means Desktop is running and its registry is still unavailable. If Fairy cannot reach the connector, check that the computer is online, the bridge answers on loopback, and the original Tunnel remains connected.
+
+The plugin writes completion, failure, question and approval events to the private local notification spool. While a session is visible on Desktop or in the remote UI, its completion notification is suppressed. Fairy delivers phone notifications from those events through the existing Worker.

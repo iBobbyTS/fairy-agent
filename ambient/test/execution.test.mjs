@@ -1,0 +1,320 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createDshDriver } from '../src/dsh.mjs';
+import { createAmbientExecution } from '../src/execution.mjs';
+
+// A stand-in for Chat: it answers the three internal routes Ambient uses for native execution.
+function chatStub() {
+  const calls = [];
+  const input = Buffer.from('library bytes');
+  const server = createServer(async (req, res) => {
+    calls.push({ method: req.method, url: req.url, headers: req.headers });
+    if (req.url.startsWith('/internal/v1/execution/input/')) {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(input.length) });
+      return res.end(input);
+    }
+    if (req.url === '/internal/v1/execution/deliver') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const delivered = Buffer.concat(chunks);
+      res.setHeader('Content-Type', 'application/json');
+      const item = JSON.parse(decodeURIComponent(req.headers['x-fairy-output']));
+      if (item.name === 'stale.txt') { res.writeHead(409); return res.end('{}'); }
+      return res.end(JSON.stringify({ id: 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5', version: 2,
+        resourceId: 'd34a115a-1d9b-4c43-8eea-65188c684efc', name: item.title ?? item.name, bytes: delivered.length }));
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve({
+    calls,
+    url: 'http://127.0.0.1:' + server.address().port,
+    close: () => new Promise(done => { server.closeAllConnections(); server.close(done); }),
+  })));
+}
+
+// A stand-in for the execution broker: it answers the protocol the client speaks.
+function brokerStub({ output = Buffer.from('made in workspace') } = {}) {
+  const scopes = new Map();
+  const operations = new Map();
+  const uploads = [];
+  const sha256 = createHash('sha256').update(output).digest('hex');
+  const server = createServer(async (req, res) => {
+    const json = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+    if (req.url === '/readyz') return json(200, { ready: true, protocol: 1, backend: 'container', network: 'public-ipv4' });
+    if (req.url === '/v1/prepare') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString());
+      const generation = scopes.get(body.scope)?.generation ?? 'gen-1';
+      scopes.set(body.scope, { generation, state: 'active', inputs: body.inputs });
+      operations.set(body.operationId, body);
+      // Every input is asked for, so the upload from the library is exercised on each run.
+      return json(200, { operationId: body.operationId, generation, missing: body.inputs.map(item => item.alias) });
+    }
+    const input = /^\/v1\/operations\/([a-z0-9]+)\/inputs\/(.+)$/.exec(req.url);
+    if (input) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const bytes = Buffer.concat(chunks);
+      uploads.push({ alias: input[2], bytes });
+      return json(200, { bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') });
+    }
+    const op = /^\/v1\/operations\/([a-z0-9]+)(?:\/(renew|run))?$/.exec(req.url);
+    if (op?.[2] === 'renew') return json(200, { ok: true });
+    if (op?.[2] === 'run') {
+      const body = operations.get(op[1]);
+      return json(200, { generation: 'gen-1', status: 'exited', exitCode: 0, stdout: 'Task stdout', stderr: '',
+        outputs: body.outputs.map(item => ({ ...item, bytes: output.length, sha256 })) });
+    }
+    const out = /^\/v1\/operations\/([a-z0-9]+)\/outputs\/(.+)$/.exec(req.url);
+    if (out) {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(output.length) });
+      return res.end(output);
+    }
+    if (req.url.startsWith('/v1/scopes/')) {
+      const scope = scopes.get(req.url.slice('/v1/scopes/'.length));
+      return json(200, scope ?? { generation: null, state: 'none', inputs: [] });
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  // The client of a container deployment reaches the broker through a Unix socket.
+  const directory = mkdtempSync(join(tmpdir(), 'ambient-exec-broker-'));
+  const socket = join(directory, 'broker.sock');
+  return new Promise(resolve => server.listen(socket, () => resolve({
+    socket, scopes, uploads,
+    close: () => new Promise(done => { server.closeAllConnections(); server.close(() => { rmSync(directory, { recursive: true, force: true }); done(); }); }),
+  })));
+}
+
+test('run_container keeps a workspace per Assistant, reads a library input, and delivers into the library', async t => {
+  const chat = await chatStub();
+  const broker = await brokerStub();
+  t.after(async () => { await chat.close(); await broker.close(); });
+  const execution = createAmbientExecution({
+    env: { FAIRY_INTEROP_TOKEN: 'x'.repeat(32), CHAT_EXEC_BACKEND: 'container', CHAT_EXEC_SOCKET: broker.socket },
+    chat: path => chat.url + path,
+  });
+  const file = 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5';
+  const turn = { assistantId: 'assistant-1', assistantName: '分析助手', live: () => true,
+    artifactAction: async () => ({ kind: 'file', bytes: 13 }) };
+  const declared = { name: 'result.txt', title: '结果.txt', base_revision_id: file };
+  const result = await execution.tool.execute({ command: 'cat /input/source.bin > /out/result.txt',
+    inputs: [{ revision_id: file, alias: 'source.bin' }], outputs: [declared] },
+  { signal: new AbortController().signal, callId: 'call-1' }, turn);
+
+  // The command's output reaches the model, with the delivered file named by its library ID.
+  assert.match(result.text, /Task stdout/);
+  assert.match(result.text, /Delivered 结果/);
+  assert.equal(result.artifacts[0].version, 2);
+  assert.equal(result.artifacts[0].title, '结果.txt');
+  assert.equal(result.fileIds.length, 1);
+  // The input was read from the library and uploaded to the workspace under its alias, whole.
+  assert.deepEqual(broker.uploads.map(item => item.alias), ['source.bin']);
+  assert.equal(broker.uploads[0].bytes.toString(), 'library bytes');
+  assert.ok(chat.calls.some(call => call.url === '/internal/v1/execution/input/' + file));
+  // The delivered file was stored in the library under this Assistant, with the bytes the workspace produced.
+  const delivered = chat.calls.find(call => call.url === '/internal/v1/execution/deliver');
+  assert.equal(delivered.headers['x-fairy-file-name'], 'result.txt');
+  assert.deepEqual(JSON.parse(delivered.headers['x-fairy-file-source']), { assistantId: 'assistant-1', assistantName: '分析助手' });
+  assert.deepEqual(JSON.parse(decodeURIComponent(delivered.headers['x-fairy-output'])), declared);
+  await assert.rejects(execution.tool.execute({ command: 'true', outputs: [{ name: 'stale.txt', base_revision_id: file }] },
+    { signal: new AbortController().signal, callId: 'stale' }, turn), /base_revision_id/);
+  assert.equal(delivered.headers.authorization, 'Bearer ' + 'x'.repeat(32));
+  // The workspace is keyed by the Assistant alone, so another Assistant has a workspace of its own.
+  const [scope] = broker.scopes.keys();
+  assert.match(scope, /^[a-f0-9]{64}$/);
+  await execution.tool.execute({ command: 'true' }, { signal: new AbortController().signal, callId: 'call-2' },
+    { ...turn, assistantId: 'assistant-2' });
+  // The second Assistant has a workspace of its own, and the first keeps its workspace across calls.
+  assert.equal(broker.scopes.size, 2);
+  assert.ok(broker.scopes.has(scope));
+  // The same Assistant keeps the same workspace across calls.
+  await execution.tool.execute({ command: 'true' }, { signal: new AbortController().signal, callId: 'call-3' }, turn);
+  assert.equal(broker.scopes.size, 2);
+  assert.ok(broker.scopes.has(scope));
+});
+
+test('the tool rejects what it will not pass to the broker before any request is made', async t => {
+  const chat = await chatStub();
+  t.after(() => chat.close());
+  const execution = createAmbientExecution({
+    env: { FAIRY_INTEROP_TOKEN: 'x'.repeat(32), CHAT_EXEC_BACKEND: 'vmm', CHAT_EXEC_POOL_URL: 'https://broker.invalid',
+      CHAT_EXEC_VMM_CA_FILE: '', CHAT_EXEC_VMM_CERT_FILE: '', CHAT_EXEC_VMM_KEY_FILE: '' },
+    chat: path => chat.url + path,
+  });
+  const turn = { assistantId: 'assistant-1', assistantName: 'Work', live: () => true };
+  const exec = { signal: new AbortController().signal, callId: 'call-1' };
+  // Unknown arguments, a bad command, a bad time limit, a bad file ID, and a bad output name are all refused at once.
+  for (const [args, pattern] of [
+    [{ command: 'ls', surprise: true }, /arguments declared/],
+    [{ command: '   ' }, /command up to 64 KiB/],
+    [{ command: 'ls', timeout_seconds: 0 }, /time limit/],
+    [{ command: 'ls', inputs: [{ id: 'not-a-file', alias: 'a.txt' }] }, /library files as inputs/],
+    [{ command: 'ls', outputs: [{ name: '../escape' }] }, /library files as inputs/],
+  ]) await assert.rejects(execution.tool.execute(args, exec, turn), pattern);
+  assert.equal(chat.calls.length, 0);
+});
+
+test('run_python sends one step to Chat and returns its text and delivered files', async t => {
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    calls.push({ url: req.url, token: req.headers.authorization, body: JSON.parse(Buffer.concat(chunks).toString()) });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ text: '42', fileIds: ['a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5'] }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(done => { server.closeAllConnections(); server.close(done); }));
+  const execution = createAmbientExecution({
+    env: { FAIRY_INTEROP_TOKEN: 't'.repeat(32) }, chat: path => 'http://127.0.0.1:' + server.address().port + path,
+  });
+  const result = await execution.python.run({ assistantId: 'assistant-1', assistantName: 'Work' },
+    { code: 'print(6 * 7)', inputs: [{ id: 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5', name: 'data.csv' }], outputs: ['out.txt'] },
+    new AbortController().signal);
+  assert.equal(result.text, '42');
+  assert.equal(result.fileIds.length, 1);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/internal/v1/python');
+  assert.equal(calls[0].token, 'Bearer ' + 't'.repeat(32));
+  assert.deepEqual(calls[0].body.inputs, [{ id: 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5', name: 'data.csv' }]);
+  assert.equal(calls[0].body.source.assistantId, 'assistant-1');
+  const out = { name: 'out.txt', title: '结果.txt', base_revision_id: result.fileIds[0] };
+  await execution.python.run({ assistantId: 'assistant-1' }, { code: 'generate',
+    inputs: [{ revision_id: result.fileIds[0], alias: 'data.csv' }], outputs: [out] }, new AbortController().signal);
+  assert.deepEqual(calls[1].body.inputs, calls[0].body.inputs);
+  assert.deepEqual(calls[1].body.outputs, [out]);
+  // A failure of the sandbox reaches the model as the reason Chat gives.
+  const failing = createServer(async (req, res) => { req.resume(); res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'Python inputs can total up to 2 MiB.' })); });
+  await new Promise(resolve => failing.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(done => { failing.closeAllConnections(); failing.close(done); }));
+  const broken = createAmbientExecution({ env: { FAIRY_INTEROP_TOKEN: 't'.repeat(32) }, chat: path => 'http://127.0.0.1:' + failing.address().port + path });
+  await assert.rejects(broken.python.run({ assistantId: 'a', assistantName: 'A' }, { code: 'x', inputs: [], outputs: [] }, new AbortController().signal),
+    /2 MiB/);
+});
+
+// The variables that decide whether the native tools exist, and where the driver would reach them. A driver is
+// constructed once per process in the plugin, so a test sets them before construction and restores them after.
+const environment = ['AMBIENT_EXEC_ENABLED', 'AMBIENT_MODEL_PROVIDER', 'AMBIENT_MODEL', 'AMBIENT_MODEL_PROJECTION',
+  'CHAT_EXEC_BACKEND', 'CHAT_EXEC_SOCKET', 'CHAT_EXEC_POOL_URL', 'CHAT_EXEC_VMM_URL', 'CHAT_EXEC_VMM_CA_FILE',
+  'CHAT_EXEC_VMM_CERT_FILE', 'CHAT_EXEC_VMM_KEY_FILE', 'FAIRY_CHAT_URL'];
+
+function setExecutionEnvironment(t, enabled) {
+  const saved = new Map(environment.map(key => [key, process.env[key]]));
+  Object.assign(process.env, { AMBIENT_EXEC_ENABLED: enabled, AMBIENT_MODEL_PROVIDER: 'test', AMBIENT_MODEL: 'test-model' });
+  for (const key of environment) if (!['AMBIENT_EXEC_ENABLED', 'AMBIENT_MODEL_PROVIDER', 'AMBIENT_MODEL'].includes(key)) delete process.env[key];
+  t.after(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+}
+
+// A DSH context of the shape the plugin passes to the driver. It records the definitions that registration receives,
+// so a test sees what the real defineTool produced.
+function driverHarness(script) {
+  const registered = [];
+  const agent = {
+    id: 'ambient-run-agent', session: { seq: 0 },
+    model: { current: () => ({ provider: 'test', model: 'test-model' }), select() {} },
+    followup() {}, whenIdle: async () => {}, cancel() {}, status: 'running', steer() {},
+  };
+  let work;
+  agent.followup = () => { work = Promise.resolve().then(() => script({ agent, registered })); };
+  agent.whenIdle = () => work;
+  const ctx = {
+    llm: {},
+    agents: {
+      async create({ setup }) {
+        setup({ systemPrompt: { section() {}, context() {} },
+          tools: { restrict() {}, include(registry) { registered.push(...registry.getAll()); }, guard() {} } }, agent);
+        return { agent, dispose: async () => {} };
+      },
+    },
+    sessions: { flush: async () => {} },
+    sessionQuery: {
+      async listSessions() { return []; },
+      async observeSession() {
+        return { events: [
+          { seq: 1, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Done' }] } } },
+          { seq: 2, type: 'turn/end', data: { reason: { kind: 'completed' } } },
+        ], [Symbol.dispose]() {} };
+      },
+    },
+  };
+  return { driver: createDshDriver(ctx), agent, registered };
+}
+
+function runNativeTurn(driver, signal) {
+  return driver.run({
+    assistant: { id: 'assistant-1', name: 'Work' }, run: { id: 'run-1', kind: 'message', assistantId: 'assistant-1' },
+    instruction: 'Run the task', availableSources: [], signal,
+  });
+}
+
+test('both native tools register through defineTool with a callable callback when execution is enabled', async t => {
+  setExecutionEnvironment(t, '1');
+  const signal = new AbortController().signal;
+  const { driver, registered } = driverHarness(async ({ agent }) => {
+    const names = registered.map(definition => definition.name);
+    assert.ok(names.includes('run_container'), 'run_container is registered');
+    assert.ok(names.includes('run_python'), 'run_python is registered');
+    for (const name of ['run_container', 'run_python']) {
+      const definition = registered.find(item => item.name === name);
+      if (name === 'run_container') {
+        for (const text of ['python3', 'python-docx', 'python-pptx', 'openpyxl', 'Pillow', 'ffmpeg/ffprobe',
+          '/opt/chat-executor/file-guide.md', 'base_revision_id', 'plain text', 'WASI']) {
+          assert.ok(definition.description.includes(text), 'run_container describes ' + text);
+        }
+      } else {
+        assert.match(definition.description, /WASI sandbox/);
+        assert.match(definition.description, /python-docx/);
+      }
+      // defineTool takes the parameters as a property map: a top-level additionalProperties is not a parameter.
+      assert.equal(definition.parameters.type, 'object');
+      assert.equal(Object.hasOwn(definition.parameters.properties, 'additionalProperties'), false);
+      assert.equal(definition.parameters.properties.inputs.items.additionalProperties, false);
+      assert.deepEqual(Object.keys(definition.parameters.properties.inputs.items.properties), ['revision_id', 'alias']);
+      assert.deepEqual(Object.keys(definition.parameters.properties.outputs.items.properties), ['name', 'title', 'base_revision_id']);
+      const parts = definition.output.render({}, { text: 'done', artifacts: [{ revision_id: 'pin' }] });
+      assert.match(parts[0].text, /revision_id.*pin/);
+      // The callback is top-level, so invocation reaches the product wrapper rather than failing on undefined.
+      assert.equal(typeof definition.execute, 'function');
+      const declared = name === 'run_container' ? { command: 'true' } : { code: 'print(1)' };
+      await assert.rejects(definition.execute({ ...declared, unexpected: true }, { agent, signal }),
+        name === 'run_container' ? /arguments declared by run_container/ : /arguments declared by run_python/);
+    }
+    // A declared command reaches the executor, which refuses it only because this test configures no broker.
+    const container = registered.find(item => item.name === 'run_container');
+    await assert.rejects(container.execute({ command: 'true' }, { agent, signal, callId: 'call-1' }),
+      /Native execution is unavailable for this request/);
+    // The Python step reaches Chat, which is refused here because this test configures no Chat address.
+    const python = registered.find(item => item.name === 'run_python');
+    await assert.rejects(python.execute({ code: 'print(1)' }, { agent, signal, callId: 'call-2' }),
+      /The Chat service is not configured/);
+  });
+  t.after(() => driver.close());
+  assert.equal(await runNativeTurn(driver, signal), 'Done');
+  assert.equal(registered.length > 0, true);
+});
+
+test('the native tools stay out of reach when native execution is disabled', async t => {
+  setExecutionEnvironment(t, '0');
+  const { driver, registered } = driverHarness(async () => {
+    const names = registered.map(definition => definition.name);
+    assert.equal(names.includes('run_container'), false);
+    assert.equal(names.includes('run_python'), false);
+    assert.ok(names.includes('artifact_search'), 'the rest of the tool set is still registered');
+  });
+  t.after(() => driver.close());
+  await runNativeTurn(driver, new AbortController().signal);
+  assert.ok(registered.length > 20);
+});

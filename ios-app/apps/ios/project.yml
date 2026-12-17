@@ -1,0 +1,26 @@
+name: Agent
+options:
+  deploymentTarget:
+    iOS: '16.0'
+targets:
+  Agent:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+    info:
+      path: GeneratedInfo.plist
+      properties:
+        CFBundleDisplayName: Fairy
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        FairyPortalHost: fairy.ibobby.app
+        FairyAccessHost: plain-hill-9350.cloudflareaccess.com
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.ibobby.agent
+        MARKETING_VERSION: '0.1.3'
+        CURRENT_PROJECT_VERSION: '4'
+        SWIFT_VERSION: '5.0'
+        TARGETED_DEVICE_FAMILY: '1,2'

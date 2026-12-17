@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "verbatimModuleSyntax": true,
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "jsx": "react-jsx",
+    "skipLibCheck": true,
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "types": ["node", "svelte"]
+  },
+  "include": ["src/ui/**/*.ts", "src/ui/**/*.svelte", "vite.config.ts", "src/openui/**/*.ts", "src/openui/**/*.tsx"]
+}

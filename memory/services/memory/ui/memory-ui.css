@@ -1,0 +1,38 @@
+@import "@agent/ui/colors.css";
+
+body.memory-standalone { background: var(--agent-page); color: var(--agent-text); }
+
+.memory-manager {
+  color: var(--agent-text);
+  background: var(--agent-page);
+  font: 1rem/1.5 system-ui, sans-serif;
+  max-width: 44rem;
+  margin: 2rem auto;
+  padding: 0 1rem;
+  overflow-wrap: anywhere;
+}
+
+.memory-manager header,
+.memory-manager .memory-meta,
+.memory-manager .memory-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem 1rem;
+}
+
+.memory-manager header { justify-content: space-between; }
+.memory-manager h1, .memory-manager ul { margin: 0; }
+.memory-manager ul { list-style: none; padding: 0; }
+.memory-manager li { border-top: 1px solid var(--agent-border); padding: 1rem 0; }
+.memory-manager .memory-meta { font-size: .875rem; color: var(--agent-text-muted); }
+.memory-manager .memory-content { white-space: pre-wrap; }
+.memory-manager button {
+  font: inherit;
+  padding: .25rem .75rem;
+  color: var(--agent-text);
+  background: var(--agent-raised);
+  border: 1px solid var(--agent-border-strong);
+}
+.memory-manager button:hover:not(:disabled) { background: var(--agent-hover); }
+.memory-manager button:disabled { opacity: .5; }

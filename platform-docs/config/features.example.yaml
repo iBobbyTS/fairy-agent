@@ -1,0 +1,10 @@
+# yaml-language-server: $schema=./features.schema.json
+# Copy to features.local.yaml or features.production.yaml. No credentials here.
+version: 1
+switches: {}
+
+# Replace the empty map above to override selected switches:
+# switches:
+#   chat.resumable: true
+#   chat.file-search: false
+#   chat.history-search: false

@@ -1,0 +1,6 @@
+# Local developer stack. Use after Connector's compose.nas.yaml.
+# The Portal dev server on the host reaches Connector through this loopback port.
+services:
+  connector:
+    ports:
+      - "127.0.0.1:8789:8789"

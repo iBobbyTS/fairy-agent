@@ -1,0 +1,32 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "dsh-cloudflare-devices",
+  "main": "services/gateway/src/index.ts",
+  "build": {"command": "npm run build:edge", "watch_dir": ["apps/web/src", "apps/web/scripts/build-shell.mjs", "apps/web/vite.config.ts", "packages/ui", "packages/contracts"]},
+  "compatibility_date": "2026-11-10",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {"bindings":[{"name":"NOTIFICATIONS","class_name":"Notifications"}]},
+  "migrations": [{"tag":"notifications-v1","new_sqlite_classes":["Notifications"]}],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    {"pattern": "fairy.ibobby.app", "custom_domain": true},
+    {"pattern": "code.fairy.ibobby.app", "custom_domain": true},
+    {"pattern": "forward.fairy.ibobby.app", "custom_domain": true},
+    {"pattern": "ibobby.app", "custom_domain": true}
+  ],
+  "vars": {
+    "APP_HOST": "fairy.ibobby.app",
+    "DSH_DEVICE_HOST": "code.fairy.ibobby.app",
+    "DSH_FORWARD_HOST": "forward.fairy.ibobby.app"
+  },
+  "vpc_services": [
+    {"binding": "MAC1", "service_id": "01a1c642-4352-70b3-b419-60f4fb13a880", "remote": true},
+    {"binding": "PC1", "service_id": "01a1c6fe-dd61-7203-9c07-76b4a31997d3", "remote": true},
+    {"binding": "NAS_CHAT", "service_id": "01a21bae-a970-7840-9885-18e2a3528435", "remote": true},
+    {"binding": "NAS_MODELS", "service_id": "01a238f7-f7ce-7303-89b7-ec84e90aef66", "remote": true},
+    {"binding": "NAS_AMBIENT", "service_id": "01a27846-ff53-79c1-9374-c1bcf703d372", "remote": true},
+    {"binding": "NAS_CONNECTOR", "service_id": "01a27847-02a7-7372-bce2-6b6e4cafa02a", "remote": true}
+  ],
+  "access": {"dev": {"aud": "local-dev", "identity": {"email": "ibobbyts@gmail.com"}}}
+}

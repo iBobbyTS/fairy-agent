@@ -1,0 +1,12 @@
+[Unit]
+Description=Restore the isolated VMM executor network
+After=network-online.target pkgctl-Virtualization.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/chat-executor-private-net.conf
+Environment=PATH=/usr/syno/bin:/usr/syno/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin
+ExecStart=/bin/sh ${CHAT_EXEC_NETWORK_HOME}/vmm-private-network-refresh.sh
+TimeoutStartSec=30
+UMask=0077

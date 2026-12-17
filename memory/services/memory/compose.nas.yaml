@@ -1,0 +1,15 @@
+name: fairy-memory
+services:
+  memory:
+    image: fairy-memory:${MEMORY_RELEASE:?Set MEMORY_RELEASE to the imported release tag}
+    restart: unless-stopped
+    environment:
+      MEMORY_SERVICE_TOKEN: ${MEMORY_SERVICE_TOKEN:?Set MEMORY_SERVICE_TOKEN}
+      MEMORY_ADMIN_ORIGIN: http://127.0.0.1:8782
+    ports:
+      - "127.0.0.1:8782:8782"
+    volumes:
+      - memory-data:/data
+
+volumes:
+  memory-data:

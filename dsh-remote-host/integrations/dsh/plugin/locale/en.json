@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Cloudflare device registry",
+    "description": "Publishes private Host connection details for the Cloudflare bridge. When configured, sends filtered Code messages to the Dream service and loads project memory."
+  }
+}

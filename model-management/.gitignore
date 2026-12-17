@@ -1,0 +1,9 @@
+node_modules
+.env
+.env.*
+!.env.example
+.agent-work/
+dist/
+.DS_Store
+Thumbs.db
+desktop.ini

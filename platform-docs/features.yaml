@@ -1,0 +1,115 @@
+# yaml-language-server: $schema=./features.schema.json
+# Only public metadata and variable names. Never put credentials here.
+version: 1
+environments:
+  local:
+    fixed_off: [chat.local-uploads, chat.exec, ambient.exec]
+  production:
+    fixed_off: []
+
+features:
+  chat.project-search:
+    name: 项目来源语义检索
+    category: semantic-search
+    service: chat
+    env: [CHAT_PROJECT_EMBEDDING_URL, CHAT_PROJECT_EMBEDDING_KEY]
+    validator: embedding
+  chat.file-search:
+    name: 文件和文档语义检索
+    category: semantic-search
+    service: chat
+    switch: CHAT_FILE_EMBEDDING_ENABLED
+    default: false
+    requires: [chat.project-search]
+  chat.history-search:
+    name: 历史语义检索
+    category: semantic-search
+    service: chat
+    switch: CHAT_HISTORY_EMBEDDING_ENABLED
+    default: false
+    requires: [chat.project-search]
+  chat.resumable:
+    name: 断点续传
+    category: uploads
+    service: chat
+    switch: CHAT_RESUMABLE_UPLOADS
+    default: false
+  chat.local-uploads:
+    name: 本地上传绕过
+    category: uploads
+    service: chat
+    switch: CHAT_ALLOW_LOCAL_UPLOADS
+    default: false
+    requires: [chat.resumable]
+  chat.exec:
+    name: Chat 原生执行
+    category: execution
+    service: chat
+    switch: CHAT_EXEC_ENABLED
+    default: false
+  ambient.exec:
+    name: Ambient 原生执行
+    category: execution
+    service: ambient
+    switch: AMBIENT_EXEC_ENABLED
+    default: false
+  chat.http-origins:
+    name: HTTP 来源配置
+    category: network
+    service: chat
+    validator: http_origins
+  chat.sandbox:
+    name: Python 沙箱
+    category: execution
+    service: chat
+    peers: [sandbox]
+    env: [CHAT_SANDBOX_SOCKET]
+  chat.documents:
+    name: 文档解析
+    category: documents
+    service: chat
+    peers: [documents]
+    env: [CHAT_DOCUMENT_SOCKET]
+  chat.connector:
+    name: Chat ↔ Connector 桥接
+    category: integration
+    service: chat
+    peers: [connector]
+    env: [FAIRY_CONNECTOR_URL, FAIRY_CHAT_CONNECTOR_TOKEN]
+    validator: bridge
+  connector.outlook:
+    name: Outlook OAuth
+    category: oauth
+    service: connector
+    env: [OUTLOOK_CLIENT_ID, OUTLOOK_CLIENT_SECRET, OUTLOOK_REDIRECT_URI]
+  connector.gmail:
+    name: Gmail OAuth
+    category: oauth
+    service: connector
+    env: [GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GMAIL_REDIRECT_URI]
+  connector.google-chat:
+    name: Google Chat OAuth
+    category: oauth
+    service: connector
+    env: [GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_CHAT_REDIRECT_URI]
+  models.deepseek:
+    name: DeepSeek Official
+    category: models
+    service: model-management
+    env: [DEEPSEEK_API_KEY]
+  models.opencode-go:
+    name: OpenCode Go
+    category: models
+    service: model-management
+    env: [OPENCODE_GO_API_KEY]
+  memory.dream:
+    name: Dream 服务
+    category: integration
+    service: memory
+    validator: dream
+  code.delegation:
+    name: Code 委派（Chat 和 Ambient）
+    category: integration
+    service: chat
+    peers: [ambient]
+    validator: code

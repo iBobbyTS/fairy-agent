@@ -1,0 +1,597 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { openAssignments } from '../src/assignments.mjs';
+import { modelServer } from '../src/http.mjs';
+import { createModelProviders } from '../src/providers.mjs';
+import { projectionWriter } from '../src/projections.mjs';
+import { OpenAICodexCredentialStore, OpenAICodexReauthRequiredError } from 'dsh-codex';
+import { codexMonitor } from '../src/codex.mjs';
+import { openSearchState } from '../src/search.mjs';
+
+const app = fileURLToPath(new URL('..', import.meta.url));
+const fixtures = fileURLToPath(new URL('fetch-fixture.mjs', import.meta.url));
+const adminToken = 'fake-admin-' + 'a'.repeat(40);
+const keys = {
+  OPENCODE_GO_API_KEY: 'fake-opencode-go',
+  DEEPSEEK_API_KEY: 'fake-deepseek-official',
+};
+const serviceToken = 'fake-service-' + 's'.repeat(40);
+const replacement = 'rotated-opencode-key';
+const secrets = [...Object.values(keys), adminToken, serviceToken, replacement];
+const empty = { models: [], defaultModel: null };
+const selection = id => ({ models: [id], defaultModel: id });
+
+function providerContext(lists, failing) {
+  const settings = { writable: true, describe: () => [], mutate: async () => {} };
+  return {
+    on() {},
+    get(name) {
+      if (name === 'settings') return settings;
+    },
+    llm: {
+      listProviders: () => Object.keys(lists).map(id => ({ id })),
+      listModels: async provider => {
+        if (failing.has(provider)) throw new Error('the catalogue is temporarily unavailable');
+        return lists[provider].map(id => ({ id }));
+      },
+      resolveModelInfo: async (provider, id) => ({ id, name: id.toUpperCase() }),
+      listConfigurableProviders: () => Object.keys(lists).map(provider => ({
+        provider, settingsNs: 'llm-' + provider, settingsPath: [],
+      })),
+    },
+  };
+}
+
+async function availablePort() {
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = server.address();
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
+
+async function launch(env) {
+  const processDSH = spawn('sh', ['runtime/start.sh'], { cwd: app, env });
+  let logs = '';
+  for (const stream of [processDSH.stderr, processDSH.stdout]) {
+    stream.on('data', chunk => { logs += chunk.toString(); });
+  }
+  const stopped = once(processDSH, 'exit');
+  return {
+    processDSH,
+    logs: () => logs,
+    stop: async () => {
+      if (processDSH.exitCode === null) processDSH.kill('SIGTERM');
+      await stopped;
+    },
+  };
+}
+
+test('native DSH manager authenticates writes, distributes scoped files, and restores state', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'fairy-model-management-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const chat = join(root, 'chat');
+  const ambient = join(root, 'ambient');
+  const memory = join(root, 'memory');
+  const home = join(root, 'dsh');
+  const panelPath = join(root, 'panel.js');
+  await Promise.all([mkdir(chat), mkdir(ambient), mkdir(memory), mkdir(home),
+    writeFile(panelPath, 'export function mountModelSettings() {}')]);
+  const port = await availablePort();
+  const env = {
+    ...process.env, DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1',
+    MODEL_BIND: '127.0.0.1', MODEL_PORT: String(port), MODEL_ADMIN_TOKEN: adminToken,
+    MODEL_CHAT_OUTPUT_DIR: chat, MODEL_AMBIENT_OUTPUT_DIR: ambient, MODEL_PANEL: panelPath,
+    MODEL_DEFAULT_PROVIDER: 'opencode-go', MODEL_DEFAULT_MODEL: 'deepseek-v4.1-flash',
+    MODEL_SERVICE_TOKEN: serviceToken, MODEL_MEMORY_OUTPUT_DIR: memory, MODEL_DEFAULT_MEMORY_MODEL: '',
+    NODE_OPTIONS: '--import=' + fixtures,
+  };
+  let run = await launch({ ...env, ...keys });
+  t.after(() => run.stop());
+  async function request(path, { method = 'GET', token = adminToken, body, status = 200 } = {}) {
+    const headers = token ? { authorization: 'Bearer ' + token } : {};
+    if (body !== undefined) headers['content-type'] = 'application/json';
+    const response = await fetch('http://127.0.0.1:' + port + path, {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const output = await response.text();
+    for (const secret of secrets) assert.equal(output.includes(secret), false, 'API response exposed a key');
+    assert.equal(response.status, status, output);
+    return { headers: response.headers, output };
+  }
+
+  async function waitForLaunch() {
+    for (let tries = 0; tries < 100; tries++) {
+      if (run.processDSH.exitCode !== null) break;
+      try {
+        await request('/health', { token: null });
+        await Promise.all([readFile(join(chat, 'models.json')), readFile(join(ambient, 'models.json'))]);
+        return;
+      } catch {
+        await delay(50);
+      }
+    }
+    assert.fail('Service did not publish its projection. ' + run.logs());
+  }
+
+  await waitForLaunch();
+  async function projection(directory) {
+    const path = join(directory, 'models.json');
+    assert.equal((await stat(path)).mode & 0o777, directory === memory ? 0o640 : 0o600);
+    return JSON.parse(await readFile(path, 'utf8'));
+  }
+
+  await request('/v1/settings', { token: null, status: 403 });
+  await request('/v1/providers', { method: 'POST', body: {}, status: 404 });
+  await request('/internal/v1/runtime', { status: 404 });
+  await request('/panel.js', { token: null, status: 403 });
+  const bundle = await request('/panel.js');
+  assert.match(bundle.headers.get('content-type'), /text\/javascript/);
+  assert.match(bundle.output, /mountModelSettings/);
+  assert.equal((await request('/panel.js', { method: 'HEAD' })).output, '');
+
+  const settings = async () => JSON.parse((await request('/v1/settings')).output);
+  const configured = await settings();
+  assert.ok(configured.providers.some(({ id }) => id === 'openai-codex'));
+  for (const item of configured.providers) assert.deepEqual(Object.keys(item).sort(), ['id', 'name']);
+  assert.ok(!configured.catalog.some(({ provider }) => provider === 'openai-codex'));
+  assert.deepEqual(configured.assignments.memory, empty);
+  assert.deepEqual(configured.searchProviders, { order: ['codex', 'deepseek'], items: [
+    { id: 'deepseek', name: 'DeepSeek Search', available: true, unavailableUntil: null },
+  ] });
+  const deepseek = configured.catalog.find(({ provider }) => provider === 'deepseek-official');
+  assert.ok(deepseek, run.logs());
+  const seededChat = await projection(chat);
+  assert.equal(seededChat.catalog.defaultModel, 'deepseek-v4.1-flash');
+  assert.deepEqual(seededChat.providers['opencode-go'].profile.models.map(({ id }) => id),
+    ['deepseek-v4.1-flash', 'deepseek-v4-pro']);
+  assert.equal(seededChat.providers['opencode-go'].apiKey, keys.OPENCODE_GO_API_KEY);
+  const official = { credentialRef: 'DEEPSEEK_API_KEY', apiKey: keys.DEEPSEEK_API_KEY };
+  assert.deepEqual(seededChat.search, { order: ['codex', 'deepseek'], cooldownMs: 3_600_000, providers: {
+    codex: { available: false, unavailableUntil: null }, deepseek: { available: true, unavailableUntil: null },
+  } });
+  assert.deepEqual(seededChat.providers['deepseek-official'], official);
+  const seededAmbient = await projection(ambient);
+  assert.deepEqual(seededAmbient.providers, { 'deepseek-official': official });
+  assert.deepEqual(seededAmbient.search, seededChat.search);
+  assert.deepEqual(await projection(memory), { revision: '', url: '', model: '', apiKey: '' });
+  for (const dir of [chat, ambient, memory]) await assert.rejects(stat(join(dir, 'codex-auth.json')), { code: 'ENOENT' });
+
+  const go = seededChat.catalog.defaultModel;
+  const assignments = { chat: selection(deepseek.id), ambient: selection(go), memory: selection(go) };
+  const order = ['deepseek', 'codex'];
+  const patch = (assignments, order, status = 200) => request('/v1/settings', { method: 'PATCH', status,
+    body: { assignments, searchProviders: { order } } });
+  assert.match((await patch(assignments, ['unknown'], 400)).output, /Keep known search providers in the order/);
+  assert.match((await patch({ ...assignments, memory: selection('fake') }, order, 400)).output, /Choose an available model for Memory/);
+  await patch({ ...assignments, memory: { models: [go], defaultModel: null } }, order, 400);
+  await patch({ ...assignments, chat: empty }, order, 400);
+  await patch({ ...assignments, memory: selection(deepseek.id) }, ['deepseek']);
+  const first = await projection(memory);
+  assert.deepEqual(first, { revision: first.revision, url: 'https://api.deepseek.com/v1/chat/completions',
+    model: deepseek.model, apiKey: keys.DEEPSEEK_API_KEY });
+  const saved = JSON.parse((await patch(assignments, [...order, 'deepseek'])).output);
+  assert.deepEqual(saved.assignments, assignments);
+  assert.deepEqual(saved.searchProviders.order, order);
+  const finalMemory = await projection(memory);
+  assert.notEqual(finalMemory.revision, first.revision);
+  assert.deepEqual(finalMemory, { revision: finalMemory.revision, url: 'https://opencode.ai/inference/go/openai/v1/chat/completions',
+    model: go, apiKey: keys.OPENCODE_GO_API_KEY });
+
+  const mark = (token, until, status = 200, provider = 'deepseek') => request('/v1/search-providers/unavailable', {
+    token, status, method: 'POST', body: { provider, until },
+  });
+  const until = Date.now() + 3_600_000;
+  await mark(null, until, 401);
+  await mark(adminToken, until, 401);
+  await mark(serviceToken, until, 400, 'invalid');
+  await mark(serviceToken, 'later', 400);
+  await mark(serviceToken, until - 120_000);
+  await mark(serviceToken, until);
+  const { search } = JSON.parse((await mark(serviceToken, until - 60_000)).output);
+  assert.equal(search.providers.deepseek.unavailableUntil, until);
+  assert.deepEqual(search.order, order);
+  const finalChat = await projection(chat);
+  const finalAmbient = await projection(ambient);
+  assert.deepEqual(finalChat.search, search);
+  assert.deepEqual(finalAmbient.search, search);
+  assert.deepEqual(finalChat.providers, { 'deepseek-official': official });
+  assert.deepEqual(finalAmbient.providers['deepseek-official'], official);
+  assert.equal(finalAmbient.providers['opencode-go'].apiKey, keys.OPENCODE_GO_API_KEY);
+  assert.deepEqual(await projection(memory), finalMemory);
+  assert.equal((await stat(join(home, 'search-provider-state.json'))).mode & 0o777, 0o600);
+  for (const secret of secrets) assert.equal(run.logs().includes(secret), false, 'logs exposed a key');
+  await run.stop();
+  run = await launch({ ...env, OPENCODE_GO_API_KEY: '', DEEPSEEK_API_KEY: '', MODEL_SERVICE_TOKEN: '' });
+  await waitForLaunch();
+  await mark(serviceToken, until, 503);
+  const persisted = await settings();
+  assert.deepEqual(persisted.assignments, assignments);
+  assert.deepEqual(persisted.searchProviders.order, order);
+  assert.equal(persisted.searchProviders.items[0].unavailableUntil, until);
+  assert.deepEqual(await projection(chat), finalChat);
+  assert.deepEqual(await projection(ambient), finalAmbient);
+  assert.deepEqual(await projection(memory), finalMemory);
+  await run.stop();
+  run = await launch({ ...env, OPENCODE_GO_API_KEY: replacement, DEEPSEEK_API_KEY: '' });
+  await waitForLaunch();
+  assert.equal((await projection(memory)).apiKey, replacement);
+  for (const secret of secrets) assert.equal(run.logs().includes(secret), false, 'logs exposed a key');
+});
+
+test('legacy assignments migrate a matching Memory model once and reject unsupported protocols', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'fairy-model-migration-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'model-assignments.json');
+  const legacy = { chat: selection('go'), ambient: selection('codex') };
+  await writeFile(path, JSON.stringify(legacy));
+  const catalog = [
+    { id: 'codex', provider: 'openai-codex', model: 'deepseek-v4.1-flash' },
+    { id: 'go', provider: 'opencode-go', model: 'deepseek-v4.1-flash' },
+    { id: 'other', provider: 'unknown', model: 'test' },
+    { id: 'custom', provider: 'custom', model: 'chat' },
+  ];
+  const piProfiles = { custom: { api: 'openai-completions', baseURL: 'https://example.invalid/v1/' } };
+  const assignments = openAssignments(path, { memoryModel: 'deepseek-v4.1-flash', piProfiles });
+  assert.deepEqual(assignments.current(catalog), { ...legacy, memory: selection('go') });
+  assert.deepEqual(assignments.order(), ['codex', 'deepseek']);
+  assert.equal(assignments.memoryUrl(catalog[3]), 'https://example.invalid/v1/chat/completions');
+  assert.deepEqual(openAssignments(path, { memoryModel: 'missing' }).current(catalog).memory, empty);
+  assert.deepEqual(openAssignments(path, {}).current(catalog).memory, empty);
+  for (const id of ['codex', 'other']) {
+    assert.throws(() => assignments.update(catalog, { ...legacy, memory: selection(id) }), /Choose an available model for Memory/);
+  }
+  assignments.update(catalog, { ...legacy, memory: empty }, { order: ['deepseek'] });
+  const saved = openAssignments(path, { memoryModel: 'deepseek-v4.1-flash' });
+  assert.deepEqual(saved.current(catalog), { ...legacy, memory: empty });
+  assert.deepEqual(saved.order(), ['deepseek']);
+});
+
+test('expired marks drop out on read and cannot displace a newer deadline', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'fairy-search-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'search-provider-state.json');
+  await writeFile(path, JSON.stringify({ codex: 1 }));
+  const state = openSearchState(path);
+  const read = () => state.current(['codex'], { codex: true }).providers.codex.unavailableUntil;
+  assert.equal(read(), null);
+  const until = Date.now() + 600_000;
+  state.mark({ provider: 'codex', until });
+  state.mark({ provider: 'codex', until: 1 });
+  assert.equal(read(), until);
+});
+
+test('Codex refresh rotates external credentials on both surfaces, never exports refresh, and revokes on reauth', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'fairy-codex-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const directories = { chat: join(root, 'chat'), ambient: join(root, 'ambient'), memory: join(root, 'memory') };
+  await Promise.all(Object.values(directories).map(dir => mkdir(dir)));
+  const providers = createModelProviders(providerContext({ 'openai-codex': ['test-model'] }, new Set()));
+  const assignments = openAssignments(join(root, 'model-assignments.json'), { provider: 'openai-codex' });
+  const publish = projectionWriter({ providers, assignments, directories });
+  const state = openSearchState(join(root, 'search-provider-state.json'));
+  const credential = { type: 'oauth', access: 'temporary-access', expires: Date.now() + 3600_000,
+    refresh: 'never-distribute', accountId: 'fake-account', email: 'not-distributed@example.invalid', idToken: 'fake-id' };
+  let authenticated = true;
+  let probes = 0;
+  let refreshed = 0;
+  const service = {
+    authStatus: async () => ({ authenticated, expiresAt: new Date(credential.expires) }),
+    credentials: { read: async () => credential },
+    async usage() { probes++; throw new Error('network unavailable'); },
+  };
+  const check = codexMonitor(service, async store => {
+    assert.equal(store, service.credentials);
+    refreshed++;
+    credential.expires = Date.now() + 3600_000;
+    credential.access = 'rotated-access';
+  });
+  const sync = async () => {
+    providers.updateCodex(await check());
+    const snapshot = await providers.current();
+    const search = state.current(assignments.order(), snapshot);
+    await publish(snapshot.entries, { ...snapshot, search });
+    return JSON.parse(await readFile(join(directories.chat, 'models.json'), 'utf8'));
+  };
+  const first = await sync();
+  assert.equal(first.search.providers.codex.available, true);
+  assert.deepEqual(first.providers, { 'openai-codex': {} });
+  assert.equal(first.catalog.defaultModel, 'openai-codex:test-model');
+  // A pre-upgrade projection with unchanged contents must still acquire the new mode.
+  const memoryPath = join(directories.memory, 'models.json');
+  await chmod(memoryPath, 0o600);
+  assert.deepEqual(await sync(), first);
+  assert.equal((await stat(memoryPath)).mode & 0o777, 0o640);
+  assert.equal(probes, 1);
+  assert.equal(refreshed, 0);
+  credential.expires = Date.now() + 19 * 60_000;
+  const rotated = await sync();
+  assert.notEqual(first.revision, rotated.revision);
+  assert.equal(refreshed, 1);
+  assert.equal(JSON.stringify(rotated).includes(credential.access), false);
+  const auth = dir => join(dir, 'codex-auth.json');
+  for (const dir of [directories.chat, directories.ambient]) {
+    assert.equal((await stat(auth(dir))).mode & 0o777, 0o600);
+    const raw = await readFile(auth(dir), 'utf8');
+    assert.deepEqual(JSON.parse(raw), { version: 1, credential: { type: 'oauth', access: credential.access,
+      accountId: credential.accountId, expires: credential.expires } });
+    const external = new OpenAICodexCredentialStore(auth(dir), { credentialRefresh: 'external' });
+    assert.equal((await external.read('openai-codex')).access, credential.access);
+  }
+  await assert.rejects(stat(auth(directories.memory)), { code: 'ENOENT' });
+  credential.access = 'revoked';
+  service.usage = async () => { throw new OpenAICodexReauthRequiredError(); };
+  const revoked = await sync();
+  assert.deepEqual(revoked.catalog.models, []);
+  assert.equal(revoked.search.providers.codex.available, false);
+  for (const dir of [directories.chat, directories.ambient]) await assert.rejects(stat(auth(dir)), { code: 'ENOENT' });
+  authenticated = false;
+  assert.deepEqual(await sync(), revoked);
+});
+
+test('a failed refresh logs no credential and drops an expired access token', async t => {
+  const log = t.mock.method(console, 'error', () => {});
+  const credential = { access: 'temporary-access', refresh: 'private-refresh', expires: Date.now() + 60_000, accountId: 'fake' };
+  const check = codexMonitor({
+    authStatus: async () => ({ authenticated: true, expiresAt: new Date(credential.expires) }),
+    credentials: { read: async () => credential },
+    async usage() { throw new Error('network unavailable'); },
+  }, async () => { throw new Error(credential.refresh); });
+  assert.equal((await check()).credential.access, credential.access);
+  credential.expires = Date.now() - 1;
+  assert.equal(await check(), undefined);
+  assert.equal(log.mock.callCount(), 2);
+  for (const call of log.mock.calls) assert.deepEqual(call.arguments, ['Could not refresh Codex credentials.']);
+});
+
+test('an unavailable provider keeps its published models while another provider is edited', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'fairy-model-catalog-'));
+  const chat = join(root, 'chat');
+  const ambient = join(root, 'ambient');
+  const memory = join(root, 'memory');
+  await Promise.all([mkdir(chat), mkdir(ambient), mkdir(memory)]);
+  const lists = { alpha: ['one', 'two'], beta: ['one'] };
+  const failing = new Set();
+  const providers = createModelProviders(providerContext(lists, failing));
+  const assignments = openAssignments(join(root, 'assignments.json'), { provider: 'alpha', model: 'one' });
+  const published = [];
+  const publish = projectionWriter({ providers, assignments, directories: { chat, ambient, memory } });
+  const failures = [];
+  const retryMs = 80;
+  const { server, initialize } = modelServer({ searchState: openSearchState(join(root, 'search.json')),
+    providers,
+    assignments,
+    publish: async (...args) => { published.push(Date.now()); await publish(...args); },
+    adminToken,
+    panelPath: join(root, 'panel.js'),
+    reportError: () => { failures.push(Date.now()); },
+    retryMs,
+  });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+  await initialize();
+  const port = await availablePort();
+  server.listen(port, '127.0.0.1');
+  await once(server, 'listening');
+
+  async function request(path, { method = 'GET', body } = {}) {
+    const headers = { authorization: 'Bearer ' + adminToken };
+    if (body !== undefined) headers['content-type'] = 'application/json';
+    const response = await fetch('http://127.0.0.1:' + port + path, {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const output = await response.text();
+    assert.equal(response.status, 200, output);
+    return JSON.parse(output);
+  }
+  const read = async directory => JSON.parse(await readFile(join(directory, 'models.json'), 'utf8'));
+  const ids = catalog => (Array.isArray(catalog) ? catalog : catalog.models).map(({ id }) => id);
+
+  const selection = {
+    chat: { models: ['alpha:one', 'alpha:two', 'beta:one'], defaultModel: 'alpha:one' },
+    ambient: { models: ['beta:one'], defaultModel: 'beta:one' },
+  };
+  const saved = await request('/v1/settings', { method: 'PATCH', body: { assignments: selection } });
+  assert.deepEqual(ids(saved.catalog), ['alpha:one', 'alpha:two', 'beta:one']);
+  const healthyChat = await read(chat);
+  const healthyAmbient = await read(ambient);
+  assert.deepEqual(ids(healthyChat.catalog), ['alpha:one', 'alpha:two', 'beta:one']);
+  assert.deepEqual(ids(healthyAmbient.catalog), ['beta:one']);
+  assert.deepEqual(Object.keys(healthyChat.providers), ['alpha', 'beta']);
+
+  failing.add('alpha');
+  providers.invalidate();
+  const before = published.length;
+  const savedWhileFailing = await request('/v1/settings', { method: 'PATCH', body: { assignments: selection } });
+  assert.deepEqual(ids(savedWhileFailing.catalog), ['beta:one'], 'the live catalogue reports the outage');
+  assert.equal(published.length, before + 1);
+  assert.deepEqual(await read(chat), healthyChat, 'an unrelated save must not publish away Alpha models');
+  assert.deepEqual(await read(ambient), healthyAmbient);
+
+  failing.delete('alpha');
+  for (let tries = 0; tries < 120 && published.length === before + 1; tries++) await delay(25);
+  assert.equal(published.length, before + 2, 'the service retried the catalogue on its own');
+  assert.deepEqual(await read(chat), healthyChat, 'recovery needs no further save');
+  assert.deepEqual(await read(ambient), healthyAmbient);
+
+  lists.alpha = ['one'];
+  providers.invalidate();
+  const afterRemoval = await request('/v1/settings', { method: 'PATCH', body: { assignments: selection } });
+  assert.deepEqual(ids(afterRemoval.catalog), ['alpha:one', 'beta:one']);
+  assert.deepEqual(ids((await read(chat)).catalog), ['alpha:one', 'beta:one'],
+    'a reachable provider that drops a model still removes it');
+
+  // A provider that is still reachable keeps publishing during another provider's outage.
+  failing.add('alpha');
+  providers.invalidate();
+  lists.beta = ['one', 'two'];
+  const withBeta = {
+    chat: { models: ['alpha:one', 'beta:one', 'beta:two'], defaultModel: 'alpha:one' },
+    ambient: { models: ['beta:one', 'beta:two'], defaultModel: 'beta:one' },
+  };
+  const republished = await request('/v1/settings', { method: 'PATCH', body: { assignments: withBeta } });
+  assert.deepEqual(ids(republished.catalog), ['beta:one', 'beta:two']);
+  const whileFailing = await read(chat);
+  assert.deepEqual(ids(whileFailing.catalog), ['alpha:one', 'beta:one', 'beta:two'],
+    'the retained provider and the edited one are published together');
+  assert.deepEqual(Object.keys(whileFailing.providers), ['alpha', 'beta']);
+  assert.deepEqual(ids((await read(ambient)).catalog), ['beta:one', 'beta:two']);
+
+  // Dropping an unavailable provider from the assignment also drops its credentials.
+  const withoutAlpha = {
+    chat: { models: ['beta:one', 'beta:two'], defaultModel: 'beta:one' },
+    ambient: { models: ['beta:one', 'beta:two'], defaultModel: 'beta:one' },
+  };
+  await request('/v1/settings', { method: 'PATCH', body: { assignments: withoutAlpha } });
+  const dropped = await read(chat);
+  assert.deepEqual(ids(dropped.catalog), ['beta:one', 'beta:two']);
+  assert.deepEqual(Object.keys(dropped.providers), ['beta'],
+    'an unavailable provider that is no longer selected receives no profile');
+  assert.deepEqual(failures, []);
+});
+
+test('the automatic Chat assignment survives an unavailable initial provider', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'fairy-model-default-'));
+  const chat = join(root, 'chat');
+  const ambient = join(root, 'ambient');
+  const memory = join(root, 'memory');
+  await Promise.all([mkdir(chat), mkdir(ambient), mkdir(memory)]);
+  const failing = new Set();
+  const lists = { alpha: ['one', 'two'], beta: ['one'] };
+  const ctx = providerContext(lists, failing);
+  const providers = createModelProviders(ctx);
+  const assignments = openAssignments(join(root, 'assignments.json'), { provider: 'alpha', model: 'one' });
+  const publish = projectionWriter({ providers, assignments, directories: { chat, ambient, memory } });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const read = async directory => JSON.parse(await readFile(join(directory, 'models.json'), 'utf8'));
+  const ids = catalog => catalog.models.map(({ id }) => id);
+
+  const initial = await providers.current();
+  await publish(initial.entries, { unavailable: initial.unavailable });
+  assert.deepEqual(ids((await read(chat)).catalog), ['alpha:one', 'alpha:two']);
+
+  failing.add('alpha');
+  providers.invalidate();
+  const outage = await providers.current();
+  assert.deepEqual(outage.entries.map(({ provider }) => provider), ['beta']);
+  await publish(outage.entries, { unavailable: outage.unavailable });
+  const during = await read(chat);
+  assert.deepEqual(ids(during.catalog), ['alpha:one', 'alpha:two'],
+    'the automatic assignment keeps the last published directory');
+  assert.deepEqual(Object.keys(during.providers), ['alpha']);
+
+  // Metadata resolution can fail even after the catalogue list succeeds.
+  failing.clear();
+  const resolve = ctx.llm.resolveModelInfo;
+  ctx.llm.resolveModelInfo = async (provider, id) => {
+    if (provider === 'alpha' && id === 'two') throw Error('temporary metadata failure');
+    return resolve(provider, id);
+  };
+  providers.invalidate();
+  const partial = await providers.current();
+  assert.ok(partial.unavailable.has('alpha'));
+  await publish(partial.entries, { unavailable: partial.unavailable });
+  assert.deepEqual(ids((await read(chat)).catalog), ['alpha:one', 'alpha:two']);
+});
+
+test('a healthy catalogue that lost a model publishes the loss at startup as on any later publish', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'fairy-model-startup-'));
+  const chat = join(root, 'chat');
+  const ambient = join(root, 'ambient');
+  const memory = join(root, 'memory');
+  await Promise.all([mkdir(chat), mkdir(ambient), mkdir(memory)]);
+  const entries = ['a', 'b'].map(id => ({ id, model: id, provider: 'p' }));
+  const providers = { async current() { return { entries, unavailable: new Set() }; }, async list() { return []; },
+    async project(ids) { return ids.size ? { p: { profile: {} } } : {}; }, invalidate() {} };
+  const assignments = openAssignments(join(root, 'assignments.json'), {});
+  const publish = projectionWriter({ providers, assignments, directories: { chat, ambient, memory } });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const read = async directory => (JSON.parse(await readFile(join(directory, 'models.json'), 'utf8')).catalog.models)
+    .map(({ id }) => id);
+  const selection = (...ids) => ({ models: ids, defaultModel: ids[0] ?? null });
+  assignments.update(entries, { chat: selection('a', 'b'), ambient: selection('a') });
+  await publish(entries);
+  assert.deepEqual({ chat: await read(chat), ambient: await read(ambient) }, { chat: ['a', 'b'], ambient: ['a'] });
+  // The provider is reachable and no longer offers one model. Only an enumeration failure keeps the last published
+  // entries, so what startup publishes for this catalogue is what any later publish gives.
+  entries.splice(0, entries.length, { id: 'b', model: 'b', provider: 'p' });
+  await publish(entries);
+  assert.deepEqual({ chat: await read(chat), ambient: await read(ambient) }, { chat: ['b'], ambient: [] });
+});
+
+test('a selection that was saved but not published is published on its own and said to be pending meanwhile', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'fairy-model-publish-'));
+  const chat = join(root, 'chat');
+  const ambient = join(root, 'ambient');
+  const memory = join(root, 'memory');
+  await Promise.all([mkdir(chat), mkdir(ambient), mkdir(memory)]);
+  const entries = ['a', 'b'].map(id => ({ id, model: id, provider: 'p' }));
+  let broken = false;
+  const providers = { async current() { return { entries, unavailable: new Set() }; }, async list() { return []; },
+    async project(ids) { if (broken) throw new Error('The projection could not be prepared.'); return ids.size ? { p: { profile: {} } } : {}; },
+    invalidate() {} };
+  const assignments = openAssignments(join(root, 'assignments.json'), {});
+  const publish = projectionWriter({ providers, assignments, directories: { chat, ambient, memory } });
+  const failures = [];
+  const { server, initialize } = modelServer({ searchState: openSearchState(join(root, 'search.json')), providers, assignments, publish, adminToken,
+    panelPath: join(root, 'panel.js'), reportError: () => { failures.push(Date.now()); }, retryMs: 40 });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+  await initialize();
+  const port = await availablePort();
+  server.listen(port, '127.0.0.1');
+  await once(server, 'listening');
+  const request = async (path, { method = 'GET', body, token = adminToken } = {}) => {
+    const headers = token ? { authorization: 'Bearer ' + token } : {};
+    if (body !== undefined) headers['content-type'] = 'application/json';
+    const response = await fetch('http://127.0.0.1:' + port + path, {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const view = async () => ({
+    chat: (JSON.parse(await readFile(join(chat, 'models.json'), 'utf8')).catalog.models).map(({ id }) => id),
+    ambient: (JSON.parse(await readFile(join(ambient, 'models.json'), 'utf8')).catalog.models).map(({ id }) => id),
+  });
+  const selection = (...ids) => ({ models: ids, defaultModel: ids[0] ?? null });
+  const first = await request('/v1/settings', { method: 'PATCH',
+    body: { assignments: { chat: selection('a', 'b'), ambient: selection('a') } } });
+  assert.equal(first.status, 200);
+  assert.equal(first.body.applied, true);
+  assert.deepEqual(await view(), { chat: ['a', 'b'], ambient: ['a'] });
+
+  // The selection is saved, and then the files cannot be written.
+  broken = true;
+  const revoked = { memory: empty, chat: selection('b'), ambient: selection() };
+  assert.equal((await request('/v1/settings', { method: 'PATCH', body: { assignments: revoked } })).status, 500);
+  const pending = await request('/v1/settings');
+  assert.equal(pending.body.applied, false, 'the settings say that the files are not in effect');
+  assert.deepEqual(pending.body.assignments, revoked, 'the saved selection is what was asked for');
+  assert.equal((await request('/health', { token: null })).status, 503);
+  assert.deepEqual(await view(), { chat: ['a', 'b'], ambient: ['a'] }, 'the files still hold what was published');
+  // While it cannot publish, the service keeps trying and reports each failure.
+  for (let tries = 0; tries < 30 && !failures.length; tries++) await delay(25);
+  assert.ok(failures.length >= 1);
+  assert.equal((await request('/health', { token: null })).status, 503);
+  // Once it can, the saved selection reaches the files without another settings write.
+  broken = false;
+  for (let tries = 0; tries < 100 && (await request('/health', { token: null })).status !== 200; tries++) await delay(25);
+  assert.equal((await request('/health', { token: null })).status, 200);
+  assert.equal((await request('/v1/settings')).body.applied, true);
+  assert.deepEqual(await view(), { chat: ['b'], ambient: [] });
+});

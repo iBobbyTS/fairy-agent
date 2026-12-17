@@ -1,0 +1,43 @@
+.artifact-btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;max-width:100%;
+  font:inherit;font-size:13px;font-weight:600;line-height:1.25;text-align:center;text-decoration:none;
+  border:1px solid var(--agent-border);border-radius:9px;padding:6px 11px;
+  background:var(--agent-raised);color:var(--agent-text);cursor:pointer;
+}
+.artifact-btn.primary{background:var(--agent-action);color:var(--agent-on-action);border-color:transparent}
+.artifact-btn.quiet{background:transparent;border-color:transparent;color:var(--agent-text-muted)}
+.artifact-btn:not(:disabled):hover{background:var(--agent-hover);color:var(--agent-text)}
+.artifact-btn.primary:not(:disabled):hover{background:var(--agent-action-hover);color:var(--agent-on-action)}
+.artifact-btn:disabled{opacity:.48;cursor:default}
+.artifact-btn svg{width:16px;height:16px;flex:none}
+.artifact-note{margin:0;padding:12px 0;color:var(--agent-text-muted);font-size:13px;overflow-wrap:anywhere}
+.artifact-alert{display:grid;gap:7px;padding:10px 12px;border:1px solid var(--agent-border);background:var(--agent-surface);border-radius:9px;color:var(--agent-text);font-size:13px}
+.artifact-alert p{margin:0}
+.artifact-alert .artifact-btn{justify-self:start;text-align:start}
+.artifact-actions{display:flex;align-items:center;flex-wrap:wrap;gap:7px}
+.artifact-actions .artifact-end{margin-inline-start:auto}
+.artifact-field{display:grid;gap:5px;min-width:0;color:var(--agent-text-muted);font-size:13px}
+.artifact-field input,.artifact-field textarea{
+  min-width:0;width:100%;margin:0;border:1px solid var(--agent-border);border-radius:9px;padding:9px 11px;
+  background:var(--agent-page);color:var(--agent-text);font:inherit;font-size:16px;
+}
+.artifact-field textarea{resize:vertical}
+/* The tools of an artifact are rows of one surface, never cards inside a card. */
+.tool-row{
+  display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:36px;margin:0;padding:6px 8px;
+  border:0;border-radius:8px;background:none;color:var(--agent-text);
+  font:inherit;font-size:13px;line-height:1.3;text-align:start;text-decoration:none;cursor:pointer;
+}
+.tool-row:hover:not(:disabled){background:var(--agent-hover)}
+.tool-row:disabled{opacity:.5;cursor:default}
+.tool-row svg{width:16px;height:16px;flex:none;color:var(--agent-text-muted)}
+/* An expander is a tool row that unfolds a list under itself. Its last icon points at what it unfolds, and down once it did. */
+.tool-expander span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:start}
+.tool-expander svg:last-of-type{margin-inline-start:auto;transform:rotate(90deg);transition:transform .15s}
+.tool-expander[aria-expanded=false] svg:last-of-type{transform:none}
+.tool-row.tool-count{cursor:default}
+.artifact-ask{display:grid;gap:8px}
+.artifact-ask .artifact-actions{justify-content:flex-end}
+@media(max-width:700px){
+  .artifact-btn{min-height:40px}
+}

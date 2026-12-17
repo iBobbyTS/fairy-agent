@@ -1,0 +1,82 @@
+name: agent-chat-prototype
+x-chat-build: &chat-build
+  context: ../..
+  dockerfile: services/chat/Dockerfile
+
+services:
+  chat:
+    build: *chat-build
+    init: true
+    depends_on:
+      sandbox:
+        condition: service_started
+      documents:
+        condition: service_healthy
+    volumes:
+      - data:/data
+      - sandbox-socket:/run/chat-sandbox:ro
+      - document-socket:/run/chat-documents:ro
+    environment:
+      CHAT_MODEL_PROVIDER: ${CHAT_MODEL_PROVIDER:-opencode-go}
+      CHAT_MODEL_MANAGEMENT_URL: ${CHAT_MODEL_MANAGEMENT_URL:-}
+      MODEL_SERVICE_TOKEN: ${MODEL_SERVICE_TOKEN:-}
+      CHAT_HTTP_ENABLED: ${CHAT_HTTP_ORIGINS:-}
+      CHAT_PROJECT_EMBEDDING_URL: ${CHAT_PROJECT_EMBEDDING_URL:-}
+      CHAT_PROJECT_EMBEDDING_KEY: ${CHAT_PROJECT_EMBEDDING_KEY:-}
+      CHAT_PROJECT_EMBEDDING_MODEL: ${CHAT_PROJECT_EMBEDDING_MODEL:-}
+      CHAT_FILE_EMBEDDING_ENABLED: ${CHAT_FILE_EMBEDDING_ENABLED:-}
+      CHAT_HISTORY_EMBEDDING_ENABLED: ${CHAT_HISTORY_EMBEDDING_ENABLED:-0}
+      CHAT_RESUMABLE_UPLOADS: ${CHAT_RESUMABLE_UPLOADS:-}
+      CHAT_ALLOW_LOCAL_UPLOADS: ${CHAT_ALLOW_LOCAL_UPLOADS:-}
+      CHAT_DOCUMENT_SOCKET: /run/chat-documents/documents.sock
+      CHAT_SANDBOX_SOCKET: /run/chat-sandbox/python.sock
+      CHAT_EXEC_ENABLED: ${CHAT_EXEC_ENABLED:-0}
+      CHAT_EXEC_BACKEND: ${CHAT_EXEC_BACKEND:-vmm}
+      CHAT_EXEC_VMM_URL: ${CHAT_EXEC_VMM_URL:-}
+      CHAT_EXEC_VMM_CA_FILE: ${CHAT_EXEC_VMM_CA_FILE:-}
+      CHAT_EXEC_VMM_CERT_FILE: ${CHAT_EXEC_VMM_CERT_FILE:-}
+      CHAT_EXEC_VMM_KEY_FILE: ${CHAT_EXEC_VMM_KEY_FILE:-}
+      CHAT_EXEC_SOCKET: ${CHAT_EXEC_SOCKET:-/run/chat-executor/executor.sock}
+  sandbox:
+    build:
+      <<: *chat-build
+      target: sandbox
+    init: true
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: ${CHAT_WORKER_CPUS:-1.0}
+    mem_limit: 512m
+    pids_limit: ${CHAT_WORKER_PIDS_LIMIT:-64}
+    tmpfs:
+      - /tmp/slot-1:rw,noexec,nosuid,nodev,size=16m,uid=1000,gid=1000,mode=0700
+      - /tmp/slot-2:rw,noexec,nosuid,nodev,size=16m,uid=1000,gid=1000,mode=0700
+    volumes:
+      - sandbox-socket:/run/chat-sandbox
+  documents:
+    build:
+      <<: *chat-build
+      target: documents
+    init: true
+    healthcheck:
+      test: ["CMD", "node", "-e", "const socket = require('node:net').connect('/run/chat-documents/documents.sock'); socket.on('connect', () => process.exit(0)); socket.on('error', () => process.exit(1)); socket.setTimeout(1000, () => process.exit(1));"]
+      interval: 2s
+      timeout: 2s
+      retries: 8
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: ${CHAT_WORKER_CPUS:-1.0}
+    mem_limit: 768m
+    pids_limit: ${CHAT_WORKER_PIDS_LIMIT:-80}
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=176m,uid=1000,gid=1000,mode=0700
+    volumes:
+      - document-socket:/run/chat-documents
+
+volumes:
+  data:
+  sandbox-socket:
+  document-socket:

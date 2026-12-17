@@ -1,0 +1,634 @@
+import assert from 'node:assert/strict';
+import {mkdir, mkdtemp, readFile, rm} from 'node:fs/promises';
+import {createServer as createHttpServer} from 'node:http';
+import {once} from 'node:events';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {createServer as createViteServer} from 'vite';
+import {svelte} from '@sveltejs/vite-plugin-svelte';
+
+const repo = fileURLToPath(new URL('../', import.meta.url));
+const {chromium} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const scratch = process.env.UI_REGRESSION_WORK_DIR
+  ? await mkdir(process.env.UI_REGRESSION_WORK_DIR, {recursive: true}).then(() => process.env.UI_REGRESSION_WORK_DIR)
+  : await mkdtemp(join(tmpdir(), 'fairy-ui-regression-'));
+const cacheDir = await mkdtemp(join(scratch, 'vite-'));
+const [colors, portalCss] = await Promise.all([
+  readFile(join(repo, 'packages/ui/colors.css'), 'utf8'),
+  readFile(join(repo, 'apps/web/src/portal.css'), 'utf8'),
+]);
+
+const vite = await createViteServer({
+  root: join(repo, 'apps/web'), configFile: false, appType: 'custom', cacheDir, plugins: [svelte()],
+  server: {middlewareMode: true, hmr: false, fs: {allow: [repo, cacheDir]}},
+});
+const props = {
+  devices: [
+    {id: 'mac1', label: 'Mac', ui: null, state: 'connector_offline'},
+    {id: 'pc1', label: 'PC', ui: null, state: 'ready'},
+  ],
+  chat: {module: '/__portal/chat.js', apiBase: '/api/chat'},
+};
+const data = JSON.stringify(props).replace(/</g, '\\u003c');
+const pageHtml = '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+  '<style>' + colors + '\n' + portalCss + '</style></head>' +
+  '<body><div id="portal"></div><script type="application/json" id="portal-data">' + data + '</script>' +
+  '<script type="module" src="/src/main.ts"></script></body></html>';
+const http = createHttpServer((request, response) => {
+  if (request.url === '/') { response.setHeader('content-type', 'text/html'); response.end(pageHtml); return; }
+  vite.middlewares(request, response, () => response.writeHead(404).end());
+});
+http.listen(0, '127.0.0.1');
+await once(http, 'listening');
+const origin = 'http://127.0.0.1:' + http.address().port;
+const browser = await chromium.launch({
+  headless: true,
+  channel: process.env.PLAYWRIGHT_CHANNEL || 'chrome',
+});
+
+function contrast(foreground, background) {
+  const rgb = value => {
+    const match = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(value);
+    if (!match) throw Error('Unexpected color: ' + value);
+    return match.slice(1, 4).map(Number);
+  };
+  const luminance = value => {
+    const [r, g, b] = rgb(value).map(channel => channel / 255).map(channel =>
+      channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const first = luminance(foreground), second = luminance(background);
+  return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+}
+
+async function openPage(options = {}) {
+  const page = await browser.newPage({viewport: {width: options.width ?? 375, height: options.height ?? 740},
+    locale: 'en-US', colorScheme: options.colorScheme ?? 'light'});
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.errors = errors;
+  return page;
+}
+
+async function screenshot(page, name) {
+  if (process.env.UI_SCREENSHOT_DIR) await page.screenshot({path: join(process.env.UI_SCREENSHOT_DIR, name)});
+}
+
+function memoryFixture() {
+  const state = {
+    enabled: true,
+    pageSize: 2,
+    spaces: [
+      {id: 'code:global', label: 'code:global'},
+      {id: 'ambient:global', label: 'ambient:global'},
+      {id: 'chat:unit:unfiled', label: 'chat:unit:unfiled'},
+      {id: 'chat:unit:research', label: 'Research'},
+      {id: 'chat:unit:abcd1234-0000-0000-0000-000000000000', label: 'chat:unit:abcd1234-0000-0000-0000-000000000000'},
+      {id: 'code:unit:design', label: 'code:unit:design'},
+      {id: 'code:unit:git:0123456789abcdef0123456789abcdef01234567', label: 'code:unit:git:0123456789abcdef0123456789abcdef01234567'},
+      {id: 'code:unit:local:fedcba9876543210fedcba9876543210fedcba98', label: 'code:unit:local:fedcba9876543210fedcba9876543210fedcba98'},
+      {id: 'ambient:unit:ava', label: 'ambient:unit:ava'},
+      {id: 'ambient:other:ava', label: 'ambient:other:ava'},
+      {id: 'chat:global', label: 'chat:global'},
+    ],
+    entries: new Map([
+      ['chat:global', [
+        {id: 'm1', key: 'preference.replies', title: 'Prefers concise replies', timestamp: '2026-11-25T00:00:00Z',
+          sources: [{threadId: 'thread-1', branchId: 'branch-1', messageId: 42, observedAt: 1760000000000},
+            {threadId: 'thread-3', branchId: 'branch-3', messageId: 99}], muted: false},
+        {id: 'm2', key: 'project.launch', title: 'Launch is on Friday', timestamp: '2026-11-26T09:30:00Z', sources: [], muted: false},
+        {id: 'm3', key: 'preference.quiet', title: 'Avoids phone calls', timestamp: '2026-11-20T08:00:00Z',
+          sources: [{threadId: 'thread-2', branchId: 'branch-2', messageId: 7}], muted: true},
+      ]],
+      ['chat:unit:research', [
+        {id: 'r1', key: 'research.topic', title: 'Research notes', timestamp: '2026-12-01T12:00:00Z', sources: [], muted: false},
+      ]],
+    ]),
+    requests: [],
+    failure: null,
+  };
+  state.handle = async route => {
+    const request = route.request();
+    const method = request.method();
+    const params = new URL(request.url()).searchParams;
+    const body = method === 'GET' ? undefined : request.postDataJSON();
+    state.requests.push({method, params: Object.fromEntries(params), body});
+    if (state.failure?.match({method, params, body})) {
+      const failure = state.failure;
+      state.failure = null;
+      await route.fulfill({status: failure.status ?? 503, json: failure.json});
+      return;
+    }
+    if (method === 'GET') {
+      const space = params.get('space');
+      if (space === null) {
+        await route.fulfill({json: {enabled: state.enabled, spaces: state.spaces}});
+        return;
+      }
+      const page = Number(params.get('page') ?? 1);
+      const query = (params.get('q') ?? '').trim().toLowerCase();
+      if (!state.spaces.some(item => item.id === space) || !params.has('page') || !params.has('q') || !Number.isSafeInteger(page) || page < 1) {
+        await route.fulfill({status: 400, json: {error: 'Invalid memory request.'}});
+        return;
+      }
+      const entries = (state.entries.get(space) ?? []).filter(item => !query || (item.title + ' ' + item.key).toLowerCase().includes(query));
+      const start = (page - 1) * state.pageSize;
+      const items = entries.slice(start, start + state.pageSize).map(item => ({...item, sources: item.sources.map(source => ({...source}))}));
+      await route.fulfill({json: {items, next: start + state.pageSize < entries.length ? page + 1 : null}});
+      return;
+    }
+    const keys = Object.keys(body ?? {}).sort().join(',');
+    if (method === 'PATCH') {
+      const entry = state.entries.get(body?.space)?.find(item => item.id === body.id);
+      if (!entry) {
+        await route.fulfill({status: 404, json: {error: 'Memory not found.'}});
+        return;
+      }
+      if (body.action === 'save' && keys === 'action,id,space,text' && typeof body.text === 'string' && body.text.trim()) {
+        entry.title = body.text.trim();
+      } else if ((body.action === 'mute' || body.action === 'unmute') && keys === 'action,id,space') {
+        entry.muted = body.action === 'mute';
+      } else {
+        await route.fulfill({status: 400, json: {error: 'Invalid memory change.'}});
+        return;
+      }
+      await route.fulfill({json: {ok: true}});
+      return;
+    }
+    if (method === 'DELETE' && keys === 'id,space') {
+      const entries = state.entries.get(body.space);
+      if (!entries?.some(item => item.id === body.id)) {
+        await route.fulfill({status: 404, json: {error: 'Memory not found.'}});
+        return;
+      }
+      state.entries.set(body.space, entries.filter(item => item.id !== body.id));
+      await route.fulfill({json: {deleted: true}});
+      return;
+    }
+    await route.fulfill({status: 405, json: {error: 'Method not allowed.'}});
+  };
+  return state;
+}
+
+try {
+  {
+    const page = await openPage();
+    let calls = 0;
+    await page.route('**/api/port-forward*', route => {
+      calls++;
+      const body = calls === 1
+        ? {services: [{device: 'pc1', title: 'Docs', port: 3000, url: 'http://127.0.0.1:3000/'}],
+            unavailable: true, unavailableDevices: ['mac1']}
+        : {services: [{device: 'pc1', title: 'Docs', port: 3000, url: 'http://127.0.0.1:3000/'},
+            {device: 'pc1', title: 'API', port: 4000, url: 'http://127.0.0.1:4000/'}], unavailable: false};
+      route.fulfill({json: body});
+    });
+    await page.goto(origin + '/#port-forward');
+    const status = page.locator('.forward-status');
+    await status.waitFor();
+    assert.match(await status.innerText(), /Could not load ports from some computers\./);
+    assert.match(await status.innerText(), /Ports unavailable from: Mac/);
+    assert.equal(await page.getByRole('button', {name: 'Retry'}).count(), 1);
+    assert.equal(await page.getByRole('link', {name: 'Open Devices'}).getAttribute('href'), '#code');
+    assert.deepEqual(await page.locator('[data-view="port-forward"] .list-row-title').allInnerTexts(), ['Docs']);
+    await screenshot(page, 'port-forward-partial.png');
+    const hash = await page.evaluate(() => location.hash);
+    await page.getByRole('button', {name: 'Retry'}).click();
+    await page.getByText('API', {exact: true}).waitFor();
+    assert.equal(await status.count(), 0, 'A recovered retry must clear the warning.');
+    assert.deepEqual(await page.locator('[data-view="port-forward"] .list-row-title').allInnerTexts(), ['Docs', 'API']);
+    assert.equal(await page.evaluate(() => location.hash), hash, 'Retry must stay on the port-forward tab.');
+    assert.equal(calls, 2);
+    assert.deepEqual(page.errors, []);
+    await screenshot(page, 'port-forward-retry.png');
+    await page.close();
+  }
+  {
+    const page = await openPage();
+    await page.route('**/api/port-forward*', route => route.fulfill({json: {
+      services: [{device: 'pc1', title: 'Docs', port: 3000, url: 'http://127.0.0.1:3000/'}],
+      unavailable: true,
+    }}));
+    await page.goto(origin + '/#port-forward');
+    const status = page.locator('.forward-status');
+    await status.waitFor();
+    assert.doesNotMatch(await status.innerText(), /Ports unavailable from/,
+      'An older gateway without unavailableDevices shows only the general notice.');
+    assert.equal(await page.getByRole('button', {name: 'Retry'}).count(), 1);
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  }
+  {
+    const page = await openPage();
+    await page.route('**/api/port-forward*', route => route.fulfill({json: {services: [], unavailable: false}}));
+    await page.goto(origin + '/#port-forward');
+    const status = page.locator('.forward-status');
+    await status.waitFor();
+    assert.match(await status.innerText(), /No forwarded ports configured/);
+    assert.equal(await page.getByRole('button', {name: 'Retry'}).count(), 1);
+    assert.equal(await page.getByRole('link', {name: 'Open Devices'}).getAttribute('href'), '#code');
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  }
+  {
+    const page = await openPage();
+    const accounts = [
+      {id: 'a1', label: 'Work', email: 'work@example.test', provider: 'outlook', pollIntervalMinutes: 5, status: 'connected',
+        permissions: {mailRead: true, mailDraft: true, mailSend: true, calendarRead: true},
+        chatPermissions: {mailRead: true, mailDraft: true, mailSend: true, calendarRead: true},
+        mailWriteGranted: true, calendarWriteGranted: true},
+      {id: 'a2', label: 'Work', email: 'personal.account@gmail.example.test', provider: 'gmail', pollIntervalMinutes: 5, status: 'connected',
+        permissions: {mailRead: true, mailDraft: true, mailSend: true},
+        chatPermissions: {mailRead: true, mailDraft: true, mailSend: true},
+        mailWriteGranted: true},
+    ];
+    const writes = [];
+    await page.route('**/api/connectors/accounts**', route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      const id = url.pathname.split('/').at(-1);
+      const account = accounts.find(item => item.id === id);
+      if (request.method() === 'PATCH' && account) {
+        const patch = request.postDataJSON();
+        writes.push({id, patch});
+        if (patch.permissions && patch.consumer) Object.assign(account[patch.consumer === 'chat' ? 'chatPermissions' : 'permissions'], patch.permissions);
+        route.fulfill({json: {account}});
+      } else if (request.method() === 'GET') {
+        route.fulfill({json: {accounts}});
+      } else {
+        route.fulfill({status: 404, json: {error: 'unexpected'}});
+      }
+    });
+    await page.goto(origin + '/#connectors/outlook/a1');
+    await page.locator('.account-email').waitFor();
+    assert.equal(await page.locator('.account-email').innerText(), 'work@example.test');
+    assert.equal(await page.locator('.account-service').innerText(), 'Outlook');
+    const chatRead = page.getByRole('checkbox', {name: 'Chat · Read email'});
+    const ambientRead = page.getByRole('checkbox', {name: 'Ambient · Read email'});
+    const toggle = chatRead.locator('xpath=..');
+    const box = await toggle.boundingBox();
+    assert.ok(box.width >= 44 && box.height >= 44, `Permission hit area is ${box.width}x${box.height}`);
+    const patched = page.waitForRequest(request => request.method() === 'PATCH');
+    await toggle.click({position: {x: 2, y: 2}});
+    await patched;
+    assert.equal(await chatRead.isChecked(), false);
+    assert.equal(await ambientRead.isChecked(), true, 'Only the clicked consumer changes.');
+    assert.deepEqual(writes, [{id: 'a1', patch: {consumer: 'chat', permissions: {mailRead: false}}}]);
+    await screenshot(page, 'connector-account-375.png');
+    await page.goto(origin + '/#connectors/gmail/a2');
+    await page.locator('.account-email').waitFor();
+    assert.equal(await page.locator('.account-email').innerText(), 'personal.account@gmail.example.test');
+    assert.equal(await page.locator('.account-service').innerText(), 'Gmail');
+    await page.goto(origin + '/#connectors/outlook/a1');
+    await page.locator('.account-email').waitFor();
+    assert.equal(await page.locator('.account-email').innerText(), 'work@example.test');
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  }
+  {
+    const page = await openPage();
+    const memory = memoryFixture();
+    await page.route('**/api/chat/memory**', memory.handle);
+    await page.goto(origin + '/#settings/memory');
+    const panel = page.locator('.memory-panel');
+    await panel.waitFor();
+    const rows = panel.locator('.setting-row');
+    const spaceButton = page.getByRole('button', {name: 'Memory space', exact: true});
+    await panel.getByText('Prefers concise replies', {exact: true}).waitFor();
+    assert.equal(await spaceButton.innerText(), 'All chats', 'chat:global is preferred over the first available space.');
+    assert.deepEqual(memory.requests.slice(0, 2).map(request => [request.method, request.params]), [
+      ['GET', {}],
+      ['GET', {space: 'chat:global', page: '1', q: ''}],
+    ]);
+
+    await spaceButton.click();
+    let listbox = page.getByRole('listbox', {name: 'Memory space', exact: true});
+    await listbox.waitFor();
+    const scopeMenu = await listbox.boundingBox();
+    assert.ok(scopeMenu && scopeMenu.x >= 0 && scopeMenu.x + scopeMenu.width <= 375 && scopeMenu.y >= 0 && scopeMenu.y + scopeMenu.height <= 740,
+      'The scope menu stays inside the phone viewport.');
+    assert.deepEqual((await listbox.getByRole('option').allInnerTexts()).map(text => text.trim()), [
+      'All code projects',
+      'All Ambient assistants',
+      'Unfiled chats',
+      'Chat group · Research',
+      'Chat group · abcd1234…',
+      'Code project · design',
+      'Code project · git:01234567…',
+      'Code project · local:fedcba98…',
+      'Ambient assistant · ava',
+      'Other Ambient assistants · ava',
+      'All chats',
+    ]);
+    await screenshot(page, 'memory-scopes-phone.png');
+    const researchRequest = page.waitForRequest(request => {
+      if (request.method() !== 'GET') return false;
+      const url = new URL(request.url());
+      return url.pathname === '/api/chat/memory' && url.searchParams.get('space') === 'chat:unit:research';
+    });
+    await listbox.getByRole('option', {name: 'Chat group · Research', exact: true}).click();
+    await researchRequest;
+    await panel.getByText('Research notes', {exact: true}).waitFor();
+    assert.equal(await spaceButton.innerText(), 'Chat group · Research');
+
+    await spaceButton.click();
+    listbox = page.getByRole('listbox', {name: 'Memory space', exact: true});
+    await listbox.waitFor();
+    const designRequest = page.waitForRequest(request => {
+      if (request.method() !== 'GET') return false;
+      const url = new URL(request.url());
+      return url.pathname === '/api/chat/memory' && url.searchParams.get('space') === 'code:unit:design';
+    });
+    await listbox.getByRole('option', {name: 'Code project · design', exact: true}).click();
+    await designRequest;
+    await panel.getByText('No memories found.', {exact: true}).waitFor();
+    assert.equal(await rows.count(), 0);
+
+    await spaceButton.click();
+    listbox = page.getByRole('listbox', {name: 'Memory space', exact: true});
+    await listbox.waitFor();
+    const backRequest = page.waitForRequest(request => {
+      if (request.method() !== 'GET') return false;
+      const url = new URL(request.url());
+      return url.pathname === '/api/chat/memory' && url.searchParams.get('space') === 'chat:global';
+    });
+    await listbox.getByRole('option', {name: 'All chats', exact: true}).click();
+    await backRequest;
+    await panel.getByText('Prefers concise replies', {exact: true}).waitFor();
+    assert.equal(await rows.count(), 2);
+
+    const m1 = rows.filter({hasText: 'Prefers concise replies'});
+    await m1.locator('summary').click();
+    const sourceLink = m1.getByRole('link', {name: 'Open source message 1', exact: true});
+    await sourceLink.waitFor();
+    assert.equal(await sourceLink.getAttribute('href'), '#chat/thread-1/branch-1/42');
+    const secondSourceLink = m1.getByRole('link', {name: 'Open source message 2', exact: true});
+    assert.equal(await secondSourceLink.getAttribute('href'), '#chat/thread-3/branch-3/99');
+    const m2 = rows.filter({hasText: 'Launch is on Friday'});
+    await m2.locator('summary').click();
+    await m2.getByText('No linked chat messages.', {exact: true}).waitFor();
+    assert.equal(await m2.getByText('Sources', {exact: true}).count(), 1);
+
+    const more = page.getByRole('button', {name: 'Load more memories', exact: true});
+    const page2Request = page.waitForRequest(request => {
+      if (request.method() !== 'GET') return false;
+      const url = new URL(request.url());
+      return url.pathname === '/api/chat/memory' && url.searchParams.get('page') === '2';
+    });
+    await more.click();
+    await page2Request;
+    await panel.getByText('Avoids phone calls', {exact: true}).waitFor();
+    assert.equal(await rows.count(), 3);
+    assert.equal(await more.count(), 0);
+    const m3 = rows.filter({hasText: 'Avoids phone calls'});
+    assert.equal(await m3.locator('.memory-badge').innerText(), 'No longer mentioned');
+    assert.match(await m3.locator('.memory-muted-hint').innerText(), /Hidden from future replies/);
+    assert.equal(await m3.getByRole('button', {name: 'Restore', exact: true}).count(), 1);
+    assert.equal(await panel.locator('details[open]').count(), 2, 'Loading more keeps the opened memories.');
+
+    await m1.getByRole('button', {name: "Don't mention again", exact: true}).click();
+    await m1.locator('.memory-badge').waitFor();
+    assert.deepEqual(memory.requests.at(-1), {method: 'PATCH', params: {}, body: {space: 'chat:global', id: 'm1', action: 'mute'}});
+    assert.equal(await m1.getByRole('button', {name: 'Restore', exact: true}).count(), 1);
+    memory.failure = {match: ({method, body}) => method === 'PATCH' && body?.action === 'unmute', status: 503, json: {error: 'memory service unavailable'}};
+    await m1.getByRole('button', {name: 'Restore', exact: true}).click();
+    const restoreAlert = m1.getByRole('alert');
+    await restoreAlert.waitFor();
+    assert.match(await restoreAlert.innerText(), /Could not restore this memory\./);
+    assert.match(await restoreAlert.innerText(), /memory service unavailable/);
+    assert.equal(await m1.locator('.memory-badge').count(), 1, 'A failed unmute must leave the memory muted.');
+    assert.equal(await m1.getByRole('button', {name: 'Restore', exact: true}).isDisabled(), false);
+    assert.equal(await m1.getByRole('button', {name: "Don't mention again", exact: true}).count(), 0);
+    assert.equal(memory.failure, null);
+    await m1.getByRole('button', {name: 'Restore', exact: true}).click();
+    await m1.locator('.memory-badge').waitFor({state: 'detached'});
+    assert.deepEqual(memory.requests.at(-1).body, {space: 'chat:global', id: 'm1', action: 'unmute'});
+    assert.equal(await m1.getByRole('alert').count(), 0);
+    assert.equal(await m1.getByRole('button', {name: "Don't mention again", exact: true}).count(), 1);
+
+    memory.failure = {match: ({method, body}) => method === 'PATCH' && body?.action === 'mute' && body.id === 'm2', status: 500, json: {error: 'mute temporarily unavailable'}};
+    await m2.getByRole('button', {name: "Don't mention again", exact: true}).click();
+    const muteAlert = m2.getByRole('alert');
+    await muteAlert.waitFor();
+    assert.match(await muteAlert.innerText(), /Could not stop mentioning this memory\./);
+    assert.match(await muteAlert.innerText(), /mute temporarily unavailable/);
+    assert.equal(await m2.locator('.memory-badge').count(), 0, 'A failed mute must not mark the memory muted.');
+    assert.equal(await m2.getByRole('button', {name: "Don't mention again", exact: true}).count(), 1);
+    assert.equal(await m2.getByRole('button', {name: 'Restore', exact: true}).count(), 0);
+
+    await m1.getByRole('button', {name: 'Edit summary', exact: true}).click();
+    const editRow = panel.locator('.setting-row').filter({has: page.locator('textarea')});
+    const editor = editRow.getByRole('textbox', {name: 'Memory summary', exact: true});
+    await editor.waitFor();
+    assert.equal(await editor.inputValue(), 'Prefers concise replies');
+    assert.equal(await editor.getAttribute('maxlength'), '2000');
+    const saveButton = () => editRow.getByRole('button', {name: 'Save', exact: true});
+    await editor.fill('   ');
+    assert.equal(await saveButton().isDisabled(), true);
+    await editor.fill('Prefers concise replies');
+    assert.equal(await saveButton().isDisabled(), true);
+    await editor.fill('New summary');
+    assert.equal(await saveButton().isDisabled(), false);
+    memory.failure = {match: ({method, body}) => method === 'PATCH' && body?.action === 'save' && body.id === 'm1', status: 503, json: {error: 'save upstream unavailable'}};
+    await saveButton().click();
+    const saveAlert = editRow.getByRole('alert');
+    await saveAlert.waitFor();
+    assert.match(await saveAlert.innerText(), /Could not save the memory\./);
+    assert.match(await saveAlert.innerText(), /save upstream unavailable/);
+    assert.equal(await editor.inputValue(), 'New summary');
+    assert.equal(await editor.isDisabled(), false);
+    assert.deepEqual(memory.requests.at(-1).body, {space: 'chat:global', id: 'm1', action: 'save', text: 'New summary'});
+    assert.equal(await panel.getByText('Prefers concise replies', {exact: true}).count(), 0);
+    memory.failure = {match: ({method, body}) => method === 'PATCH' && body?.action === 'save' && body.id === 'm1', status: 200, json: {ok: false}};
+    await saveButton().click();
+    await editRow.getByText('Could not save the memory.', {exact: true}).waitFor();
+    assert.equal(await editRow.getByText('save upstream unavailable', {exact: true}).count(), 0);
+    assert.equal(await editor.inputValue(), 'New summary', 'A 200 response without ok:true keeps the draft open.');
+    assert.equal(await panel.locator('textarea').count(), 1);
+    await saveButton().click();
+    await panel.getByText('New summary', {exact: true}).waitFor();
+    assert.equal(await panel.locator('textarea').count(), 0);
+    assert.equal(await panel.getByText('Prefers concise replies', {exact: true}).count(), 0);
+    assert.deepEqual(memory.requests.at(-1).body, {space: 'chat:global', id: 'm1', action: 'save', text: 'New summary'});
+
+    const editedRow = rows.filter({hasText: 'New summary'});
+    const patchCount = memory.requests.filter(request => request.method === 'PATCH').length;
+    await editedRow.getByRole('button', {name: 'Edit summary', exact: true}).click();
+    await editor.waitFor();
+    assert.equal(await editor.inputValue(), 'New summary');
+    await editor.fill('Discard this draft');
+    await editRow.getByRole('button', {name: 'Cancel', exact: true}).click();
+    await editedRow.getByText('New summary', {exact: true}).waitFor();
+    assert.equal(await page.getByText('Discard this draft', {exact: true}).count(), 0);
+    assert.equal(memory.requests.filter(request => request.method === 'PATCH').length, patchCount);
+
+    let dialogMessage = '';
+    page.once('dialog', dialog => { dialogMessage = dialog.message(); void dialog.accept(); });
+    memory.failure = {match: ({method, body}) => method === 'DELETE' && body?.id === 'm2', status: 503, json: {error: 'delete unavailable'}};
+    await m2.getByRole('button', {name: 'Delete', exact: true}).click();
+    const deleteAlert = m2.getByRole('alert');
+    await deleteAlert.waitFor();
+    assert.match(await deleteAlert.innerText(), /Could not delete the memory\./);
+    assert.match(await deleteAlert.innerText(), /delete unavailable/);
+    assert.equal(dialogMessage, 'Delete this memory? Changes to global or aggregated memories also sync to their source memories.');
+    assert.deepEqual(memory.requests.at(-1), {method: 'DELETE', params: {}, body: {space: 'chat:global', id: 'm2'}});
+    assert.equal(await m2.count(), 1, 'A failed delete must leave the memory listed.');
+    assert.equal(memory.entries.get('chat:global').some(item => item.id === 'm2'), true);
+    page.once('dialog', dialog => void dialog.accept());
+    await m2.getByRole('button', {name: 'Delete', exact: true}).click();
+    await panel.getByText('Launch is on Friday', {exact: true}).waitFor({state: 'detached'});
+    await page.waitForFunction(() => {
+      const button = document.querySelector('.memory-panel .memory-search button');
+      return button && !button.disabled && document.querySelectorAll('.memory-panel .setting-row').length === 2;
+    });
+    assert.equal(await panel.getByText('Launch is on Friday', {exact: true}).count(), 0);
+    assert.deepEqual(memory.requests.at(-1), {method: 'GET', params: {space: 'chat:global', page: '1', q: ''}, body: undefined});
+    assert.equal(await panel.getByText('Avoids phone calls', {exact: true}).count(), 1);
+
+    const search = panel.locator('input[type="search"]');
+    await search.fill('no such memory');
+    const missingRequest = page.waitForRequest(request => {
+      if (request.method() !== 'GET') return false;
+      const params = new URL(request.url()).searchParams;
+      return params.get('space') === 'chat:global' && params.get('q') === 'no such memory';
+    });
+    await page.getByRole('button', {name: 'Search', exact: true}).click();
+    await missingRequest;
+    await panel.getByText('No memories match this search.', {exact: true}).waitFor();
+    assert.equal(await rows.count(), 0);
+    assert.deepEqual(memory.requests.at(-1).params, {space: 'chat:global', page: '1', q: 'no such memory'});
+
+    await search.fill('  New summary  ');
+    const matchingRequest = page.waitForRequest(request => {
+      if (request.method() !== 'GET') return false;
+      const params = new URL(request.url()).searchParams;
+      return params.get('space') === 'chat:global' && params.get('q') === 'New summary';
+    });
+    await page.getByRole('button', {name: 'Search', exact: true}).click();
+    await matchingRequest;
+    await rows.filter({hasText: 'New summary'}).waitFor();
+    assert.equal(await rows.count(), 1);
+    assert.equal(await panel.getByText('Avoids phone calls', {exact: true}).count(), 0);
+
+    await search.fill('');
+    const clearedRequest = page.waitForRequest(request => {
+      if (request.method() !== 'GET') return false;
+      const params = new URL(request.url()).searchParams;
+      return params.get('space') === 'chat:global' && params.get('q') === '';
+    });
+    await page.getByRole('button', {name: 'Search', exact: true}).click();
+    await clearedRequest;
+    await panel.getByText('Avoids phone calls', {exact: true}).waitFor();
+    await page.waitForFunction(() => !document.querySelector('.memory-panel .memory-search button')?.disabled);
+    assert.equal(await rows.count(), 2);
+    assert.equal(await panel.getByText('No memories match this search.', {exact: true}).count(), 0);
+    const phoneMetrics = await page.locator('[data-view="settings"]').evaluate(view => ({content: view.scrollWidth, viewport: view.clientWidth}));
+    assert.ok(phoneMetrics.content <= phoneMetrics.viewport, `Memory settings overflow at 375px: ${phoneMetrics.content} > ${phoneMetrics.viewport}`);
+    await screenshot(page, 'memory-settings-phone.png');
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  }
+  {
+    const page = await openPage();
+    const memory = memoryFixture();
+    memory.failure = {match: ({method, params}) => method === 'GET' && params.get('space') === 'chat:global', status: 503, json: {error: 'memory list offline'}};
+    await page.route('**/api/chat/memory**', memory.handle);
+    await page.goto(origin + '/#settings/memory');
+    const alert = page.getByRole('alert');
+    await alert.waitFor();
+    assert.match(await alert.innerText(), /Could not load memories\./);
+    assert.match(await alert.innerText(), /memory list offline/);
+    assert.equal(await page.locator('.memory-panel .setting-row').count(), 0);
+    assert.equal(await page.getByRole('button', {name: 'Memory space', exact: true}).innerText(), 'All chats');
+    assert.equal(memory.failure, null);
+    await page.getByRole('button', {name: 'Retry', exact: true}).click();
+    await page.getByText('Prefers concise replies', {exact: true}).waitFor();
+    assert.equal(memory.requests.filter(request => request.method === 'GET').length, 3);
+    assert.deepEqual(memory.requests.at(-1).params, {space: 'chat:global', page: '1', q: ''});
+    assert.equal(await page.getByRole('alert').count(), 0);
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  }
+  {
+    const page = await openPage();
+    const memory = memoryFixture();
+    memory.spaces = [];
+    await page.route('**/api/chat/memory**', memory.handle);
+    await page.goto(origin + '/#settings/memory');
+    await page.getByText('No memory spaces are available.', {exact: true}).waitFor();
+    assert.equal(await page.locator('.memory-panel').count(), 0);
+    assert.equal(await page.getByText('Loading memories…', {exact: true}).count(), 0);
+    assert.deepEqual(memory.requests.map(request => request.method), ['GET']);
+    await screenshot(page, 'memory-settings-empty.png');
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  }
+  {
+    const page = await openPage();
+    const memory = memoryFixture();
+    memory.spaces = memory.spaces.filter(item => item.id !== 'chat:global');
+    await page.route('**/api/chat/memory**', memory.handle);
+    await page.goto(origin + '/#settings/memory');
+    await page.getByText('No memories found.', {exact: true}).waitFor();
+    assert.equal(await page.getByRole('button', {name: 'Memory space', exact: true}).innerText(), 'All code projects',
+      'Without chat:global the first advertised scope is selected.');
+    assert.deepEqual(memory.requests[1].params, {space: 'code:global', page: '1', q: ''});
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  }
+  {
+    const page = await openPage();
+    const memory = memoryFixture();
+    memory.spaces = [{id: 'chat:unit:research', label: 'Research'}];
+    memory.entries = new Map([['chat:unit:research', [
+      {id: 'r1', key: 'research.topic', title: 'Research notes', timestamp: '2026-12-01T12:00:00Z', sources: [], muted: false},
+    ]]]);
+    await page.route('**/api/chat/memory**', memory.handle);
+    await page.goto(origin + '/#settings/memory');
+    await page.getByText('Research notes', {exact: true}).waitFor();
+    page.once('dialog', dialog => void dialog.accept());
+    memory.failure = {match: ({method, params}) => method === 'GET' && params.get('space') === null, status: 503, json: {error: 'spaces refresh offline'}};
+    await page.locator('.memory-panel .setting-row').getByRole('button', {name: 'Delete', exact: true}).click();
+    const spacesAlert = page.getByRole('alert');
+    await spacesAlert.waitFor();
+    assert.match(await spacesAlert.innerText(), /Could not load memory spaces\./);
+    assert.match(await spacesAlert.innerText(), /spaces refresh offline/);
+    assert.equal(await page.locator('.memory-panel .setting-row').count(), 0, 'A deleted last memory is not shown again when the space refresh fails.');
+    assert.equal(memory.failure, null);
+    const beforeRetry = memory.requests.length;
+    await page.getByRole('button', {name: 'Retry', exact: true}).click();
+    await page.getByText('No memories found.', {exact: true}).waitFor();
+    assert.deepEqual(memory.requests.slice(beforeRetry).map(request => [request.method, request.params]), [
+      ['GET', {}],
+      ['GET', {space: 'chat:unit:research', page: '1', q: ''}],
+    ]);
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  }
+  for (const [colorScheme, width] of [['light', 375], ['dark', 375], ['light', 1100]]) {
+    const page = await openPage({colorScheme, width});
+    const memory = memoryFixture();
+    await page.route('**/api/chat/memory**', memory.handle);
+    await page.goto(origin + '/#settings/memory');
+    const danger = page.locator('button.setting-button.danger').first();
+    await danger.waitFor();
+    const colors = await danger.evaluate(element => {
+      const card = element.closest('.setting-card');
+      return {color: getComputedStyle(element).color, background: getComputedStyle(card).backgroundColor};
+    });
+    const ratio = contrast(colors.color, colors.background);
+    assert.ok(ratio >= 4.5, `The danger text contrast is ${ratio.toFixed(2)}:1 in ${colorScheme} at ${width}px.`);
+    const metrics = await page.locator('[data-view="settings"]').evaluate(view => ({content: view.scrollWidth, viewport: view.clientWidth}));
+    assert.ok(metrics.content <= metrics.viewport, `Memory settings overflow at ${width}px: ${metrics.content} > ${metrics.viewport}`);
+    assert.deepEqual(page.errors, []);
+    await screenshot(page, `memory-danger-${colorScheme}-${width}.png`);
+    await page.close();
+  }
+  console.log('Port-forward retry, empty and legacy states passed; connector identity and 44px permission target passed; Dream memory scopes, sources, pagination, search, edits, mute/restore, deletion, failure and empty states passed.');
+} finally {
+  await browser.close();
+  await vite.close();
+  await new Promise(resolve => http.close(resolve));
+  if (!process.env.UI_REGRESSION_WORK_DIR) await rm(scratch, {recursive: true, force: true});
+}

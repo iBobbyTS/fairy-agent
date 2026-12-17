@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-cloudflare-registry
+      name: "dsh-cloudflare-registry"

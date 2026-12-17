@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+.DS_Store
+/.agent-work/
+__pycache__/
+/data/
+/ui/node_modules/
+/ui/dist/

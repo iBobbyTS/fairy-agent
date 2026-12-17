@@ -1,0 +1,6 @@
+# Local developer stack. Use after model-management's compose.yaml.
+# The Portal dev server on the host reaches the admin API through this loopback port.
+services:
+  model-management:
+    ports:
+      - "127.0.0.1:8783:8782"

@@ -1,0 +1,32 @@
+{
+  "name": "fairy-web-frontend",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "apps/web",
+    "services/gateway",
+    "packages/ui",
+    "packages/contracts"
+  ],
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "build:shell": "npm run build --workspace @agent/web",
+    "build:edge": "npm run build:shell && node services/gateway/scripts/check-release.mjs",
+    "test:edge-contracts": "node tests/worker.mjs && node tests/portal-upstreams.mjs && node tests/port-forward.mjs && node --test tests/*.test.mjs",
+    "build:portal": "npm run build:shell && node services/gateway/scripts/build-portal.mjs",
+    "dev:portal": "wrangler dev --config wrangler.portal-local.jsonc --local --ip 127.0.0.1 --port 8780",
+    "check:worker": "npm run check --workspace @agent/web && npm run check --workspace @agent/gateway",
+    "test:build": "npm run build:shell && node tests/worker.mjs && node tests/portal-upstreams.mjs && node tests/remote-file-download.mjs",
+    "test:browser": "node tests/routing.mjs && node tests/notification-session.mjs && node tests/notifications-browser.mjs && node tests/artifact-search-browser.mjs && node tests/portal-browser.mjs",
+    "test:devices": "node tests/port-forward.mjs && node tests/notifications.mjs && node tests/layout.mjs"
+  },
+  "devDependencies": {
+    "http_ece": "1.2.1",
+    "playwright": "1.58.2",
+    "typescript": "5.9.3"
+  }
+}

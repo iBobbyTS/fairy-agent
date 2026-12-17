@@ -1,0 +1,59 @@
+# Use with compose.yaml. Load the linux/amd64 images before starting this project.
+name: agent-chat
+services:
+  chat:
+    image: agent-nas/chat:${CHAT_RELEASE:?Set CHAT_RELEASE to the deployed image tag}
+    restart: unless-stopped
+    networks:
+      - default
+      - fairy-models
+    volumes:
+      - model-projection:/run/fairy-models:ro
+    environment:
+      CHAT_MODEL_PROJECTION: /run/fairy-models/models.json
+      CHAT_MODEL_MANAGEMENT_URL: ${CHAT_MODEL_MANAGEMENT_URL:-http://model-management:8782}
+      MODEL_SERVICE_TOKEN: ${MODEL_SERVICE_TOKEN:-}
+      CHAT_ACCESS_ISSUER: ${CHAT_ACCESS_ISSUER:-}
+      CHAT_ACCESS_AUDIENCE: ${CHAT_ACCESS_AUDIENCE:-}
+      CHAT_ACCESS_OWNER_SUBJECT: ${CHAT_ACCESS_OWNER_SUBJECT:-}
+      CHAT_ALLOW_LOCAL_UPLOADS: "0"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8781/internal/health').then(r => r.status === 404 ? fetch('http://127.0.0.1:8781/api/chat/models') : r).then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+  sandbox:
+    image: agent-nas/sandbox:${CHAT_RELEASE}
+    restart: unless-stopped
+    # DSM's cgroup v1 provides CPU affinity and memory limits.
+    cpuset: "${CHAT_NAS_WORKER_CPU:-0}"
+    ulimits:
+      # DSM counts threads across all Fairy containers sharing the same UID.
+      nproc: 112
+  documents:
+    build:
+      target: documents-relay
+    command: ["node", "/app/runtime/documents-relay.mjs"]
+    network_mode: bridge
+    image: agent-nas/documents:${CHAT_RELEASE}
+    restart: unless-stopped
+    cpuset: "${CHAT_NAS_WORKER_CPU:-0}"
+    ulimits:
+      nproc: 128
+  tunnel:
+    image: cloudflare/cloudflared:2026.10.7
+    command: tunnel --no-autoupdate --protocol quic run
+    env_file: .env.tunnel
+    network_mode: service:chat
+    depends_on:
+      chat:
+        condition: service_healthy
+        restart: true
+    restart: unless-stopped
+volumes:
+  model-projection:
+    external: true
+    name: fairy-models_chat
+networks:
+  fairy-models:
+    external: true

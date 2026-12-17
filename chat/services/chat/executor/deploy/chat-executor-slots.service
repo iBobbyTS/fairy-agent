@@ -1,0 +1,13 @@
+[Unit]
+Description=Chat bounded ext4 executor workspaces
+After=local-fs.target
+RequiresMountsFor=/var/lib/chat-executor
+Before=chat-executor.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /opt/chat-executor/mount-workspaces.py mount-workspaces
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=Chat native execution broker
+Requires=chat-executor-slots.service chat-executor-docker.service
+After=network-online.target nftables.service chat-executor-slots.service chat-executor-docker.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/chat-executor/runtime/node /opt/chat-executor/current/executor/broker.mjs /opt/chat-executor/current/broker.json
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=90s
+UMask=0077
+IPAddressDeny=any
+
+[Install]
+WantedBy=multi-user.target

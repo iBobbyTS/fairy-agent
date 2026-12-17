@@ -1,0 +1,22 @@
+{
+  "name": "@fairy/model-management",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1"
+  },
+  "dependencies": {
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-credentials": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-credentials-local": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.2",
+    "@earendil-works/pi-ai": "1.10.0",
+    "dsh-codex": "https://github.com/iBobby-DSH-Plugins/dsh-codex/archive/c365c0f.tar.gz"
+  },
+  "type": "module",
+  "scripts": {
+    "start": "sh runtime/start.sh",
+    "test": "node --test test/*.test.mjs"
+  }
+}

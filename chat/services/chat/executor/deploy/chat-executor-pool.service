@@ -1,0 +1,16 @@
+[Unit]
+Description=Agent Chat dedicated VMM executor pool
+After=network-online.target pkgctl-Virtualization.service chat-executor-private-net.service
+Wants=network-online.target chat-executor-private-net.service
+
+[Service]
+Type=simple
+ExecStart=/opt/chat-executor-pool/node /opt/chat-executor-pool/executor/vmm-pool.mjs /etc/chat-executor-pool/pool.json /opt/chat-executor-pool/vmm-pool.defaults.json
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

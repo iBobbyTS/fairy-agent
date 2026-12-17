@@ -1,0 +1,6 @@
+# Local developer stack. Use after Ambient's compose.nas.yaml.
+# The Portal dev server on the host reaches Ambient through this loopback port.
+services:
+  ambient:
+    ports:
+      - "127.0.0.1:8784:8784"

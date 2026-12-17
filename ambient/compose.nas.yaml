@@ -1,0 +1,43 @@
+name: fairy-ambient
+services:
+  ambient:
+    image: ${AMBIENT_IMAGE:?Set the loaded linux/amd64 Ambient image tag}
+    init: true
+    restart: unless-stopped
+    environment:
+      FAIRY_INTEROP_TOKEN: ${FAIRY_INTEROP_TOKEN:?Set the private Fairy service token}
+      FAIRY_CONNECTOR_URL: ${FAIRY_CONNECTOR_URL:-http://fairy-connector:8789}
+      FAIRY_CHAT_URL: ${FAIRY_CHAT_URL:-http://fairy-chat:8781}
+      FAIRY_DREAM_URL: ${FAIRY_DREAM_URL:-http://fairy-memory:8782}
+      FAIRY_DREAM_TOKEN: ${DREAM_AMBIENT_TOKEN:-}
+      FAIRY_CODE_URL: ${FAIRY_CODE_URL:-}
+      FAIRY_CODE_TOKEN: ${FAIRY_CODE_TOKEN:-}
+      FAIRY_CODE_ACCESS_CLIENT_ID: ${FAIRY_CODE_ACCESS_CLIENT_ID:-}
+      FAIRY_CODE_ACCESS_CLIENT_SECRET: ${FAIRY_CODE_ACCESS_CLIENT_SECRET:-}
+      AMBIENT_MODEL_PROJECTION: /run/fairy-models/models.json
+      AMBIENT_MODEL_MANAGEMENT_URL: ${AMBIENT_MODEL_MANAGEMENT_URL:-http://model-management:8782}
+      MODEL_SERVICE_TOKEN: ${MODEL_SERVICE_TOKEN:-}
+      # Fallback search key for standalone deployments without the model projection.
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+    networks:
+      fairy-services:
+        aliases: [fairy-ambient]
+      fairy-models: {}
+    volumes:
+      - ambient-data:/data
+      - ambient-models:/run/fairy-models:ro
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8784/healthz').then(r => { if (!r.ok) process.exit(1) })"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+volumes:
+  ambient-data:
+  ambient-models:
+    external: true
+    name: fairy-models_ambient
+networks:
+  fairy-services:
+    external: true
+  fairy-models:
+    external: true

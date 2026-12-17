@@ -1,0 +1,15 @@
+node_modules
+.agent-work/
+
+.env
+.env.*
+!.env.example
+
+/data/
+*.sqlite*
+/connector.tar
+/connector.tar.gz
+
+.DS_Store
+Thumbs.db
+desktop.ini

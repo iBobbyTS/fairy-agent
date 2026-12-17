@@ -1,0 +1,18 @@
+- id: llm-pi-ai
+  config:
+    providers:
+      opencode-go:
+        models:
+          - id: deepseek-v4.1-flash
+            name: DeepSeek V4.1 Flash
+            contextWindow: 1000000
+            input: [text, image]
+            compat: { supportsReasoningEffort: true }
+            reasoningEfforts: { low: low, high: high, max: max }
+          - id: deepseek-v4-pro
+            name: DeepSeek V4 Pro
+            contextWindow: 1000000
+            input: [text]
+            compat: { supportsReasoningEffort: true }
+            reasoningEfforts: { low: low, high: high, max: max }
+        apiKeyEnv: OPENCODE_GO_API_KEY

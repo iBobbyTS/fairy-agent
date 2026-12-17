@@ -1,0 +1,39 @@
+name: fairy-connector
+services:
+  connector:
+    image: ${CONNECTOR_IMAGE:?Set the loaded linux/amd64 Connector image tag}
+    init: true
+    restart: unless-stopped
+    environment:
+      FAIRY_INTEROP_TOKEN: ${FAIRY_INTEROP_TOKEN:?Set the private Fairy service token}
+      FAIRY_CHAT_CONNECTOR_TOKEN: ${FAIRY_CHAT_CONNECTOR_TOKEN:-}
+      CONNECTOR_DOCUMENT_SOCKET: /run/chat-documents/documents.sock
+      CONNECTOR_ENCRYPTION_KEY: ${CONNECTOR_ENCRYPTION_KEY:?Set the stable base64 data key}
+      # An unconfigured provider rejects OAuth requests, not the entire service.
+      OUTLOOK_CLIENT_ID: ${OUTLOOK_CLIENT_ID:-}
+      OUTLOOK_CLIENT_SECRET: ${OUTLOOK_CLIENT_SECRET:-}
+      OUTLOOK_REDIRECT_URI: ${OUTLOOK_REDIRECT_URI:-}
+      OUTLOOK_TENANT: ${OUTLOOK_TENANT:-common}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GMAIL_REDIRECT_URI: ${GMAIL_REDIRECT_URI:-}
+      GOOGLE_CHAT_REDIRECT_URI: ${GOOGLE_CHAT_REDIRECT_URI:-}
+    networks:
+      fairy-services:
+        aliases: [fairy-connector]
+    volumes:
+      - connector-data:/data
+      - document-socket:/run/chat-documents:ro
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8789/healthz').then(r => { if (!r.ok) process.exit(1) })"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+volumes:
+  connector-data:
+  document-socket:
+    external: true
+    name: ${CONNECTOR_DOCUMENT_SOCKET_VOLUME:-agent-chat_document-socket}
+networks:
+  fairy-services:
+    external: true

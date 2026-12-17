@@ -1,0 +1,10 @@
+services:
+  chat:
+    build:
+      target: probe
+    environment:
+      FAIRY_DREAM_URL: ${PROBE_DREAM_URL:-}
+      FAIRY_DREAM_TOKEN: ${PROBE_DREAM_TOKEN:-}
+    command:
+      - --patch
+      - /app/test/probe/patch.yml

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Cloudflare 设备注册表",
+    "description": "把本机 Host 连接信息写入私有文件，供 Cloudflare 桥接服务使用。配置 Dream 服务后，发送筛选后的 Code 消息并加载项目记忆。"
+  }
+}

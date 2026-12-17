@@ -1,0 +1,24 @@
+# Local agent/workflow state (never committed)
+.agent-work/
+
+# Dependencies
+node_modules/
+
+# Wrangler / build artifacts
+.wrangler/
+.portal-build/
+*.tgz
+
+# Local secrets and dev-only env files
+.dev.vars
+.env
+.env.*
+
+# macOS
+.DS_Store
+
+# Windows
+Thumbs.db
+desktop.ini
+
+.portal-shell/

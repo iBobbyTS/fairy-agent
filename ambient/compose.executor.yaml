@@ -1,0 +1,19 @@
+# Use beside compose.nas.yaml to give Ambient the native execution broker that Chat uses. The client and
+# the credentials are Chat's: one broker serves both products, and each keeps its own workspaces.
+services:
+  ambient:
+    environment:
+      AMBIENT_EXEC_ENABLED: ${AMBIENT_EXEC_ENABLED:-1}
+      CHAT_EXEC_BACKEND: vmm
+      CHAT_EXEC_POOL_URL: ${CHAT_EXEC_POOL_URL:-${CHAT_EXEC_VMM_URL:-}}
+      CHAT_EXEC_VMM_URL: ${CHAT_EXEC_VMM_URL:-}
+      CHAT_EXEC_VMM_CA_FILE: /run/chat-executor/ca.pem
+      CHAT_EXEC_VMM_CERT_FILE: /run/chat-executor/chat.pem
+      CHAT_EXEC_VMM_KEY_FILE: /run/chat-executor/chat.key
+    volumes:
+      - type: bind
+        source: ${CHAT_EXEC_CLIENT_TLS_DIR:-/etc/chat-executor/client}
+        target: /run/chat-executor
+        read_only: true
+        bind:
+          create_host_path: false

@@ -1,0 +1,55 @@
+/* SearchImage, the app's own photo. Everything else is styled by @openuidev/intelligent-ui-library;
+   a Row lays a photo beside text out with the library's own media-row rule. */
+[class*="iui-"] { font-variation-settings: normal; }
+
+.iui-image { position: relative; display: grid; place-items: center; width: 100%; min-width: 0; overflow: hidden; background: var(--iui-photo-empty); }
+.iui-image:not(.is-loaded)::before { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 30%, color-mix(in srgb, var(--iui-canvas) 55%, transparent) 50%, transparent 70%) 0 0 / 220% 100%; animation: iui-shimmer 1.4s linear infinite; }
+.iui-image:has(.iui-image-empty)::before { display: none; }
+@keyframes iui-shimmer { from { background-position: 120% 0; } to { background-position: -120% 0; } }
+.iui-image > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .3s ease; }
+.iui-image.is-contain > img { object-fit: contain; }
+.iui-image.is-loaded > img { opacity: 1; }
+.iui-image-empty { width: 26px; height: 26px; color: var(--iui-photo-empty-icon); }
+
+/* A media row sizes the photo wrapper from its width, even when a program specifies a Box height. */
+.ac-openui .openui-intelligent-row > .openui-intelligent-box:has(> .iui-image:only-child) {
+  height: auto !important;
+  aspect-ratio: 4 / 3;
+}
+
+/* Box padding is inline. Give a filled, rounded title-and-caption counter a minimum inset. */
+.ac-openui .openui-intelligent-row > .openui-intelligent-box[style*="padding: 0px"][style*="background:"][style*="border-radius:"]:has(> .openui-intelligent-col:only-child > .openui-intelligent-title:first-child + .openui-intelligent-caption:last-child) {
+  padding: .25rem .65rem !important;
+}
+
+.ac-openui .openui-intelligent-button--variant-solid:disabled {
+  background-color: var(--iui-surface-strong);
+  color: var(--iui-ink);
+  opacity: .65;
+}
+
+/* Share the row width when several full-width buttons are placed side by side. */
+.ac-openui .openui-intelligent-row:has(> .openui-intelligent-button):not(:has(> :not(.openui-intelligent-button))) {
+  flex-wrap: wrap;
+}
+.ac-openui .openui-intelligent-row > .openui-intelligent-button--block.openui-button {
+  flex: 1 1 5rem;
+  width: auto;
+  align-self: stretch;
+  padding-inline: .65rem;
+}
+
+/* Badges keep their intrinsic width, so move them to the next line when a row runs out of room. */
+.ac-openui .openui-intelligent-row:has(> .openui-intelligent-badge) {
+  flex-wrap: wrap;
+}
+.ac-openui .openui-intelligent-badge.openui-tag {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .iui-image > img { transition: none; }
+  .iui-image::before { animation: none; }
+}

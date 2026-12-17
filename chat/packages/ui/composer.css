@@ -1,0 +1,16 @@
+.fairy-composer {
+  display:flex;align-items:flex-end;gap:.45rem;width:100%;min-width:0;
+  padding:.52rem .52rem .52rem .94rem;border:1px solid var(--agent-border);
+  border-radius:1.8rem;background:var(--agent-raised);
+  box-shadow:0 4px 18px var(--agent-shadow-soft),0 1px 2px var(--agent-shadow-soft);
+}
+.fairy-composer:focus-within {
+  border-color:var(--agent-border-strong);
+  box-shadow:0 0 0 2px color-mix(in srgb,var(--agent-text) 11%,transparent),0 4px 18px var(--agent-shadow-soft);
+}
+.fairy-composer textarea {
+  display:block;flex:1;min-width:0;min-height:39px;max-height:min(12rem,30dvh);field-sizing:content;overflow:auto;
+  padding:.42rem .09rem;border:0;background:transparent;resize:none;outline:none;
+  color:inherit;font:inherit;font-size:1rem;line-height:1.45;
+}
+.fairy-composer textarea::placeholder {color:var(--agent-text-muted)}

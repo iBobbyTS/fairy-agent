@@ -1,0 +1,5 @@
+{
+  "name": "dsh-profile-fairy-ambient",
+  "private": true,
+  "dsh": { "profile": { "bundles": ["@deepseek-ai/dsh-base", "dsh-codex"] } }
+}

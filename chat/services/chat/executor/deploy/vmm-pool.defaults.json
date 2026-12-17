@@ -1,0 +1,7 @@
+{
+  "workspaceIdleMs": 86400000,
+  "maxEnvironments": 8,
+  "vmIdleMs": 3600000,
+  "maxPoweredVms": 2,
+  "vmMemoryMiB": 4096
+}

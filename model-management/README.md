@@ -1,0 +1,73 @@
+# Fairy Model Management
+
+Fairy Model Management (MM) is the only service that stores deployment credentials, refreshes Codex OAuth and publishes model and search settings. Chat, Ambient and Memory read separate private volumes and call providers directly. The Model panel controls access and search order, never keys or sign-in.
+
+## Run and test
+
+Use Node `^24.22.3 || >=26.13.1`. Install the locked dependencies, including the compatible `dsh-codex` fork with external-refresh support. The tests start a real isolated DSH profile with synthetic keys and a fixture for upstream discovery. They do not need a live account.
+
+```sh
+npm ci
+npm ci --prefix web
+npm run build --prefix web
+npm test
+```
+
+Run `npm start` with private, writable directories. For local use, bind to `127.0.0.1`. The deployment supplies settings via a root-only `.env`; to rotate a key, replace it there and reapply the deployment. Blank or omitted keys do **not** erase saved credentials. Never put credentials in a release archive, panel request or log.
+
+| Variable | Meaning |
+| --- | --- |
+| `DSH_HOME` | Required private directory, `/data` in Docker. Contains DSH credentials, `.openai-codex-auth.json`, `model-assignments.json` and `search-provider-state.json`. |
+| `MODEL_ADMIN_TOKEN` | Required Gateway bearer, 32–512 printable non-space ASCII characters. |
+| `MODEL_SERVICE_TOKEN` | Optional separate Chat/Ambient bearer with the same constraints. Without it global failure reporting returns 503. |
+| `OPENCODE_GO_API_KEY`, `DEEPSEEK_API_KEY` | Nonempty values overwrite the same-named DSH credential references on startup. |
+| `MODEL_DEFAULT_PROVIDER`, `MODEL_DEFAULT_MODEL` | Initial Chat provider and preferred upstream model. Defaults to OpenCode Go and `deepseek-v4.1-flash` (`deepseek-flash` for `deepseek-official`). Ambient starts empty. |
+| `MODEL_DEFAULT_MEMORY_MODEL` | Set to the previous Memory `DREAM_MODEL` for migration. Until the first save, new or legacy assignments without Memory select the first compatible catalogue entry with that upstream model ID. Missing or unmatched means empty. Saved Memory choices, including empty, take precedence. |
+| `MODEL_CHAT_OUTPUT_DIR`, `MODEL_AMBIENT_OUTPUT_DIR`, `MODEL_MEMORY_OUTPUT_DIR` | Three distinct directories; defaults `/projections/chat`, `/projections/ambient`, `/projections/memory`. |
+| `MODEL_BIND`, `MODEL_PORT` | HTTP listener, defaults `0.0.0.0:8782`. |
+| `MODEL_CATALOG_RETRY_MS`, `MODEL_PANEL` | Retry interval (30000 ms) and optional panel path (default `web/dist/panel.js`). |
+
+## HTTP contracts
+
+Use `Authorization: Bearer <token>` and `Content-Type: application/json` for writes. Settings never include provider secrets.
+
+| Method and route | Authorization | Contract |
+| --- | --- | --- |
+| `GET /health` | None | 503 before publication or while saved configuration is not applied. |
+| `GET /v1/settings` | Admin | `{catalog, providers:[{id,name}], assignments:{chat,ambient,memory}, searchProviders:{order,items:[{id,name,available,unavailableUntil}]}, applied}`. Providers are read-only. |
+| `PATCH /v1/settings` | Admin | `{assignments,searchProviders:{order}}`; returns the same shape as GET. Each assignment is `{models:[id,...],defaultModel:id|null}`; nonempty selections require a selected default. Chat needs an available model when the catalogue is nonempty. Memory accepts only known chat-completions endpoints, never Codex. |
+| `POST /v1/search-providers/unavailable` | Service | `{provider:"codex" or "deepseek",until:epoch_ms}`. Returns `{search}` after persisting the latest deadline and republishing. Missing/invalid bearer: 401. No service token configured: 503. |
+| `POST /v1/providers` | Removed | 404. Provision credentials at deployment. |
+| `GET, HEAD /panel.js` | Admin | Standalone Model settings bundle exporting `mountModelSettings`. |
+
+### Search and authorization
+
+One global order defaults to `["codex","deepseek"]`; known IDs can be absent from the current provider list and duplicates collapse to the first occurrence. `items` lists only configured providers. Codex Search requires a signed-in, unexpired credential without a reauthorization requirement. DeepSeek Search requires the official key, regardless of inference assignments. `available` describes credentials; `unavailableUntil` is a separate cooldown, in milliseconds since the Unix epoch, or `null`.
+
+Consumers choose the first available provider outside cooldown each turn. After a failed provider request they can switch on the next step, report the one-hour deadline, and merge local failures after an MM outage. Zero results are not failures. Expired marks are ignored on read/publication; consumers resume directly at expiry without probing. No available provider means no search or fetch tools.
+
+MM checks local OAuth status at startup and every minute. It refreshes below 20 minutes remaining, checks usage for reauthorization on a new access token and at most every five minutes otherwise, and republishes on changes. Network failures alone do not revoke a still-valid credential. No consumer can refresh; if MM stops, the last published files remain usable until their credentials expire.
+
+## Read-only projections
+
+Mount only the corresponding volume in each consumer, read-only. MM publishes via atomic rename as UID 1000. Chat and Ambient use `0600` files in `0700` directories. The Memory directory is `1000:10001` with mode `2750` so new `0640` files inherit the Memory runtime’s GID 10001. Revisions and catalogue IDs are opaque.
+
+| Volume | Contents |
+| --- | --- |
+| `fairy-models_chat` | `models.json` and, while authorized, `codex-auth.json` for Chat. |
+| `fairy-models_ambient` | Same format for Ambient, with its own inference assignments. |
+| `fairy-models_memory` | Only `models.json`: `{revision,url,model,apiKey}` for the selected default, all empty strings without an assignment. `model` is the upstream ID. |
+
+Chat and Ambient `models.json` contain `{revision,catalog:{defaultModel,models},providers,search}`. An empty catalogue has default `""`. Each provider record may contain `profile`, `credentialRef` and `apiKey`. The official DeepSeek key is always included when configured, even without an assigned DeepSeek model. Selected `openai-codex` has an empty record. The separate `codex-auth.json` is an external-refresh document `{version:1,credential:{type:"oauth",access,expires,accountId}}`, never a refresh or ID token. Both applications receive it for search and image generation even without assigned Codex models. Loss of authorization removes that file and Codex models.
+
+`search` is `{order,providers:{codex,deepseek},cooldownMs:3600000}`. Each search provider contains only `{available,unavailableUntil}`.
+
+Memory uses the resolved pi-ai `openai-completions` route: configured `baseURL` or the model catalogue `baseUrl`, trimmed of trailing slashes, plus `/chat/completions`. For the configured OpenCode Go models this is `https://opencode.ai/inference/go/openai/v1/chat/completions`. DeepSeek Official uses its OpenAI-compatible `https://api.deepseek.com/v1/chat/completions`, not the DSH Anthropic route.
+
+An enumeration failure retains previously published selected models while other providers continue to update. A reachable provider removing a model removes it from the projection. Pending writes and enumeration failures retry automatically. When publication fails after settings were saved, `applied` is false until the files catch up.
+
+## Deployment
+
+Follow the [NAS instructions](deploy/README.md) to build and apply a verified Linux amd64 release. Run `deploy/release.sh codex-login SSH_HOST` on the operator machine. It skips an existing signed-in session; append `--force` to reauthorize. Complete browser OAuth locally (localhost:1455); the script validates the temporary login, transfers the document over SSH stdin to the running MM container, verifies `status --json` there, and removes the temporary DSH home. Do not redirect OAuth credentials or URLs into logs.
+
+Only the authenticated Gateway should expose settings. The private `fairy-models` network carries internal traffic; the default bridge provides API egress. Compose publishes no host port.

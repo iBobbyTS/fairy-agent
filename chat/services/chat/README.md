@@ -1,0 +1,262 @@
+# Fairy Chat
+
+Chat runs as a Cordis Host plugin on the pinned DeepSeek Harness CLI `0.3.0-rc.2`. The TypeScript Host sources in `src/host/` compile to ESM in `dist/host/` for the DSH runtime patch. DSH owns model calls, tool execution, and persisted Session records. Chat keeps the thread and branch index outside DSH's own storage.
+
+## Start locally
+
+Run from the Chat repository root with Node 24+ and Docker Compose. On macOS, select your running Docker context first.
+
+```sh
+npm ci
+local_chat() {
+  docker compose -p agent-chat-prototype -f services/chat/compose.yaml -f services/chat/test/compose.standalone.yaml "$@"
+}
+local_chat build
+node services/chat/scripts/copy-provider.mjs
+node services/chat/scripts/copy-provider.mjs --deepseek
+local_chat up -d --wait
+```
+
+Open [standalone Chat](http://127.0.0.1:18781/). The helper reads `OPENCODE_GO_API_KEY` for chat completion and `--deepseek` imports the DeepSeek Official `DEEPSEEK_API_KEY` for web search. It defaults to the local DSH credential store. Pass a file path after the optional flag to select another store. The helper sends only the selected credential over stdin. DSH stores it in the private Chat volume while preserving other entries. Rerun the helper after rotating the local key. The container has no host or Desktop data mounts.
+
+The standalone stack publishes Chat on host IPv4 loopback at 18781. The server validates the Host and browser origin and requires JSON for writes. The `agent-chat` DSH profile starts the Chat API. The DSH base image supplies the CLI and runtime modules. Stop the stack with `local_chat stop`. The data volume survives container restarts.
+
+In standalone mode, Chat uses the catalog selected by `CHAT_MODEL_PROVIDER` (`opencode-go` by default, or `deepseek-official`). DeepSeek web search and fetch use the official key in either case.
+
+## Model management
+
+Fairy Web's Settings → Model is served by [Model Management](https://github.com/fairy-agent-system/model-management). The production Chat deployment mounts the Chat-specific published file read-only at `/run/fairy-models/models.json` and reads it via `CHAT_MODEL_PROJECTION`. Chat applies provider configuration and credentials to its local DSH profile, enforces its assigned model list, and talks to providers directly. Model Management may be offline while Chat continues using its published configuration.
+
+Model access includes assigned Codex models and their thinking depths. The `dsh-codex` bundle reads only `/run/fairy-models/codex-auth.json`, a short-lived OAuth credential. Login and refresh are deployment and Model Management responsibilities. If Model Management remains offline past expiry, Chat drops Codex models and tools until valid credentials return; other providers keep working.
+
+Settings → Model → Search Provider orders Codex Search (`web_run`, including page retrieval) and DeepSeek Search (`web_search`, `web_fetch`) independently of model assignment. Chat selects the first available provider at each turn and model step. A failed request starts a one-hour cooldown; the model gets `Try again with …` when another tool is available in the same turn. Zero results and user cancellation do not trigger failover. When neither provider is available there are no web tools. At expiry the preferred provider returns without a probe.
+
+Set `CHAT_MODEL_MANAGEMENT_URL` (NAS default `http://model-management:8782`) and `MODEL_SERVICE_TOKEN` to report cooldowns to Model Management. Chat keeps local marks in `$DSH_HOME/chat-search-providers.json` and retries failed reports; the later of local and shared deadlines wins.
+
+With valid Codex credentials, `imagegen` generates images for all models regardless of the search order or cooldown. Images appear as downloadable Chat files in the conversation and library. Chat does not grant the tool host paths, or expose audio or video understanding tools.
+
+Settings → Chat organizer is owned and served by Chat. The existing organizer selection remains usable when that model is available with Low thinking. The organizer setting does not grant access to additional models.
+
+## NAS deployment
+
+Build an immutable `linux/amd64` release bundle from a committed revision on a workstation or CI runner, upload it over SSH, then apply it manually on the NAS. The bundle keeps Chat, sandbox and the document relay on one release tag. The separate document parser runs in the VMM guest. The relay and document parser work with `CHAT_EXEC_ENABLED=0`.
+
+Follow the [VMM and NAS deployment procedure](executor/deploy/README.md). For a protocol change that requires a guest update, apply the guest release first. The NAS keeps its operator-owned `.env` and `.env.tunnel` files. The latter contains the Cloudflare connector token as `TUNNEL_TOKEN`. Both files should have mode 0600.
+
+The `agent-chat` Compose project persists the Chat database, local DSH credentials, and attachments in its `data` volume. Provision model credentials and Codex sign-in through Model Management, not the Chat container. The Cloudflare connector publishes no NAS host port.
+
+On DSM without cgroup CPU quota and PID controllers, set `CHAT_WORKER_CPUS=0` and `CHAT_WORKER_PIDS_LIMIT=0` in `.env`. The NAS profile uses CPU affinity and per-user process limits. Set `CHAT_NAS_WORKER_CPU` to an allowed logical CPU for the auxiliary services.
+
+## Embed
+
+`npm run build -w agent-chat` outputs `services/chat/dist/chat.js`, `services/chat/dist/chat.css`, and the standalone entry. Serve the JS and CSS from the host page's origin and give the mount element a height. The current prototype expects same-origin API routing.
+
+```js
+import { mount } from './chat.js';
+
+const unmount = mount(document.querySelector('#chat'), { apiBase: '/api/chat' });
+```
+
+The standalone app uses the same mount. The UI uses Svelte components with TypeScript and builds with Vite. A Svelte consumer can also import `src/ui/ChatThread.svelte` directly.
+
+For the Portal build, pass `dist/chat-portal.js` as the `--chat` input. It bundles the Chat styles and opens the conversation list when mounted with `startInList: true`.
+
+## Prototype behaviors
+
+- `GET/POST /api/chat/threads` lists and creates threads. A branch lives at `/api/chat/threads/{threadId}/branches/{branchId}`. The UI subscribes to `GET /events?tail=1` for the latest page and row updates, and uses `GET /history` to load older turns and jump to search hits. A reconnect starts with a fresh latest page. Post to `/messages`, `/stop`, `/fork`, and `/interactions/{id}` relative to the branch.
+- Chat uses DSH's native tool executor and keeps an execution allowlist in each Agent scope. It supports `ask_user_question`, web search and fetch, `run_python` when `CHAT_SANDBOX_SOCKET` is configured, `run_container` when `CHAT_EXEC_ENABLED=1`, and the library tools described under Chat context and documents. Chat has no file-system tools: files and documents are read through the shared library. `ask_user_question` supports choices, brief written answers, and a Skip button. The Chat profile disables approval, shell, general DSH filesystem tools, delegated workflows, and PTC code execution.
+- Edit and Retry create a branch in the same thread from the history before the selected turn. They submit the edited or original prompt, including when the selected turn used tools. The original Session remains available. Compaction is disabled in the prototype profile. Sessions accumulate in the isolated volume.
+- Fork opens a new thread through the selected reply. Forking from the final reply keeps the whole completed turn, including its tool results. Forking from an earlier reply keeps only the prefix through that reply and lets DSH close any pending calls in that prefix. Fork does not execute inherited calls or start a new turn.
+- `GET /api/chat/models` supplies Chat's assigned models, default, and supported thinking depths. The composer sends those selections with the turn. DSH records the selection in the session and restores it on reopen while the model remains available.
+- Chat leaves the output token budget to the selected DSH model adapter and provider.
+- Chat exposes messages, tool status, and the fields needed to answer pending questions. Assistant reasoning, tool arguments, raw results and execution logs remain server-side. Uploaded files and final sandbox deliverables use dedicated file endpoints.
+- Web requests go directly to the selected search provider. DeepSeek Search and Fetch use the official key even if no DeepSeek model is assigned. The direct HTTP provider is disabled.
+- Assistant answers can contain `openui-v1` blocks. The Svelte transcript loads the [Open Intelligent UI](https://github.com/thesysdev/open-intelligent-ui) React renderer from the Chat API on first use. DSH keeps the program in the reply so it streams and replays through the normal session and fork paths. The host persists control values per branch, message and widget. A fork copies state only for inherited answers and subsequent edits stay independent. The copy a browser kept creates the record only while the server has none. A saved state that could not be read is not taken for none: the copy of the browser is shown, nothing is written and a change made meanwhile waits until the state can be read, and a state saved elsewhere is then kept or replaced by the user's choice. Maps load public basemap tiles. The Chat API looks up public landmark photos and routes through Wikipedia, Wikimedia Commons, and OSRM.
+
+## Projects and groups
+
+The Chat sidebar puts projects and groups at the same level. Each chat belongs to at most one collection. Use the sidebar to create or rename either kind, move chats, or start a chat inside a collection. Groups can be merged and split. Editing and retrying remain within the original chat. A separate fork starts in the source chat's current collection.
+
+On the first send in a new chat, the Host starts a separate naming and grouping request using only the first user message. The first 30 characters of that message serve as the title while the request is pending and become the saved title if the organizer declines to name the chat. Greetings and other inputs without an identifiable topic or intent receive no automatic assignment. The organizer uses Low thinking and the model selected under Portal Settings. When no selected model is available, it uses the first assigned Chat model that supports Low thinking. The selection is saved via `GET/PATCH /api/chat/model-settings` in `DSH_HOME/chat-model-settings.json`.
+
+The organizer request starts with fixed system instructions, followed by a stable list of all group and project IDs, names and descriptions, then the first message. Both kinds are represented as groups. The organizer prefers a suitable existing entry and may create a group if none fits. Manual names and placements take precedence, including chats started within a project or group. Existing chats are available for manual organization.
+
+Open a project name to see its composer, Chats, and Sources. Files added in Sources are found by `artifact_search` in that project and read with `artifact_read`, including from older chats that currently belong to the project. Moving a chat out removes the project from what the search covers by default and from the files `run_python` accepts; the library itself is not split by project, so `artifact_read` and a search with `scope: all` still reach those files. The project's memory-space setting applies separately to newly created chats.
+
+Use the New chat icon next to a collection's menu to start a chat there. For an already assigned chat, the organizer requests only a title from the first message.
+
+Drag a project or group by its title row to reorder it. On a touch screen, hold the title before dragging. The focused title also accepts the Up and Down arrow keys. Chat saves the order through `PATCH /api/chat/collections/{id}/position` with a `targetId` and a `position` of `before` or `after`.
+
+The organizer API uses `GET/POST /api/chat/collections`, `PATCH/DELETE /api/chat/collections/{id}`, `POST /api/chat/collections/{id}/merge` and `/split`, and `PUT /api/chat/threads/{id}/collection`. The thread list includes `collectionId`. Creating a thread accepts an optional `collectionId`. Collections and assignments are written atomically alongside the thread index. Existing array-format indexes load as unclassified threads and are saved in the new format on the next write.
+
+Dissolving a group or project uses `DELETE /api/chat/collections/{id}` and moves its chats to Unclassified. Deleting a group or project and all of its chats uses `POST /api/chat/collections/{id}/delete` with the current collection `name` as confirmation. Chat rejects the entire deletion if any member has an active turn.
+
+Each chat row has a menu for Move, Archive, Delete and Rename. Archived chats remain accessible in Archived chats and can be restored to their existing collection. `PATCH /api/chat/threads/{id}` updates the title or archive state. `DELETE /api/chat/threads/{id}` removes the chat and its branch links from Chat's index after any turn finishes. DSH's underlying execution logs follow the DSH storage lifecycle.
+
+## Search, drafts and files
+
+The sidebar loads 30 chats at a time. Load more continues the current list or search. Pins are saved by the host and appear above the collections. Search matches titles first, then visible user messages and assistant answers across saved branches. Body hits show up to three lines on either side and open the matching branch and message. The composer restores drafts and already uploaded draft files from the same browser.
+
+Choose exact text or semantic search in the chat list. AI search is a separate switch that replaces the regular results while enabled. Switching off lets the current model request finish and holds the next step until the switch is turned back on. Chat reuses progress and results for the same query until a new conversation is created. The default Chat model expands the query, and the Host searches visible messages locally. Summary questions send a bounded set of matching excerpts to the model. Each source opens its original branch and message.
+
+Use the attachment button, paste an image or drag files onto the composer. Uploads are streamed with a hard limit of 10 GiB per file and no combined byte limit. The composer asks before uploading a file over 100 MiB. Every attachment and deliverable has a download button. Supported images reach image-capable models as native inputs within DSH image limits. Uploads and deliverables are stored through DSH's attachment service. Markdown replies can display images from the current site or HTTPS URLs using `![alt text](image-url)`.
+
+Click a draft attachment to preview it before sending. Type `#` to find and link another chat. Sending the reference freezes its target branch and readable history, gives the model a bounded set of excerpts, and links back to the original message. The model can search explicitly referenced conversations and current Project chats, then read adjacent original messages. Markdown tables provide CSV and Excel downloads.
+
+Paste the internal link of an artifact (`/#artifacts/<kind>/<id>` of the Portal) into the composer and it waits as an attachment instead of staying in the text; the rest of the pasted text is kept. Clicking that attachment or a document card in a message opens its artifact in a preview tab of the Portal panel, which the next click on another file replaces; a double click opens it for keeps. A file link joins the message as that file. A document is read when the message is sent: its body enters the user message whole under 20 KiB, otherwise as its first 5 KiB with the offset where `artifact_read` continues, and the message shows a card that opens the document. An email draft link is a reference the model reads with the mail tools. A link to an artifact that no longer exists is marked and keeps the message from being sent until it is removed. A message can be the attachment alone. The attachment block is stored with the user message and stays when the answer is regenerated or the message is edited in place.
+
+While Chat is responding, the send button queues the draft for a later turn on that branch. Insert passes the message to DSH at its next supported step. Pending messages can be removed before DSH takes them.
+
+Chat samples attachment bytes for valid UTF-8 or UTF-16 with a byte-order mark and rejects binary control characters. Recognized text under 20 KiB enters the user message in full. Larger text contributes up to the first 5 KiB. The previews are recorded together in the upload's user message. Each handle names its file by ID. `artifact_read` reads the text of a file in pages of up to 20 KiB and returns the next byte offset. Use `run_python` for more complex processing within its sandbox transfer limits.
+
+Open an attachment, a Chat file link, or a delivered file to preview images, audio, video, plain text, Markdown or PDF. The preview opens beside the conversation or fills a narrow window. Text and Markdown previews show up to the first 512 KiB. PDF previews use the browser's native viewer. Present files appear below the answer and above its action buttons.
+
+## Scheduled tasks
+
+Portal Settings → Scheduled tasks manages local one-time, daily, and weekly tasks. The Chat host persists instructions, schedule, and recent runs. Each run opens a fresh Chat whose result is linked from the task. An assistant can propose a task or an edit. The user approves the exact proposal in Settings. The approved schedule continues while a proposed edit is pending.
+
+## Chat prompts
+
+See [Chat context and tools design](docs/chat-context-and-tools-design.md) for the research on cross-chat retrieval, context compaction, project sources and document parsing. The file and network tools it sketches gave way to the library tools described below.
+
+The Chat profile owns the [conversation instructions](runtime/chat.patch.yml). The plugin registers the [OpenUI instructions](src/openui/prompt-options.ts) as a static section when a Chat agent is created or resumed. The build derives the signatures from the renderer's component registry. Markdown is the default. Optional widgets supplement the answer when interactivity or a visual materially helps.
+
+DSH keeps the instructions in one leading system message and sends the available tool schemas through its normal request path. The chat-completions provider receives that prefix with the session history on each model call. A stable prefix lets DeepSeek reuse cached input when available. Memory snapshots are separate runtime context.
+
+### Personalization
+
+Portal Settings saves installation-wide preferences through `/api/chat/personalization` in `DSH_HOME/chat-personalization.json`. Each new turn captures the active settings. Default style and characteristic values add no text. Simple omits the OpenUI instructions for new turns. Previously generated widgets remain part of their replies.
+
+Custom Instructions accepts up to 4,000 characters. Saved text enters the leading system prompt for each new turn, including replies in existing conversations. Clearing the field removes the section.
+
+The style settings use short verbatim excerpts from community captures of ChatGPT prompts. The characteristic mappings select related excerpts from the captures and an open-source chat prompt:
+
+| Control | Prompt sources |
+| --- | --- |
+| Base style and tone | [ChatGPT personality captures](https://github.com/asgeirtj/system_prompts_leaks/blob/main/OpenAI/chatgpt-personality-instructions.md), [GPT-5.1 Professional](https://github.com/asgeirtj/system_prompts_leaks/blob/main/OpenAI/gpt-5.1-professional.md), [GPT-5.1 Efficient](https://github.com/asgeirtj/system_prompts_leaks/blob/main/OpenAI/gpt-5.1-efficient.md) |
+| Warmth | More from [GPT-5.2 Mini](https://github.com/asgeirtj/system_prompts_leaks/blob/main/OpenAI/gpt-5.2-mini-free-account.md), Less from GPT-5.1 Efficient |
+| Enthusiasm | More from [GPT-5.2 Thinking](https://github.com/asgeirtj/system_prompts_leaks/blob/main/OpenAI/gpt-5.2-thinking.md), Less from GPT-5.1 Professional |
+| Emoji | More from [GPT-5.3 Instant](https://github.com/asgeirtj/system_prompts_leaks/blob/main/OpenAI/gpt-5.3-instant.md), Less from the ChatGPT personality captures |
+| Headers and lists | More from [LightRAG](https://github.com/HKUDS/LightRAG/blob/main/lightrag/prompt.py), Less from [GPT-5.4 Thinking](https://github.com/asgeirtj/system_prompts_leaks/blob/main/OpenAI/gpt-5.4-thinking.md) |
+
+## Python sandbox
+
+The Compose deployment enables `run_python` via a Unix socket on a volume shared with the sandbox service. For example, ask Chat to “Use Python to calculate the mean and median of 2, 4, 9, and 12.” The sandbox container has no network or Chat data mount. Wasmtime runs a precompiled CPython WASI module with only the read-only standard library and a fresh writable `/work` directory. Each execution has fresh variables and files, including after Edit, Retry, or Fork. Completed results remain in the DSH session history. Forking inherits those results without replaying the code.
+
+Each run is limited to 32 KiB of Python source, 3 seconds of guest execution, 128 MiB of guest memory, 16 MiB of temporary storage, and 8 KiB per output stream. The service accepts two simultaneous runs. Stopping a turn cancels its active run. Ordinary messages use the same Chat process and start no Python subprocess. The runtime includes the Python standard library. The model can copy explicit, accessible file revisions into the current run and export named regular files from the top of `/work` as final deliverables. Each direction is limited to six files and 2 MiB total. The next run starts with a fresh directory. Package installation is outside this tool's interface.
+
+Chat and Ambient use `inputs: [{revision_id, alias}]` and `outputs: [{name, title?, base_revision_id?}]` for both execution tools. Only declared outputs are published (`/work` for Python, `/out` for Container). Use ASCII basenames in the workspace and `title` for a localized filename. Without a base, even a matching filename creates a separate file. To revise a library file, supply its current revision; stale bases fail rather than overwrite newer work. Project-only sources use their own replacement flow. Results include `artifacts` with stable resource IDs and pinned revision IDs. Use `artifact_read` with `list_revisions: true` and `offset` to browse file or document history, newest first.
+
+Use the built-in `dsh_display` module in `run_python` to show computed results in the conversation:
+
+```python
+from dsh_display import display_table
+
+display_table(
+    [["Design", 8], ["Development", 24], ["Testing", 12]],
+    columns=["Task", "Hours"],
+    title="Project Progress",
+)
+```
+
+`display_dataframe(frame, title=...)` accepts a compatible DataFrame supplied by the runtime. The default WASI image ships the Python standard library and the table helpers. It processes up to four tables per run, each with at most 200 rows and 32 columns, within a shared 8,192-cell and 256 KiB limit. The transcript keeps table references and loads the values on demand. The table can be browsed, sorted and copied, or downloaded as CSV or Excel. Reopening the chat or forking a reply that inherits the Python result keeps the tables available.
+
+## Chat context and documents
+
+### Reading and writing shared files
+
+Chat and Ambient both read the same authorized revision. For a file attachment, `POST /internal/v1/artifacts` with `action: "attach"` resolves the revision, its original `filename`, display `title`, `previewKind` and a bounded text preview. The peer streams that revision through the authenticated input route, not a name or user-supplied URL. `unknown` means probe the bytes for text; a rename does not change the decoder. The embedded Chat preview and the Portal Artifacts editor support code, Markdown and plain text without requiring a registered extension. Media playback depends on browser codec support.
+
+- `artifact_read` reads images and samples video frames at `at_seconds` (default 0). With a vision model the result includes pixels. Without one, the parser attempts English and Chinese OCR (`frameText`); `ocr` overrides this. A frame is a sample, not a description of the whole video.
+- Audio defaults to `transcribe: true`; set this explicitly for the audio track of a video. Speech is recognized offline by multilingual Whisper tiny in intervals of up to 30 seconds. Pass `nextSeconds` back as `at_seconds` until null. Transcripts are approximate and do not describe music or background sounds. Media input is limited to 64 MiB; for larger inputs use FFmpeg on a mounted revision. No automatic speech indexing or network transcription takes place.
+- For example, `artifact_read({id, at_seconds: 12, transcribe: true})` reads the frame and the following speech. Internal service reads set `imageModel` according to the selected model. A PNG travels to Ambient as `imageData`, not a host-local attachment ID; Ambient saves it into its own model context.
+- To create or revise DOCX, PPTX, XLSX, Markdown, code and other text **files**, use `run_container`. See the [file guide](executor/task/file-guide.md) shipped in the task image. `run_python` remains a small standard-library sandbox, and `artifact_edit` edits library **documents**. Select the executor Compose overlay for each service; merely enabling the PDF/Office parser does not enable writes.
+- Rebuild the task image, documents image and, for VMM deployments, the broker with the `media` relay action. Deploy compatible Chat endpoints before switching Ambient. The documents build fetches a checksum-pinned model; the running worker remains offline.
+
+From the Chat repository root, test a freshly built documents image without a network:
+
+```sh
+docker build --target documents -f services/chat/Dockerfile -t chat-documents:check .
+docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,size=176m,mode=1777 --memory 768m --cpus 1 \
+  -v "$PWD/services/chat/scripts/check-media.mjs:/check-media.mjs:ro" chat-documents:check node /check-media.mjs
+```
+
+### Storage, search and versioning
+
+- The Chat profile uses DSH compaction with a conversational summary. The original transcript remains available for search and branching. A request about to enter the model also accounts for newly admitted text, file previews and images.
+- Chat attachments, Python deliverables and Project Sources get resource and revision IDs. Existing file IDs remain valid as revision IDs. Replacing a Project Source retains its resource ID and creates a new revision. The previous version leaves the active project source list and index.
+- `artifact_search` finds the documents, files and email drafts of the shared library by name and by indexed text. `content: false` limits either mode to names and titles; only the title is available for mailbox draft references. Omit the query to browse without embedding a query. A chat inside a project also gets a `scope` parameter: `project`, the default, searches the documents and files of that project, and `all` searches every file, including those of other projects. A chat outside any project is not given the parameter and searches everything. A complete project search without a match returns a notice that says to repeat it with `scope: all`. The file panel can search names and indexed text locally and presents explicit management actions for the workspace owner.
+- Document blocks, extraction checkpoints and 256-dimensional vectors are stored in `DSH_HOME/chat-resource-index.sqlite`. The index uses `sqlite-vec` for exact cosine search over authorized revisions, with local keyword search available throughout extraction and when embedding is unavailable. Existing JSON indexes are derived data. The host rebuilds the new index from surviving files and visible history.
+- To enable semantic search for active Project Sources, set `CHAT_PROJECT_EMBEDDING_URL` (trusted HTTPS endpoint), `CHAT_PROJECT_EMBEDDING_KEY`, and optionally `CHAT_PROJECT_EMBEDDING_MODEL` (default `qwen3.7-text-embedding`, 256 dimensions). Changing the endpoint or model rebuilds vectors.
+- **External data:** `CHAT_FILE_EMBEDDING_ENABLED=1` also sends ordinary attachment and deliverable names and extracted text, saved document titles and Markdown, and email draft titles. Independently, `CHAT_HISTORY_EMBEDDING_ENABLED=1` sends chat titles and visible user and assistant messages, including archived chats and historical branches. Both switches default off. Enabling either starts a background backfill of existing data, not just new data. Semantic queries go to the same provider. Leave the switches off for data that must stay local.
+- `search_chats`, `search_chat_history` and `artifact_search` accept `search_type: "exact_text"` (default, local literal search) or `"semantic"` (cosine similarity only). Use the same `search_type` parameter on the threads and artifacts lists, and the internal search APIs. Legacy `exact=1` means exact text. Semantic search rejects conflicting literal-only options, reports `incomplete` for limited coverage, and fails explicitly when unavailable (HTTP 503); it never substitutes keyword hits. Retry with `exact_text` if needed.
+- The document parser runs without a network or user-data mount in the VMM guest. Local development can run the same parser in the base Compose stack. PDF input is streamed up to 64 MiB. PDF, DOCX, XLSX and PPTX extraction is paginated and resumes from the last committed batch after restart. Office inputs remain limited to 32 MiB. PDF search hits include a page location, with scanned pages processed via bounded OCR and incomplete pages recorded separately.
+- The Files panel exposes authorized previews, downloads, revisions, display names and Project associations. Removing a project link withdraws that source from the project. Deleting a resource revokes its file routes and removes derived index entries. Images already sent as native model inputs remain in the conversation context under the DSH storage lifecycle.
+- `GET /api/chat/artifacts/{id}/uses` for a document and `GET /api/chat/resources/{id}/uses` for a file answer the chats that carry it, the latest first: `{uses: [{threadId, title, archived, branchId, messageId, at}]}`. A chat carries an artifact with a user message that attached a version of the file or the document, or with a document card an answer delivered; a file an answer delivers has no message of its own and is not listed. Each chat appears once, at the message that carries the artifact last across its branches, and `#chat/{threadId}/{branchId}/{messageId}` opens the conversation there.
+- Indexing retries temporary document and embedding service failures with a limited backoff that survives restarts. Use **Retry indexing** in the Files panel when a revision reports an indexing error.
+- `artifact_read` reads a document, a file or an email draft reference by ID. A file may be named by its resource or by one of its versions; `revision_id` pins a version and defaults to the latest. A document returns Markdown in pages of 16,000 characters, and a text file returns up to 20 KiB per page. A PDF, Word, Excel or PowerPoint file returns its extracted text in large pages. `page` reads one PDF page or slide, `sheet` and `range` read Excel cells, `image` and `bbox` view an embedded image or a region of a PDF page on a model that can view images, and `ocr` recognizes a scanned page.
+- `artifact_edit` replaces literal text in a document as the native edit tool does: `old_string` must occur once unless `replace_all` is set. `markdown` supplies the whole document instead, and `title` renames it. `base_revision_id` names the version that was read and refuses the edit when the document changed since. An edit changes a working copy held for the chat, which `artifact_read` returns, while the library keeps its current version. `create_revision: true` saves the working copy as a new version. The instructions tell the model to make the edits of a task and to save the version with the last one. A turn that ends with open edits saves them as one version per document and shows the card of each. When the document changed elsewhere meanwhile, the same replacements go onto its latest version; replacements that no longer apply are dropped, and the conversation says so. Ambient sends the same tool to `/internal/v1/artifacts`, where a replacement is applied to the latest version and saved at once. No model tool creates a document; the browser does.
+- Repository research has no tools of its own. The model uses `run_container` for it, which needs `CHAT_EXEC_ENABLED=1` and a workspace with public IPv4 network; `web_fetch` reads public web pages. The earlier research sidecar and `http_request` are gone, so an API that needs a token is reached from the workspace or not at all.
+
+## Resumable upload testing
+
+For a loopback Compose test, set `CHAT_RESUMABLE_UPLOADS=1` and `CHAT_ALLOW_LOCAL_UPLOADS=1`. Test through a secure browser context such as loopback. The NAS Compose profile disables the local bypass. To test the NAS profile, deploy the compatible Gateway first and set `CHAT_ACCESS_ISSUER` to the Access team HTTPS origin, `CHAT_ACCESS_AUDIENCE` to the application audience, and `CHAT_ACCESS_OWNER_SUBJECT` to the configured owner's verified subject. Enable `CHAT_RESUMABLE_UPLOADS=1` after confirming authenticated requests through the Gateway. Clients check the server capability before using the new upload API.
+
+The browser sends 16 MiB parts and can resume the same file after reselecting it. The server keeps validated upload state on the Chat volume, then streams completed bytes into DSH storage and releases the staged copy. Reserve space for both copies during publication testing. The [file management plan](../../docs/chat-file-management-design.md#10-实施检查点与上线验收) contains the remaining NAS acceptance criteria, including the end-to-end 10 GiB transfer.
+
+## Cross-conversation memory
+
+The Chat host uses a new local journal, not the previous fact store. Only new messages are collected. On an unfiled first send, complete automatic filing before model admission; a failure or timeout leaves the thread unfiled. A manual destination skips that wait. The next turn after a move uses the new scope. Recent excerpts are restricted to user messages on the active branches of other chats in that scope, refreshed independently of Dream generation.
+
+For long-term memory, set `FAIRY_DREAM_URL` and a private `FAIRY_DREAM_TOKEN` matching the server’s `DREAM_CHAT_TOKEN` (the interop overlay maps this). Without that pair, Chat still works with local recency and history search. No old memory database is imported. New evidence and filing changes are retried while the service is unavailable. Explicit edits need confirmation from the service.
+
+The current request and corrections override all memory. In descending order: Code global, Ambient global, Chat global, then this project or group. Unfiled chats omit the last item. Only the current active versions apply; compaction restarts the snapshot. Ask to save, correct, forget or mute facts using `update_memory` (load `action=guide` on demand), or use Settings → Memory. Removing a chat revokes its source link, not a previously consolidated fact. Removing a fact does not delete the original chat.
+
+## Searching past chats
+
+In `exact_text` mode, `search_chats` runs ripgrep over an index of chat titles and visible messages under `DSH_HOME/chat-search-index`, one file per branch. The image installs `ripgrep`; the binary is found through `CHAT_RG_PATH` or `rg`. A query is a fixed string, case-insensitive, unless `regex` and `case_sensitive` say otherwise, and is narrowed by `project_id` (or `none` for unfiled chats), `chat_id`, `after` and `before`. A title match returns the latest message of that chat. `chat_list_project` lists the projects, groups and chats with their exact IDs, and `read_chat_excerpt` reads the visible messages around a hit by `ref` or by `chat_id`. Every hit carries a source ID that the answer cites as `[H-a1b2c3d4]`. A message that changes is re-indexed on the next search, and the index of a deleted chat is removed. In `semantic` mode, Chat maintains a separate derived SQLite index in `DSH_HOME/chat-semantic-index.sqlite`. Long messages are split individually; tool calls, private reasoning and injected context are not indexed. Use `semantic` for paraphrases and omit `regex` and `case_sensitive`. The chat list shows the best matching message per chat.
+
+`search_ambient_message` asks Ambient, through `POST /internal/v1/messages/search`, for the messages the user exchanged with the Ambient assistants. It is available when `FAIRY_AMBIENT_URL` is configured. Ambient searches the conversations it keeps, oldest first and narrowed by `assistant_id`, `after` and `before`, and returns each hit with its context: the matching message with up to four visible messages on each side, each side reaching further until it holds a message of the user, and the messages left out before, after and inside that context counted.
+
+History search serves Ambient through `/internal/v1/chats/*`. Ambient reads Dream directly using its own credential; the legacy internal memory routes no longer supply facts.
+
+## Native execution for other products
+
+The broker protocol lives in `executor/client.mjs` and is shared by every product that runs commands. Chat's `native-execution.mts` adds its own file authorization, workspace tracking and delivery publishing on top. A product without a file store, as Ambient, reaches the same workspace through three internal routes: `GET /internal/v1/execution/input/:id` streams a library file, `POST /internal/v1/execution/deliver` stores a delivered file with its name and origin in headers, and `POST /internal/v1/python` runs one sandbox step. Each requires the service token.
+
+Each file of a workspace's `/work` lives for 24 hours after its last read or write (`storage.expireWork`, run before each command). A workspace whose files have all expired is idle, and its slot is reclaimed.
+
+## Focused checks
+
+```sh
+npm run check:host -w agent-chat
+npm run check:ui -w agent-chat
+npm test -w agent-chat
+local_chat exec -T sandbox node --input-type=module < services/chat/test/sandbox-smoke.mjs
+```
+
+Run the standalone API and browser checks in a separate Compose project on test-only port 18781. These tests call a real model. Use `CHAT_CHROME_PATH` to select an existing Chromium or Chrome executable.
+
+```sh
+standalone() {
+  docker compose -p agent-chat-probe -f services/chat/compose.yaml -f services/chat/test/compose.standalone.yaml "$@"
+}
+standalone build
+CHAT_PROBE=1 node services/chat/scripts/copy-provider.mjs
+standalone up -d
+npm run smoke -w agent-chat
+CHAT_SANDBOX_PROBE=1 npm run smoke -w agent-chat
+npm run smoke:browser -w agent-chat
+standalone stop
+```
+
+The optional memory probe needs an isolated Dream server and a disposable database. Set `PROBE_DREAM_URL` (reachable by the Chat container) and `PROBE_DREAM_TOKEN` to its Chat credential. Never point this at a personal database: it writes and deletes test memories. Model calls reach the real provider.
+
+```sh
+standalone -f services/chat/test/probe/compose.yaml up -d --build
+CHAT_PROBE=1 npm run smoke -w agent-chat
+standalone logs --no-log-prefix
+standalone stop
+```
+
+The observer checks one system prefix with the priority policy, and the recalled marker in runtime context rather than system instructions. The smoke test checks the source and deletion via the management API.

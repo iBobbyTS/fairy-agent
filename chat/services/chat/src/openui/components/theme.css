@@ -1,0 +1,24 @@
+/* Local media and map controls use the same palette as the renderer theme. */
+.ac-openui {
+  --iui-font: var(--openui-font-body, "Inter", sans-serif);
+  --iui-canvas: var(--agent-page);
+  --iui-surface-strong: var(--agent-selected);
+  --iui-ink: var(--agent-text);
+  --iui-on-ink: var(--agent-on-action);
+  --iui-muted: var(--agent-text-muted);
+  --iui-border: var(--agent-border);
+  --iui-focus: var(--agent-focus);
+  --iui-glass: color-mix(in srgb, var(--agent-raised) 84%, transparent);
+  --iui-glass-hover: color-mix(in srgb, var(--agent-raised) 96%, transparent);
+  --iui-glass-ring: var(--agent-border);
+  --iui-glass-ring-hover: var(--agent-border-strong);
+  --iui-shadow: 0 4px 20px var(--agent-shadow);
+  --iui-map-water: var(--agent-selected);
+  --iui-radius-lg: 12px;
+  --iui-radius-2xl: 20px;
+  --iui-photo-empty: var(--agent-subtle);
+  --iui-photo-empty-icon: var(--agent-text-muted);
+}
+
+.ac-openui[data-openui-theme="light"] { color-scheme: light; }
+.ac-openui[data-openui-theme="dark"] { color-scheme: dark; }

@@ -1,0 +1,17 @@
+{
+  "name": "fairy-memory",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "services/memory/ui",
+    "packages/ui"
+  ],
+  "scripts": {
+    "check": "npm run check --workspace agent-memory-ui",
+    "build": "npm run build --workspace agent-memory-ui",
+    "test": "cd services/memory && python3 -m unittest discover -s tests"
+  }
+}

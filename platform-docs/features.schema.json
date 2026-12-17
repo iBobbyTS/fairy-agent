@@ -1,0 +1,182 @@
+{
+  "$defs": {
+    "Environments": {
+      "additionalProperties": false,
+      "properties": {
+        "local": {
+          "$ref": "#/$defs/Policy"
+        },
+        "production": {
+          "$ref": "#/$defs/Policy"
+        }
+      },
+      "required": [
+        "local",
+        "production"
+      ],
+      "title": "Environments",
+      "type": "object"
+    },
+    "Feature": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "category": {
+          "pattern": "^[a-z][a-z0-9-]*$",
+          "title": "Category",
+          "type": "string"
+        },
+        "service": {
+          "enum": [
+            "chat",
+            "ambient",
+            "connector",
+            "memory",
+            "model-management",
+            "sandbox",
+            "documents"
+          ],
+          "title": "Service",
+          "type": "string"
+        },
+        "peers": {
+          "default": [],
+          "items": {
+            "enum": [
+              "chat",
+              "ambient",
+              "connector",
+              "memory",
+              "model-management",
+              "sandbox",
+              "documents"
+            ],
+            "type": "string"
+          },
+          "title": "Peers",
+          "type": "array"
+        },
+        "env": {
+          "default": [],
+          "items": {
+            "pattern": "^[A-Z][A-Z0-9_]*$",
+            "type": "string"
+          },
+          "title": "Env",
+          "type": "array"
+        },
+        "switch": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Z][A-Z0-9_]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Switch"
+        },
+        "default": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Default"
+        },
+        "requires": {
+          "default": [],
+          "items": {
+            "pattern": "^[a-z][a-z0-9-]*[.][a-z][a-z0-9-]*$",
+            "type": "string"
+          },
+          "title": "Requires",
+          "type": "array"
+        },
+        "validator": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "enum": [
+            "embedding",
+            "code",
+            "dream",
+            "bridge",
+            "http_origins",
+            null
+          ],
+          "title": "Validator"
+        }
+      },
+      "required": [
+        "name",
+        "category",
+        "service"
+      ],
+      "title": "Feature",
+      "type": "object"
+    },
+    "Policy": {
+      "additionalProperties": false,
+      "properties": {
+        "fixed_off": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9-]*[.][a-z][a-z0-9-]*$",
+            "type": "string"
+          },
+          "title": "Fixed Off",
+          "type": "array"
+        }
+      },
+      "required": [
+        "fixed_off"
+      ],
+      "title": "Policy",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "environments": {
+      "$ref": "#/$defs/Environments"
+    },
+    "features": {
+      "minProperties": 1,
+      "patternProperties": {
+        "^[a-z][a-z0-9-]*[.][a-z][a-z0-9-]*$": {
+          "$ref": "#/$defs/Feature"
+        }
+      },
+      "title": "Features",
+      "type": "object"
+    }
+  },
+  "required": [
+    "version",
+    "environments",
+    "features"
+  ],
+  "title": "Registry",
+  "type": "object"
+}

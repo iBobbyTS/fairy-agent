@@ -1,0 +1,9 @@
+.git
+.env
+.env.*
+.agent-work
+.DS_Store
+data
+node_modules
+tests
+*.sqlite*

@@ -1,0 +1,24 @@
+# Local developer stack. Use after Chat's compose.yaml, compose.nas.yaml and
+# compose.interop.yaml: run the images built on this machine, parse documents in
+# the project instead of relaying to a VMM guest, publish Chat on host loopback
+# for the Portal dev server, and leave the Cloudflare tunnel to production.
+services:
+  chat:
+    image: fairy-local/chat:${CHAT_RELEASE:?Set CHAT_RELEASE to the locally built image tag}
+    ports:
+      - "127.0.0.1:8781:8781"
+  sandbox:
+    image: fairy-local/chat-sandbox:${CHAT_RELEASE}
+    ulimits:
+      nproc: -1
+  documents:
+    image: fairy-local/chat-documents:${CHAT_RELEASE}
+    command: ["node", "/app/documents.mjs"]
+    network_mode: none
+    # The NAS profile caps threads per user because DSM lacks the pids controller.
+    # Here the per-container pids limit of compose.yaml applies; that cap is shared
+    # by every container running as the same user.
+    ulimits:
+      nproc: -1
+  tunnel:
+    profiles: ["production-only"]

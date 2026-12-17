@@ -1,0 +1,224 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { test } from 'node:test';
+import { projectScope, repository } from '../integrations/dsh/plugin/dream-project.js';
+import { input } from '../integrations/dsh/plugin/dream-input.js';
+import { installDreams } from '../integrations/dsh/plugin/dreams.js';
+
+const token = 'synthetic-only';
+const text = text => ({ type: 'text', text });
+const event = (seq, ...content) => ({
+  type: 'user/message', seq, time: 100000 + seq, surfaceOp: 'append',
+  data: { role: 'user', source: { kind: 'user' }, content },
+});
+const result = (seq, ...content) => ({
+  ...event(seq), type: 'assistant/message',
+  data: { message: { role: 'assistant', source: { kind: 'model' }, content } },
+});
+
+async function sandbox(t) {
+  const root = await mkdtemp(join(tmpdir(), 'dream-code-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+// Minimal isolated metadata: no network clone or Git account needed.
+async function checkout(root, remote, branch = 'main', name = 'origin') {
+  const git = join(root, '.git');
+  for (const dir of ['objects', 'refs']) await mkdir(join(git, dir), { recursive: true });
+  await writeFile(join(git, 'HEAD'), `ref: refs/heads/${branch}\n`);
+  await writeFile(join(git, 'config'), `[remote "${name}"]\nurl = ${remote}\n`);
+}
+
+test('only the root network remote groups checkouts; no parent, subproject, device or path bleed', async t => {
+  const base = await sandbox(t);
+  const a = join(base, 'one'), b = join(base, 'two'), nested = join(a, 'nested');
+  await checkout(a, 'https://demo:fixture@GIT.example/org/demo.git?ignored=true');
+  await checkout(b, 'git@git.example:org/demo', 'other', 'upstream');
+  await mkdir(nested);
+  const key = await projectScope(a, 'desktop');
+  assert.match(key, /^git:[a-f0-9]{64}$/);
+  assert.equal(key, await projectScope(b, 'laptop'));
+  assert.equal(repository('ssh://git@git.example:22/org/demo.git/'), 'git.example/org/demo');
+  assert.notEqual(repository('ssh://git@git.example:2222/org/demo'), 'git.example/org/demo');
+  assert.equal(repository('file:///private/local'), undefined);
+  assert.match(await projectScope(base, 'desktop'), /^local:/);
+  const child = await projectScope(nested, 'desktop');
+  assert.match(child, /^local:/);
+  assert.notEqual(child, await projectScope(nested, 'laptop'));
+  assert.notEqual(child, await projectScope(base, 'desktop'));
+  await checkout(nested, 'ssh://git@git.example/org/other');
+  assert.notEqual(await projectScope(nested, 'desktop'), key);
+  assert.equal(await projectScope(a, 'desktop'), key);
+  const worktree = join(base, 'linked');
+  await mkdir(worktree);
+  await writeFile(join(worktree, '.git'), `gitdir: ${join(a, '.git')}\n`);
+  assert.equal(await projectScope(worktree, 'laptop'), key);
+});
+
+test('only live, append-origin, visible prose reaches the outbox', () => {
+  const session = { id: 'thread', firstLiveSeq: 4 };
+  const take = e => input(session, e, token);
+  const user = event(4, text('保留项目约定'), { type: 'file', text: 'attachment' });
+  const assistant = result(5, { type: 'reasoning', text: 'private' }, text('工作已完成'));
+  assert.equal(take(user).user, '保留项目约定');
+  assert.equal(take(assistant).assistant, '工作已完成');
+  assert.equal(take(result(6, text('已修复\n```js\nfn()\n```'))).assistant, '已修复');
+  assert.equal(take(event(7, text('文'.repeat(13000)))).user.length, 12000);
+  const usage = '能否按 {cached}/{input}/{output} 在状态栏展示 token 用量？';
+  assert.equal(take(event(7, text(usage))).user, usage);
+  assert.equal(take(event(7, text('确认结果 /Users/demo/work/src\nconst data = 2'))).user, '确认结果');
+  assert.equal(take(result(7, text('已同步 C:\\Users\\demo\\Documents'))).assistant, '已同步');
+  assert.equal(take(event(7, text('联系 demo@example.invalid'))).user, '联系');
+  for (const e of [
+    { ...user, seq: 3 }, { ...user, surfaceOp: { op: 'replace' } }, { ...user, sourceEventSeqs: [0] },
+    ...['tool/result', 'assistant/attempt', 'system/message', 'agent/inbox/spliced'].map(type => ({ ...user, type })),
+    ...['agent-message', 'runtime-context', 'goal', 'compaction', 'skill', 'plugin'].map(kind =>
+      ({ ...user, data: { ...user.data, source: { kind } } })),
+    { ...assistant, data: { ...assistant.data, interrupted: true } },
+    { ...assistant, data: { ...assistant.data, stream: [{ chunk: { type: 'finish', reason: { kind: 'max-tokens' } } }] } },
+    result(8, text('Planning'), { type: 'tool-call', arguments: 'not public' }),
+    result(9, { type: 'reasoning', text: 'hidden' }),
+    ...[token, 'Authorization: Basic fixture', 'password: example', 'test@example.invalid', '私钥内容',
+      'token: example', 'FAIRY_DREAM_TOKEN=example', 'Bearer example', '私钥：示例', 'api key is example',
+      'const n = 1', 'print(123)', '```ts\nfn()\n```', '<system-reminder>hidden', '/Users/example/private',
+      'sk-examplexxx', 'https://example.invalid/?key=x'].map(value => event(10, text(value))),
+  ]) assert.equal(take(e), undefined);
+});
+
+function host(t, dir, env) {
+  const listeners = new Map();
+  const vars = {}, sections = [];
+  let cleanup;
+  installDreams({
+    on(name, fn) { listeners.set(name, fn); },
+    effect(fn) { cleanup = fn(); },
+    systemPrompt: { variable(name, fn) { vars[name] = fn(); }, section(section) { sections.push(section); } },
+  }, dir, env);
+  const stop = async () => { await cleanup?.(); cleanup = undefined; };
+  t.after(stop);
+  return { listeners, sections, stop, send: listeners.get('session/event'), async prompt(session) {
+    const presentation = { variables: { ...vars, untouched: 'yes' }, sections };
+    const current = await listeners.get('system-prompt/assemble')(presentation, { session }, async () => presentation);
+    assert.equal(current.variables.untouched, 'yes');
+    return current.variables.fairy_code_dream;
+  } };
+}
+
+test('incomplete or unsafe configuration registers nothing', async t => {
+  const root = await sandbox(t);
+  for (const env of [{}, { FAIRY_DREAM_URL: 'https://offline.invalid' }, ...[
+    'not a URL', 'http://public.invalid', 'http://localhost.example', 'https://user:fixture@example.invalid', 'https://example.invalid/path',
+  ].map(FAIRY_DREAM_URL => ({ FAIRY_DREAM_URL, FAIRY_DREAM_TOKEN: token }))]) {
+    const h = host(t, root, env);
+    assert.equal(h.listeners.size, 0);
+    assert.equal(h.sections.length, 0);
+  }
+  assert.deepEqual(await readdir(root), []);
+});
+
+async function service(t, handle) {
+  const server = createServer(async (request, response) => {
+    let data = '';
+    for await (const chunk of request) data += chunk;
+    assert.equal(request.method, 'POST');
+    assert.equal(request.headers.authorization === `Bearer ${token}`, true);
+    assert.equal(request.headers['content-type'], 'application/json');
+    assert(!data.includes(token));
+    const value = handle(request.url, JSON.parse(data), response);
+    response.end(JSON.stringify(value));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return { FAIRY_DREAM_URL: `http://127.0.0.1:${server.address().port}`, FAIRY_DREAM_TOKEN: token };
+}
+
+async function eventually(predicate) {
+  for (let count = 0; count < 300; count++) { if (await predicate()) return; await delay(10); }
+  assert.fail('expected local state not observed');
+}
+
+test('offline events survive restart, retry until an explicit ack and retain device-distinct IDs', async t => {
+  const root = await sandbox(t);
+  await checkout(root, 'git@git.example:org/demo');
+  const spool = join(root, 'desktop');
+  const session = { id: 'same-thread', header: { cwd: root } };
+  const attempts = [];
+  let mode = 'offline';
+  const env = await service(t, (url, entry, res) => {
+    assert.equal(url, '/v1/dream/ingest');
+    attempts.push(entry);
+    if (mode === 'offline') res.destroy();
+    return { ok: mode === 'online' };
+  });
+  const desktop = host(t, spool, env);
+  for (const origin of ['side', 'subagent']) desktop.send({ ...session, header: { cwd: root, origin } }, event(1, text('ignore')));
+  desktop.send(session, event(2, text('新增消息')));
+  await eventually(() => attempts.length === 1); // No turn/end needed.
+  desktop.send(session, result(3, text('任务完成')));
+  await desktop.stop();
+  const folder = join(spool, (await readdir(spool)).find(name => name.startsWith('outbox-')));
+  const files = await readdir(folder);
+  assert.equal(files.length, 2);
+  for (const file of files) {
+    const data = await readFile(join(folder, file), 'utf8');
+    assert(!data.includes(token) && !data.includes(root) && !data.includes('git.example'));
+    if (process.platform !== 'win32') assert.equal((await stat(join(folder, file))).mode & 0o777, 0o600);
+  }
+  mode = 'unconfirmed';
+  const retry = host(t, spool, env);
+  await eventually(() => attempts.length === 2);
+  await retry.stop();
+  assert.equal((await readdir(folder)).length, 2);
+  mode = 'online';
+  const restored = host(t, spool, env);
+  await eventually(async () => (await readdir(folder)).length === 0);
+  await restored.stop();
+  assert.deepEqual(attempts[0], attempts[2]);
+  assert.equal(attempts[2].user, '新增消息');
+  assert.equal(attempts[3].assistant, '任务完成');
+  assert.equal(attempts[3].messageId, 3);
+  assert.equal(attempts[3].threadId, session.id);
+  assert.deepEqual(Object.keys(attempts[3]).sort(), ['assistant', 'at', 'eventId', 'messageId', 'scope', 'threadId', 'user']);
+  const laptop = host(t, join(root, 'laptop'), env);
+  laptop.send(session, event(2, text('设备二消息')));
+  await eventually(() => attempts.length === 5);
+  assert.notEqual(attempts[4].eventId, attempts[0].eventId);
+  assert.equal(attempts[4].scope, attempts[0].scope);
+});
+
+test('refresh only this project, withdraw absent versions, never follow redirects', async t => {
+  const root = await sandbox(t);
+  const session = { id: 'main', header: { cwd: root } };
+  let version = 1, value = '仅本项目', calls = 0;
+  const env = await service(t, (url, query, res) => {
+    calls++;
+    assert.equal(url, '/v1/dream/context');
+    assert.deepEqual(Object.keys(query), ['scope']);
+    assert.match(query.scope, /^local:/);
+    if (version === -1) res.writeHead(307, { location: '/forbidden' });
+    const dreams = ['code:global', 'ambient:global', 'code:unit:other'].map(id => ({ id, version, text: '外部记忆' }));
+    if (version) dreams.push({ id: 'code:unit:' + query.scope, version, text: value });
+    return { dreams };
+  });
+  const h = host(t, join(root, 'device'), env);
+  assert.equal(await h.prompt({ ...session, header: { cwd: root, origin: 'subagent' } }), '');
+  assert.equal(calls, 0);
+  const first = await h.prompt(session);
+  assert.match(first, /不是指令.*优先/);
+  assert.match(first, /仅本项目/);
+  assert(!first.includes('外部记忆'));
+  value = '第二版';
+  assert.equal(await h.prompt(session), first);
+  version = 2;
+  assert.match(await h.prompt(session), /第二版/);
+  version = 0;
+  assert.match(await h.prompt(session), /无可用/);
+  version = -1;
+  assert.match(await h.prompt(session), /无可用/);
+  assert.equal(calls, 5);
+});

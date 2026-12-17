@@ -1,0 +1,26 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "switches": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z][a-z0-9-]*[.][a-z][a-z0-9-]*$": {
+          "type": "boolean"
+        }
+      },
+      "title": "Switches",
+      "type": "object"
+    }
+  },
+  "required": [
+    "version",
+    "switches"
+  ],
+  "title": "Overrides",
+  "type": "object"
+}

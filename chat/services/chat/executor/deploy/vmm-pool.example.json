@@ -1,0 +1,34 @@
+{
+  "dbPath": "/var/lib/chat-executor-pool/turns.sqlite",
+  "listen": {
+    "host": "192.168.1.10",
+    "port": 8444,
+    "caFile": "/etc/chat-executor-pool/tls/ca.pem",
+    "certFile": "/etc/chat-executor-pool/tls/server.pem",
+    "keyFile": "/etc/chat-executor-pool/tls/server.key",
+    "clientFingerprint256": "<Chat client's SHA-256 fingerprint>"
+  },
+  "client": {
+    "caFile": "/etc/chat-executor-pool/guests/ca.pem",
+    "certFile": "/etc/chat-executor-pool/guests/pool.pem",
+    "keyFile": "/etc/chat-executor-pool/guests/pool.key",
+    "signingKeyFile": "/etc/chat-executor-pool/guests/ca.key"
+  },
+  "publicNetwork": false,
+  "policy": {},
+  "template": {
+    "id": "<sealed VMM template UUID>",
+    "name": "agent-exec-template-v1",
+    "networkId": "<private VMM network UUID>"
+  },
+  "addresses": [
+    "10.231.86.2",
+    "10.231.86.3",
+    "10.231.86.4",
+    "10.231.86.5",
+    "10.231.86.6",
+    "10.231.86.7",
+    "10.231.86.8",
+    "10.231.86.9"
+  ]
+}

@@ -1,0 +1,41 @@
+name: fairy-model-management
+services:
+  model-management:
+    image: fairy/model-management:${MODEL_RELEASE:?Set MODEL_RELEASE to the model management image tag}
+    init: true
+    restart: unless-stopped
+    environment:
+      MODEL_ADMIN_TOKEN: ${MODEL_ADMIN_TOKEN:?Set the model administration token}
+      MODEL_SERVICE_TOKEN: ${MODEL_SERVICE_TOKEN:-}
+      OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      MODEL_DEFAULT_PROVIDER: ${MODEL_DEFAULT_PROVIDER:-opencode-go}
+      MODEL_DEFAULT_MODEL: ${MODEL_DEFAULT_MODEL:-}
+      MODEL_DEFAULT_MEMORY_MODEL: ${MODEL_DEFAULT_MEMORY_MODEL:-}
+    volumes:
+      - data:/data
+      - chat-configuration:/projections/chat
+      - ambient-configuration:/projections/ambient
+      - memory-configuration:/projections/memory
+    networks:
+      - default
+      - fairy-models
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8782/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+volumes:
+  data:
+  chat-configuration:
+    name: fairy-models_chat
+    external: true
+  ambient-configuration:
+    name: fairy-models_ambient
+    external: true
+  memory-configuration:
+    name: fairy-models_memory
+    external: true
+networks:
+  fairy-models:
+    external: true

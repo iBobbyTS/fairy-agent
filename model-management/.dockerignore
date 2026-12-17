@@ -1,0 +1,12 @@
+*
+!Dockerfile
+!package.json
+!package-lock.json
+!src/
+!src/**
+!runtime/
+!runtime/**
+!web/
+!web/**
+web/node_modules/
+web/dist/

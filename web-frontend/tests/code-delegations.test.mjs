@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import worker from '../services/gateway/src/index.ts';
+
+const portal = 'https://fairy.example';
+const code = 'https://code.fairy.example';
+const forward = 'https://forward.fairy.example';
+const token = 'private-service-token';
+const path = '/internal/v1/delegations';
+const access = { access: { aud: 'fixture' } };
+const request = {
+  requestId: 'request-1', source: { module: 'ambient', assistantId: 'work' },
+  target: { module: 'code', deviceId: 'mac1', workspaceId: 'work' }, instruction: 'Run the project tests.',
+};
+
+function fixture(fetch) {
+  const calls = [];
+  const env = {
+    APP_HOST: new URL(portal).host,
+    DSH_DEVICE_HOST: new URL(code).host,
+    DSH_FORWARD_HOST: new URL(forward).host,
+    FAIRY_CODE_TOKEN: token,
+    MAC1: { fetch(url, init) { calls.push({ url: new URL(url), init }); return fetch(url, init); } },
+    BRIDGE_KEY_MAC1: 'private-mac-key',
+  };
+  return {
+    calls,
+    call(relative, { origin = portal, headers, body, context = access, ...options } = {}) {
+      const incoming = new Headers({ authorization: `Bearer ${token}`, ...headers });
+      if (body !== undefined) incoming.set('content-type', 'application/json');
+      return worker.fetch(new Request(origin + relative, { ...options, headers: incoming,
+        ...(body !== undefined && { body: JSON.stringify(body) }) }), env, context);
+    },
+  };
+}
+
+test('delegation is restricted to the Portal origin, Access and service authentication', async () => {
+  const f = fixture(() => { throw Error('An unauthorized request reached the bridge'); });
+  const input = { method: 'POST', body: request };
+  assert.equal((await f.call(path, { ...input, context: {} })).status, 403);
+  assert.equal((await f.call(path, { ...input, headers: { authorization: 'Bearer bad' } })).status, 403);
+  assert.equal((await f.call(path, { ...input, headers: { origin: portal } })).status, 403);
+  assert.equal((await f.call(path, { ...input, headers: { origin: code } })).status, 403);
+  assert.equal((await f.call(path, { ...input, origin: code })).status, 404);
+  assert.equal((await f.call(path, { ...input, origin: forward })).status, 404);
+  assert.equal((await f.call('/devices/mac1/bridge/delegations', { ...input, origin: code })).status, 404);
+  assert.equal(f.calls.length, 0);
+});
+
+test('valid requests use the configured bridge key, return the exact Code session, and strip upstream headers', async () => {
+  const f = fixture((url, { method }) => {
+    if (method === 'GET' && !new URL(url).search) return Response.json({ workspaces: [{ id: 'work', label: 'Work' }] });
+    return Response.json({ requestId: request.requestId, state: method === 'POST' ? 'accepted' : 'completed', sessionId: 'sess-1' }, {
+      status: method === 'POST' ? 202 : 200, headers: { 'set-cookie': 'dsh-auth=private' },
+    });
+  });
+  assert.deepEqual(await (await f.call('/internal/v1/code-targets')).json(), { devices: [{ id: 'mac1', label: 'Mac 1' }] });
+  assert.deepEqual(await (await f.call('/internal/v1/code-targets/mac1')).json(), { workspaces: [{ id: 'work', label: 'Work' }] });
+  const posted = await f.call(path, { method: 'POST', body: request, headers: {
+    'x-dsh-bridge-key': 'forge', 'x-fairy-local-dispatch': 'forge', 'cf-access-client-secret': 'edge-secret', cookie: 'browser-secret',
+  } });
+  assert.equal(posted.status, 202);
+  assert.equal(posted.headers.get('set-cookie'), null);
+  assert.deepEqual(await posted.json(), { requestId: request.requestId, state: 'accepted', href: '#code/mac1/sess-1' });
+  assert.equal(f.calls[1].url.href, 'http://127.0.0.1:39391/bridge/delegations');
+  assert.deepEqual(f.calls[1].init.headers, { 'x-dsh-bridge-key': 'private-mac-key', 'content-type': 'application/json' });
+  assert.deepEqual(JSON.parse(f.calls[1].init.body), request);
+  const receipt = await f.call(`${path}/${request.requestId}?deviceId=mac1`);
+  assert.equal((await receipt.json()).state, 'completed');
+  assert.equal(f.calls[2].url.searchParams.get('requestId'), request.requestId);
+});
+
+test('gateway reports offline and invalid replies without forwarding an unknown or invalid request', async () => {
+  const f = fixture((_url, init) => {
+    const { instruction } = JSON.parse(init.body);
+    if (instruction === 'offline') throw Error('connector unreachable');
+    if (instruction === 'bridge auth rejected') return new Response(null, { status: 403 });
+    return Response.json({ requestId: 'wrong', state: 'accepted', sessionId: 'other' }, { status: 202 });
+  });
+  const send = (body) => f.call(path, { method: 'POST', body });
+  assert.equal((await send({ ...request, target: { ...request.target, deviceId: 'missing-device' } })).status, 404);
+  assert.equal((await send({ ...request, source: { module: 'unknown' } })).status, 400);
+  assert.equal((await send({ ...request, requestId: 'bad id' })).status, 400);
+  assert.equal((await send({ ...request, instruction: 'x'.repeat(33_000) })).status, 400);
+  assert.equal(f.calls.length, 0);
+  const offline = await send({ ...request, instruction: 'offline' });
+  assert.equal(offline.status, 503);
+  assert.deepEqual(await offline.json(), { error: 'device_offline' });
+  assert.equal((await send({ ...request, instruction: 'bridge auth rejected' })).status, 503);
+  const mismatched = await send(request);
+  assert.equal(mismatched.status, 502);
+  assert.deepEqual(await mismatched.json(), { error: 'invalid_device_receipt' });
+});

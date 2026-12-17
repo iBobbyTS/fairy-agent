@@ -1,0 +1,16 @@
+**
+!package.json
+!package-lock.json
+!packages/ui/package.json
+!packages/ui/colors.css
+!services/memory/Dockerfile
+!services/memory/memory.py
+!services/memory/dream_api.py
+!services/memory/dreams.py
+!services/memory/ui
+!services/memory/ui/**
+**/.env*
+**/.npmrc
+**/.DS_Store
+**/node_modules
+**/dist

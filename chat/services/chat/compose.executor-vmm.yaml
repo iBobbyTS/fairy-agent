@@ -1,0 +1,31 @@
+# Chat and the transport-only document service connect to the authenticated guest.
+x-vmm-client: &vmm-client
+  CHAT_EXEC_VMM_URL: ${CHAT_EXEC_VMM_URL:-}
+  CHAT_EXEC_VMM_CA_FILE: /run/chat-executor/ca.pem
+  CHAT_EXEC_VMM_CERT_FILE: /run/chat-executor/chat.pem
+  CHAT_EXEC_VMM_KEY_FILE: /run/chat-executor/chat.key
+x-client-mount: &client-mount
+  type: bind
+  source: ${CHAT_EXEC_CLIENT_TLS_DIR:-/etc/chat-executor/client}
+  target: /run/chat-executor
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  chat:
+    environment:
+      <<: *vmm-client
+      CHAT_EXEC_ENABLED: ${CHAT_EXEC_ENABLED:-1}
+      CHAT_EXEC_BACKEND: vmm
+      CHAT_EXEC_POOL_URL: ""
+    volumes:
+      - *client-mount
+  documents:
+    build:
+      target: documents-relay
+    command: ["node", "/app/runtime/documents-relay.mjs"]
+    network_mode: bridge
+    environment: *vmm-client
+    volumes:
+      - *client-mount

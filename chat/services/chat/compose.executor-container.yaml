@@ -1,0 +1,14 @@
+# Use beside compose.yaml on a Docker host that has passed the executor isolation probes.
+services:
+  chat:
+    environment:
+      CHAT_EXEC_ENABLED: ${CHAT_EXEC_ENABLED:-1}
+      CHAT_EXEC_BACKEND: container
+      CHAT_EXEC_SOCKET: /run/chat-executor/executor.sock
+    volumes:
+      - type: bind
+        source: ${CHAT_EXEC_BROKER_SOCKET_DIR:-/run/chat-executor}
+        target: /run/chat-executor
+        read_only: true
+        bind:
+          create_host_path: false

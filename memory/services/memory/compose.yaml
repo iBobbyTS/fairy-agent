@@ -1,0 +1,23 @@
+name: agent-memory-prototype
+
+services:
+  memory:
+    build:
+      context: ../..
+      dockerfile: services/memory/Dockerfile
+    environment:
+      MEMORY_SERVICE_TOKEN: ${MEMORY_SERVICE_TOKEN:?Set MEMORY_SERVICE_TOKEN for the local Memory service}
+      MEMORY_ADMIN_ORIGIN: http://127.0.0.1:8782
+      DREAM_CHAT_TOKEN: ${DREAM_CHAT_TOKEN:-}
+      DREAM_AMBIENT_TOKEN: ${DREAM_AMBIENT_TOKEN:-}
+      DREAM_CODE_TOKEN: ${DREAM_CODE_TOKEN:-}
+      DREAM_API_KEY: ${DREAM_API_KEY:-}
+      DREAM_API_URL: ${DREAM_API_URL:-}
+      DREAM_MODEL: ${DREAM_MODEL:-}
+    ports:
+      - "127.0.0.1:8782:8782"
+    volumes:
+      - memory-test-data:/data
+
+volumes:
+  memory-test-data:

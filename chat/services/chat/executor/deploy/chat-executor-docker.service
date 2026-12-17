@@ -1,0 +1,20 @@
+[Unit]
+Description=Dedicated Docker Engine for the Chat executor guest
+After=local-fs.target
+RequiresMountsFor=/var/lib/chat-executor
+Before=chat-executor.service
+
+[Service]
+Type=notify
+Environment=PATH=/opt/chat-executor/runtime/docker:/usr/sbin:/usr/bin:/sbin:/bin
+RuntimeDirectory=chat-executor-engine
+RuntimeDirectoryMode=0700
+ExecStart=/opt/chat-executor/runtime/docker/dockerd --host=unix:///run/chat-executor-engine/docker.sock --pidfile=/run/chat-executor-engine/docker.pid --exec-root=/run/chat-executor-engine/runtime --data-root=/var/lib/chat-executor/docker --storage-driver=overlay2 --iptables=false --ip6tables=false --bridge=none --ip-forward=false --ip-masq=false --group=root
+Delegate=yes
+Restart=on-failure
+RestartSec=2s
+TimeoutStartSec=90s
+TimeoutStopSec=90s
+
+[Install]
+WantedBy=multi-user.target
