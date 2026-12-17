@@ -86,9 +86,11 @@ def archive_config_ids(path):
 def check_context(root=ROOT):
     """Check the explicit shared-source allowlist before spending time on cross-builds."""
     chat = root / "services/chat"
-    ui = root / "packages/ui"
-    exports = json.loads((ui / "package.json").read_text())["exports"]
-    required = {ui / file for file in exports.values()} | {ui / "package.json"}
+    required = set()
+    for package in (root / "packages/ui", root / "packages/contracts"):
+        manifest = package / "package.json"
+        required.add(manifest)
+        required.update(package / file for file in json.loads(manifest.read_text())["exports"].values())
     required.update(chat / "executor" / file for file in (
         "client.mjs", "client.d.mts", "broker-target.mjs", "broker-target.d.mts"))
     rules = (chat / "Dockerfile.dockerignore").read_text().splitlines()
@@ -99,16 +101,23 @@ def check_context(root=ROOT):
     build_stage = (chat / "Dockerfile").read_text().split("RUN npm run build --workspace agent-chat")[0]
     if "COPY packages/ui/ ./packages/ui/" not in build_stage.splitlines():
         raise ValueError("Chat build stage must copy the allowed packages/ui directory.")
+    if "COPY packages/contracts/chat.ts ./packages/contracts/" not in build_stage.splitlines():
+        raise ValueError("Chat build stage must copy the shared Chat contract.")
+
+
+def shared_sources(action):
+    run('node', 'tools/shared.mjs', action, 'chat', cwd=ROOT.parent)
 
 
 def build(release, target, reuse):
-    check_context()
     release = release_name(release)
     if target.exists():
         raise ValueError('Choose a new bundle output directory.')
     source = output('git', '-C', ROOT, 'rev-parse', 'HEAD')
     if output('git', '-C', ROOT, 'status', '--porcelain'):
-        raise ValueError('Commit the Chat release source before building a NAS bundle.')
+        raise ValueError('Commit the monorepo release source before building a NAS bundle.')
+    shared_sources('sync')
+    check_context()
     companions = companion_images(reuse) if reuse else {}
     base = f'fairy-dsh-base:{release}'
     # Keep the DSH stage metadata identical in the exported base and the Chat
@@ -122,6 +131,8 @@ def build(release, target, reuse):
         else:
             build_target = 'documents-relay' if service == 'documents' else service
             build_image(build_target, reference, source)
+    # Git status covers the canonical packages but not their ignored Docker inputs.
+    shared_sources('check')
     if output('git', '-C', ROOT, 'rev-parse', 'HEAD') != source or output('git', '-C', ROOT, 'status', '--porcelain'):
         raise ValueError('The release source changed while building the images.')
 
@@ -174,6 +185,7 @@ def main():
     elif args.mode == 'check':
         check(args.bundle)
     elif args.mode == 'check-context':
+        shared_sources('check')
         check_context()
         print('Chat Docker shared sources: OK')
     else:

@@ -15,8 +15,7 @@
 # web-frontend Worker served by wrangler on the host; it reaches the services through
 # the loopback ports they publish.
 #
-# Images are tagged with the source state of their repository, so a repository that
-# changed is rebuilt on the next start and unchanged ones are reused.
+# Images are tagged with the component and shared inputs in this checkout.
 #
 # Internal tokens and per-machine settings are created once in FAIRY_STACK_HOME/local.env
 # (default: <workspace>/.fairy-stack). That directory is never committed.
@@ -33,21 +32,17 @@ order='model-management memory chat connector ambient'
 log() { printf '\n==> %s\n' "$*"; }
 die() { printf 'fairy-stack: %s\n' "$*" >&2; exit 1; }
 dk() { docker --context "colima-$profile" "$@"; }
-setting() { grep "^$1=" "$state/local.env" | head -n 1 | cut -d= -f2-; }
 vm_running() { colima list --json | grep "\"name\":\"$profile\"" | grep -q '"status":"Running"'; }
 
-# A short identity of the repository's current source: its commit, plus a digest of
-# uncommitted changes when there are any.
-src_id() {
-  local repo=$1 id
-  id=$(git -C "$repo" rev-parse --short=12 HEAD) || die "not a git repository: $repo"
-  if [ -n "$(git -C "$repo" status --porcelain --untracked-files=all)" ]; then
-    id="$id-$( { git -C "$repo" diff HEAD
-      git -C "$repo" ls-files --others --exclude-standard -z |
-        while IFS= read -r -d '' file; do cat "$repo/$file"; done
-    } | shasum | cut -c1-10)"
+local_build() { python3 -B "$here/../deploy/local_build.py" "$@"; }
+src_id() { local_build source "$workspace" "$1"; }
+
+# A nested checkout can still point to the original VM and encrypted data volumes.
+check_state() {
+  local previous="$workspace/../.fairy-stack/local.env"
+  if [ ! -f "$state/local.env" ] && { [ -e "$previous" ] || [ -L "$previous" ]; }; then
+    die "Found parent stack settings. Refusing to create new credentials for existing volumes. Set FAIRY_STACK_HOME to the original .fairy-stack directory."
   fi
-  printf '%s' "$id"
 }
 
 ensure_vm() {
@@ -62,6 +57,7 @@ ensure_vm() {
 }
 
 ensure_local_env() {
+  [ ! -L "$state/local.env" ] || die "Refusing linked local.env"
   [ -d "$state" ] || mkdir -m 700 "$state"
   [ -d "$state/env" ] || mkdir -m 700 "$state/env"
   if [ ! -f "$state/local.env" ]; then
@@ -77,7 +73,7 @@ MODEL_SERVICE_TOKEN=$(openssl rand -hex 32)
 # Provider keys and OAuth clients come from the workspace .env.
 # MODEL_DEFAULT_MEMORY_MODEL seeds the Memory assignment when none is saved yet (for example deepseek-v4.1-flash).
 # MODEL_DEFAULT_MEMORY_MODEL=
-# Optional Dream service: set endpoint, model, API key and separate client tokens together.
+# Optional Dream service: set separate client tokens. Model Management supplies the model projection.
 DREAM_API_URL=
 DREAM_MODEL=
 DREAM_API_KEY=
@@ -97,18 +93,18 @@ EOF
   fi
   local name
   for name in FAIRY_CHAT_CONNECTOR_TOKEN MODEL_ADMIN_TOKEN FAIRY_INTEROP_TOKEN MEMORY_SERVICE_TOKEN MODEL_SERVICE_TOKEN CONNECTOR_ENCRYPTION_KEY; do
-    [ -n "$(setting "$name")" ] || die "$name is empty in $state/local.env"
+    grep -q "^$name=[^[:space:]]" "$state/local.env" || die "$name is empty in $state/local.env"
   done
 }
 
 prepare_env() {
   ensure_local_env
-  chat_id=$(src_id "$workspace/chat")
-  model_id=$(src_id "$workspace/model-management")
-  memory_id=$(src_id "$workspace/memory")
-  connector_id=$(src_id "$workspace/connector")
-  ambient_id=$(src_id "$workspace/ambient")
-  web_id=$(src_id "$workspace/web-frontend")
+  chat_id=$(src_id chat)
+  model_id=$(src_id model-management)
+  memory_id=$(src_id memory)
+  connector_id=$(src_id connector)
+  ambient_id=$(src_id ambient)
+  web_id=$(src_id web-frontend)
   local cpus
   cpus=$(dk info --format '{{.NCPU}}')
   render_projects "$cpus"
@@ -201,7 +197,7 @@ build_image() {
 
 # Git records only the executable bit, and some agent tools write new files as 0600. An image keeps the
 # source mode, so such a file is unreadable to the unprivileged user a service runs as. Give the tracked files
-# of the built repositories the read access a fresh checkout has. Git does not see this change.
+# of built components the read access a fresh checkout has. Git does not see this change.
 normalize_modes() {
   local repo entry mode path changed=0
   for repo in chat ambient connector memory model-management; do
@@ -215,7 +211,7 @@ normalize_modes() {
       elif [ "${entry:0:6}" = 100755 ] && [ $(( (8#$mode) & 1 )) -eq 0 ]; then
         chmod go+x "$path"; changed=$((changed + 1))
       fi
-    done < <(git -C "$workspace/$repo" ls-files -s -z)
+    done < <(git -C "$workspace/$repo" ls-files -s -z -- .)
   done
   [ "$changed" -eq 0 ] || log "Restored read permission on $changed tracked files that a tool had written as 0600"
 }
@@ -258,18 +254,18 @@ ensure_resources() {
   done
 }
 
-npm_deps() {
-  [ -d "$1/node_modules" ] || (cd "$1" && npm ci)
-}
+npm_deps() { local_build deps "$state" "$@"; }
 
 build_portal_bundles() {
   local stamp="$chat_id $model_id $web_id"
-  if [ -z "${build:-}" ] && [ "$(cat "$state/portal.built" 2>/dev/null)" = "$stamp" ]; then return; fi
+  local web="$workspace/web-frontend"
+  # Reinstalling dependencies also invalidates portal.built, even for unchanged sources.
+  npm_deps "$workspace/chat" "$workspace/model-management" "$workspace/model-management/web" "$web"
+  if [ -z "${build:-}" ] && [ "$(cat "$state/portal.built" 2>/dev/null)" = "$stamp" ] &&
+      [ -s "$web/.portal-build/__portal/chat.js" ] && [ -s "$web/.portal-build/__portal/model-settings.js" ] &&
+      [ -s "$web/apps/web/.portal-shell/portal.mjs" ]; then return; fi
   log "Building Portal bundles"
-  npm_deps "$workspace/chat"
-  npm_deps "$workspace/model-management"
-  npm_deps "$workspace/model-management/web"
-  npm_deps "$workspace/web-frontend"
+  rm -f "$state/portal.built"
   (cd "$workspace/chat" && npm run build --workspace agent-chat)
   (cd "$workspace/model-management" && npm run build --prefix web)
   (cd "$workspace/web-frontend" && npm run build:portal -- \
@@ -278,29 +274,45 @@ build_portal_bundles() {
   printf '%s\n' "$stamp" >"$state/portal.built"
 }
 
-portal_pid() { cat "$state/portal.pid" 2>/dev/null || true; }
+# A pidfile can outlive its process. Only signal the Wrangler group started in this checkout.
+portal_pid() {
+  local pid command cwd pattern
+  pattern='([^[:space:]]*/)?node node_modules/wrangler/bin/wrangler\.js dev --config wrangler\.portal-local\.jsonc '
+  [ -f "$state/portal.pid" ] || return 0
+  pid=$(cat "$state/portal.pid")
+  [[ "$pid" =~ ^[1-9][0-9]+$ ]] || die "Invalid Portal pidfile"
+  kill -0 "$pid" 2>/dev/null || return 0
+  command=$(ps -ww -p "$pid" -o pgid= -o command=) || die "Cannot verify Portal process"
+  cwd=$(cd "$workspace/web-frontend" && pwd -P)
+  if ! [[ "$command" =~ ^[[:space:]]*$pid[[:space:]]+$pattern ]] ||
+      ! lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | grep -Fxq "n$cwd"; then
+    die "Unverified Portal pidfile. Stop the original Portal and check the pidfile before continuing."
+  fi
+  printf '%s' "$pid"
+}
 
 portal_up() {
-  local pid tries
+  local pid tries current vars="$workspace/web-frontend/.dev.vars"
   pid=$(portal_pid)
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    log "Portal already running (pid $pid)"
-    return
+  if [ -n "$pid" ]; then
+    current=$(local_build portal-current "$state" "$vars")
+    if [ "$current" = yes ] && [ ! "$vars" -nt "$state/portal.pid" ]; then
+      log "Portal already running (pid $pid)"
+      return
+    fi
+    portal_down
   fi
   rm -f "$state/portal.pid"
   if lsof -nP -iTCP:8780 -sTCP:LISTEN >/dev/null 2>&1; then
     die "port 8780 is in use by another process; stop it, then run fairy-stack.sh up again"
   fi
   log "Starting Portal on $portal_url"
-  # wrangler reads local secrets from .dev.vars in its project directory. The file is
-  # ignored by that repository and keeps the secrets off the command line.
-  rm -f "$workspace/web-frontend/.dev.vars"
-  (umask 077; printf 'MODEL_ADMIN_TOKEN=%s\nFAIRY_INTEROP_TOKEN=%s\n' \
-    "$(setting MODEL_ADMIN_TOKEN)" "$(setting FAIRY_INTEROP_TOKEN)" >"$workspace/web-frontend/.dev.vars")
+  local_build portal-write "$state" "$vars"
   # Job control puts wrangler in a process group of its own, so the stop below also
   # reaches the workerd processes it starts.
   (
     set -m
+    umask 077
     cd "$workspace/web-frontend"
     WRANGLER_SEND_METRICS=false nohup node node_modules/wrangler/bin/wrangler.js dev \
       --config wrangler.portal-local.jsonc --var "PORTAL_LOCAL_LAN_ORIGIN:$portal_url" --local --ip 127.0.0.1 --port 8780 \
@@ -310,20 +322,21 @@ portal_up() {
   tries=60
   until curl -fsS -o /dev/null "$portal_url/" 2>/dev/null; do
     tries=$((tries - 1))
-    if [ "$tries" -eq 0 ]; then tail -n 40 "$state/portal.log"; die "Portal did not start; see $state/portal.log"; fi
+    if [ "$tries" -eq 0 ]; then die "Portal did not start; see $state/portal.log"; fi
     sleep 2
   done
 }
 
 portal_down() {
-  local pid tries=20 listeners
+  local pid tries=20
   pid=$(portal_pid)
-  if [ -n "$pid" ] && kill -0 "$pid" >/dev/null 2>&1; then
+  if [ -n "$pid" ]; then
     log "Stopping Portal"
-    kill -- "-$pid" >/dev/null 2>&1 || kill "$pid" >/dev/null 2>&1 || true
-    while kill -0 "$pid" >/dev/null 2>&1 && [ "$tries" -gt 0 ]; do sleep 1; tries=$((tries - 1)); done
-    listeners=$(lsof -nP -t -iTCP:8780 -sTCP:LISTEN 2>/dev/null || true)
-    [ -z "$listeners" ] || kill $listeners >/dev/null 2>&1 || true
+    kill -- "-$pid" || die "Could not stop the Portal process group"
+    while kill -0 "$pid" 2>/dev/null || lsof -nP -iTCP:8780 -sTCP:LISTEN >/dev/null 2>&1; do
+      [ "$tries" -gt 0 ] || die "Portal did not stop or port 8780 is still in use"
+      sleep 1; tries=$((tries - 1))
+    done
   fi
   rm -f "$state/portal.pid"
 }
@@ -379,6 +392,12 @@ case "$action" in
   *) die "unknown command '$action'; try: up, build, down, restart, status, features, logs, compose" ;;
 esac
 
+# Only local.env supplies these values to both Compose and the Portal.
+unset MODEL_ADMIN_TOKEN FAIRY_INTEROP_TOKEN
+case "$action" in
+  up | build | restart | down | logs | compose) check_state ;;
+esac
+
 # Validate private overrides before starting the VM or stopping any service.
 if [ "$action" != status ]; then
   managed_switches=$(python3 -B "$here/../deploy/feature_registry.py" --managed)
@@ -398,6 +417,8 @@ case "$action" in
     shift
     if [ "$action" = logs ]; then compose "$project" logs --follow --tail 100; else compose "$project" "$@"; fi ;;
   up | build | restart)
+    portal_pid >/dev/null  # Refuse a foreign live process before changing this stack.
+    (cd "$workspace" && node tools/shared.mjs sync)
     if [ "$action" = restart ]; then portal_down; fi
     ensure_vm
     prepare_env

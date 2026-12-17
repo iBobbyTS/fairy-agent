@@ -9,9 +9,12 @@ Use Node `^24.22.3 || >=26.13.1`. Install the locked dependencies, including the
 ```sh
 npm ci
 npm ci --prefix web
+npm run check --prefix web
 npm run build --prefix web
 npm test
 ```
+
+Optional browser regression after building: run `node test/panel-browser.mjs` with `PLAYWRIGHT_MODULE` set to an absolute path to an existing Playwright ES module and, if using an installed Chrome, `PLAYWRIGHT_CHANNEL=chrome`. It mounts the actual panel with intercepted, synthetic settings responses, checks the PATCH bodies and exercises exclusion, re-adding, keyboard ordering, stale edits and retry without contacting a deployment.
 
 Run `npm start` with private, writable directories. For local use, bind to `127.0.0.1`. The deployment supplies settings via a root-only `.env`; to rotate a key, replace it there and reapply the deployment. Blank or omitted keys do **not** erase saved credentials. Never put credentials in a release archive, panel request or log.
 
@@ -34,15 +37,23 @@ Use `Authorization: Bearer <token>` and `Content-Type: application/json` for wri
 | Method and route | Authorization | Contract |
 | --- | --- | --- |
 | `GET /health` | None | 503 before publication or while saved configuration is not applied. |
-| `GET /v1/settings` | Admin | `{catalog, providers:[{id,name}], assignments:{chat,ambient,memory}, searchProviders:{order,items:[{id,name,available,unavailableUntil}]}, applied}`. Providers are read-only. |
-| `PATCH /v1/settings` | Admin | `{assignments,searchProviders:{order}}`; returns the same shape as GET. Each assignment is `{models:[id,...],defaultModel:id|null}`; nonempty selections require a selected default. Chat needs an available model when the catalogue is nonempty. Memory accepts only known chat-completions endpoints, never Codex. |
+| `GET /v1/settings` | Admin | `{catalog, providers:[{id,name}], assignments:{chat,ambient,memory}, assignmentRevision, searchProviders:{order,items:[{id,name,available,unavailableUntil}]}, applied}`. Providers are read-only. |
+| `PATCH /v1/settings` | Admin | Returns the same shape as GET. Send `{assignments}` with optional `assignmentRevision` and/or `searchProviders:{order}`, only `{searchProviders:{order}}`, or only `{retryPublish:true}`. |
 | `POST /v1/search-providers/unavailable` | Service | `{provider:"codex" or "deepseek",until:epoch_ms}`. Returns `{search}` after persisting the latest deadline and republishing. Missing/invalid bearer: 401. No service token configured: 503. |
 | `POST /v1/providers` | Removed | 404. Provision credentials at deployment. |
 | `GET, HEAD /panel.js` | Admin | Standalone Model settings bundle exporting `mountModelSettings`. |
 
+### Saving settings
+
+Each assignment is `{models:[id,...],defaultModel:id|null}`; nonempty selections require a selected default. Chat needs an available model when the catalogue is nonempty. Memory accepts only known chat-completions endpoints, never Codex. A request containing `assignments` always goes through assignment validation, even when it also changes search. Send the opaque `assignmentRevision` from GET with assignment edits; an intervening assignment change returns 409 without saving either change. Legacy full PATCH requests without a revision remain unconditional. Omitting `searchProviders` preserves the latest order.
+
+For a search-only edit omit `assignments` entirely. The service preserves the latest saved assignments, even when a selected Memory model cannot currently be enumerated. If there is **no assignment file yet**, the first save requires a healthy catalogue and validates and saves the automatic defaults alongside the order so older servers can still read the file. An incomplete catalogue returns 400 without creating the file. Search-only edits to an existing legacy file do not materialize its missing Memory field. A publication retry uses the latest saved settings, not the panel snapshot.
+
 ### Search and authorization
 
-One global order defaults to `["codex","deepseek"]`; known IDs can be absent from the current provider list and duplicates collapse to the first occurrence. `items` lists only configured providers. Codex Search requires a signed-in, unexpired credential without a reauthorization requirement. DeepSeek Search requires the official key, regardless of inference assignments. `available` describes credentials; `unavailableUntil` is a separate cooldown, in milliseconds since the Unix epoch, or `null`.
+One global order defaults to `["codex","deepseek"]`. It is an explicit selection: `["deepseek"]` never falls back to Codex and `[]` disables search. Duplicates collapse to the first occurrence. `items` lists only configured providers; the panel keeps absent IDs in their slots when reordering and offers configured providers outside the order separately for explicit addition.
+
+Codex Search requires a signed-in, unexpired credential without a reauthorization requirement. DeepSeek Search requires the official key, regardless of inference assignments. `available` describes credentials; `unavailableUntil` is a separate cooldown, in milliseconds since the Unix epoch, or `null`.
 
 Consumers choose the first available provider outside cooldown each turn. After a failed provider request they can switch on the next step, report the one-hour deadline, and merge local failures after an MM outage. Zero results are not failures. Expired marks are ignored on read/publication; consumers resume directly at expiry without probing. No available provider means no search or fetch tools.
 

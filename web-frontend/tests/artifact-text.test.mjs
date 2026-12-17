@@ -22,7 +22,7 @@ function service(routes) {
   };
   return requests;
 }
-const json = value => new Response(JSON.stringify(value), {status: 200, headers: {'content-type': 'application/json'}});
+const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {'content-type': 'application/json'}});
 const bytesResponse = (bytes, status = 200) => new Response(bytes, {status});
 
 test('a text file keeps its encoding, byte order mark and line ends to write them back', async () => {
@@ -98,4 +98,145 @@ test('bytes that are not text are refused even when their name says text', async
   service(() => bytesResponse(new Uint8Array([65, 0, 66, 67])));
   await assert.rejects(() => fileText.load({id: 'bin', file: record('bin', {bytes: 4})}),
     error => error instanceof ArtifactError && error.status === 422);
+});
+
+test('an ordinary file advances from its 201 receipt when a follow-up read is unavailable', async () => {
+  const name = '计划 & notes #1 %.txt';
+  const first = {id: 'resource-1', revisionId: 'r1', title: name, text: '上一稿\n',
+    encoding: 'utf-16le', bom: true, ends: '\r\n'};
+  const firstBody = fileBytes(first, '改好了\n');
+  const secondBody = fileBytes(first, '再改一次\n');
+  const uploads = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input), 'http://localhost');
+    if (init.method !== 'POST') throw new TypeError('A saved version should not be read back.');
+    assert.equal(url.pathname, '/api/chat/files');
+    assert.equal(url.searchParams.get('name'), name);
+    assert.equal(url.hash, '');
+    assert.equal(init.headers['content-type'], 'text/plain;charset=utf-8');
+    const sent = new Uint8Array(await init.body.arrayBuffer());
+    uploads.push([url.searchParams.get('replace'), Buffer.from(sent)]);
+    if (uploads.length === 1) {
+      assert.deepEqual(uploads[0][1], Buffer.from(firstBody));
+      return json({id: 'r2', name, bytes: sent.length, mediaType: 'text/plain', resourceId: 'resource-1',
+        revisionId: 'r2'}, 201);
+    }
+    assert.deepEqual(uploads[1][1], Buffer.from(secondBody));
+    return json({id: 'r3', name, bytes: sent.length, mediaType: 'text/plain', resourceId: 'resource-1',
+      revisionId: 'r3'}, 201);
+  };
+  const saved = await fileText.save(first, name, '改好了\n');
+  assert.equal(saved.id, 'resource-1');
+  assert.equal(saved.revisionId, 'r2');
+  assert.equal(saved.title, name);
+  assert.equal(saved.text, '改好了\n');
+  assert.equal(saved.bytes, firstBody.length);
+  assert.equal(saved.encoding, 'utf-16le');
+  assert.equal(saved.bom, true);
+  assert.equal(saved.ends, '\r\n');
+  assert.equal(saved.project, undefined);
+  assert.equal(typeof saved.savedAt, 'number');
+  const next = await fileText.save(saved, name, '再改一次\n');
+  assert.equal(next.id, 'resource-1');
+  assert.equal(next.revisionId, 'r3');
+  assert.equal(next.title, name);
+  assert.equal(next.text, '再改一次\n');
+  assert.equal(next.encoding, 'utf-16le');
+  assert.equal(next.bom, true);
+  assert.equal(next.ends, '\r\n');
+  assert.deepEqual(uploads.map(([replace]) => replace), ['r1', 'r2']);
+});
+
+test('a project source stays in its project and advances its base without a follow-up read', async () => {
+  const name = '源 source & #2.txt';
+  const project = 'project-1';
+  const first = {id: 'resource-source', revisionId: 'p1', title: name, text: '旧稿\n', project,
+    encoding: 'utf-8', bom: false, ends: '\n'};
+  const uploads = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input), 'http://localhost');
+    if (init.method !== 'POST') throw new TypeError('connection reset');
+    assert.equal(url.pathname, '/api/chat/collections/project-1/sources');
+    assert.equal(url.searchParams.get('name'), name);
+    assert.equal(url.hash, '');
+    const sent = new Uint8Array(await init.body.arrayBuffer());
+    const replace = url.searchParams.get('replace');
+    uploads.push([replace, Buffer.from(sent)]);
+    const id = replace === 'p1' ? 'p2' : 'p3';
+    return json({id, name, bytes: sent.length, mediaType: 'text/plain', resourceId: 'resource-source',
+      revisionId: id, indexed: false}, 201);
+  };
+  const saved = await fileText.save(first, name, '新内容\n');
+  assert.equal(saved.id, 'resource-source');
+  assert.equal(saved.revisionId, 'p2');
+  assert.equal(saved.title, name);
+  assert.equal(saved.text, '新内容\n');
+  assert.equal(saved.project, project);
+  assert.equal(saved.encoding, 'utf-8');
+  assert.equal(saved.bom, false);
+  assert.equal(saved.ends, '\n');
+  const next = await fileText.save(saved, name, '又改了\n');
+  assert.equal(next.id, 'resource-source');
+  assert.equal(next.revisionId, 'p3');
+  assert.equal(next.title, name);
+  assert.equal(next.project, project);
+  assert.equal(next.text, '又改了\n');
+  assert.deepEqual(uploads.map(([replace]) => replace), ['p1', 'p2']);
+  assert.deepEqual(uploads.map(([, body]) => body.toString('utf8')), ['新内容\n', '又改了\n']);
+});
+
+test('a newer or malformed follow-up record cannot move the next save past the version its upload wrote', async () => {
+  for (const [label, reply] of [
+    ['newer', {kind: 'file', id: 'r3', revisionId: 'r3', resourceId: 'resource-1', title: 'newer name',
+      mediaType: 'text/plain', bytes: 99, downloadUrl: '/api/chat/resource-revisions/r3/content'}],
+    ['malformed', {kind: 'file'}],
+  ]) {
+    const uploads = [];
+    globalThis.fetch = async (input, init = {}) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (init.method === 'GET') {
+        assert.equal(url.pathname, '/api/chat/artifacts/r2', label);
+        return json(reply);
+      }
+      const replace = url.searchParams.get('replace');
+      uploads.push(replace);
+      const id = uploads.length === 1 ? 'r2' : 'r3';
+      return json({id, name: 'notes.txt', bytes: 4, mediaType: 'text/plain', resourceId: 'resource-1',
+        revisionId: id}, 201);
+    };
+    const current = {id: 'resource-1', revisionId: 'r1', title: 'notes.txt', text: 'old\n',
+      encoding: 'utf-8', bom: false, ends: '\n'};
+    const first = await fileText.save(current, 'notes.txt', 'one\n');
+    assert.equal(first.revisionId, 'r2', label);
+    assert.equal(first.title, 'notes.txt', label);
+    const second = await fileText.save(first, 'notes.txt', 'two\n');
+    assert.deepEqual(uploads, ['r1', 'r2'], label);
+    assert.equal(second.revisionId, 'r3', label);
+  }
+});
+
+test('a concurrent replacement still fails with 409 after the receipt advances the base', async () => {
+  const name = 'notes.txt';
+  const current = {id: 'resource-1', revisionId: 'r1', title: name, text: 'base\n',
+    encoding: 'utf-8', bom: false, ends: '\n'};
+  const uploads = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input), 'http://localhost');
+    if (init.method !== 'POST') throw new TypeError('A saved version should not be read back.');
+    assert.equal(url.pathname, '/api/chat/files');
+    const replace = url.searchParams.get('replace');
+    uploads.push(replace);
+    if (replace === 'r1') {
+      return json({id: 'r2', name, bytes: 5, mediaType: 'text/plain', resourceId: 'resource-1',
+        revisionId: 'r2'}, 201);
+    }
+    assert.equal(replace, 'r2');
+    return json({error: 'The file was replaced by a newer version.'}, 409);
+  };
+  const saved = await fileText.save(current, name, 'one\n');
+  assert.equal(saved.revisionId, 'r2');
+  await assert.rejects(() => fileText.save(saved, name, 'lost\n'),
+    error => error instanceof ArtifactError && error.status === 409 &&
+      error.detail === 'The file was replaced by a newer version.');
+  assert.deepEqual(uploads, ['r1', 'r2']);
 });

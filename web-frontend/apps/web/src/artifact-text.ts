@@ -97,9 +97,9 @@ export const fileText = {
   },
   async save(record: ArtifactText, title: string, text: string): Promise<ArtifactText> {
     const saved = await saveFileVersion(title, record.revisionId, fileBytes(record, text), record.project);
-    return {id: record.id, revisionId: saved.revisionId ?? saved.id, title: saved.title, text, bytes: saved.bytes,
+    return {id: record.id, revisionId: saved.revisionId ?? saved.id, title: saved.name || title, text, bytes: saved.bytes,
       encoding: record.encoding, bom: record.bom, ends: record.ends,
-      project: record.project, savedAt: Date.now(), ...(saved.createdBy && {maker: saved.createdBy})};
+      project: record.project, savedAt: Date.now()};
   },
   // The versions of a file are listed newest first. The service records who made each one and when; a version it
   // recorded before it kept those is still listed, counted from the first, with its name for a title.

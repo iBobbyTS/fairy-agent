@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { record } from './assignments.mjs';
+import { assignmentRevision, record } from './assignments.mjs';
 import { HttpError } from './http-error.mjs';
 import { searchSettings } from './search.mjs';
 
@@ -114,9 +114,11 @@ export function modelServer({ providers, assignments, searchState, publish, chec
 
   async function settings() {
     const snapshot = await providers.current();
+    const listed = await providers.list();
+    const selection = assignments.current(snapshot.entries);
     const search = searchState.current(assignments.order(), snapshot);
     // applied is false while the saved settings are not what the files hold.
-    return { catalog: snapshot.entries, providers: await providers.list(), assignments: assignments.current(snapshot.entries),
+    return { catalog: snapshot.entries, providers: listed, assignments: selection, assignmentRevision: assignmentRevision(selection),
       searchProviders: searchSettings(search), applied: published && settled };
   }
 
@@ -143,7 +145,14 @@ export function modelServer({ providers, assignments, searchState, publish, chec
         const input = await readBody(req);
         return mutate(async () => {
           const snapshot = await providers.current();
-          assignments.update(snapshot.entries, input.assignments, input.searchProviders);
+          if (Object.hasOwn(input, 'assignments') && !Object.hasOwn(input, 'retryPublish')) {
+            assignments.update(snapshot.entries, input.assignments, input.searchProviders, input.assignmentRevision);
+          } else if (Object.keys(input).length === 1 && record(input.searchProviders) &&
+                     Object.keys(input.searchProviders).length === 1) {
+            assignments.updateOrder(snapshot, input.searchProviders.order);
+          } else if (Object.keys(input).length !== 1 || input.retryPublish !== true) {
+            throw new HttpError(400, 'Use model assignments, search order or a publication retry.');
+          }
           await publishConfiguration(snapshot);
           return settings();
         });

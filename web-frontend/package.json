@@ -12,6 +12,8 @@
     "packages/contracts"
   ],
   "scripts": {
+    "prebuild:shell": "node ../tools/shared.mjs sync web-frontend",
+    "precheck:worker": "node ../tools/shared.mjs sync web-frontend",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
     "build:shell": "npm run build --workspace @agent/web",

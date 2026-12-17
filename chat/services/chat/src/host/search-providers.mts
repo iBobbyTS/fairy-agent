@@ -14,6 +14,12 @@ export type SearchPolicy = z.infer<typeof searchPolicy>;
 export type SearchProvider = z.infer<typeof provider>;
 type Marks = Partial<Record<SearchProvider, number>>;
 
+// The optional search member fails closed without invalidating an otherwise valid model catalog.
+export function parseSearchPolicy(value: unknown): SearchPolicy | undefined {
+  const result = searchPolicy.safeParse(value);
+  return result.success ? result.data : undefined;
+}
+
 export const searchTools = { codex: ['web_run'], deepseek: ['web_search', 'web_fetch'] } as const;
 
 export function selectSearch(policy: SearchPolicy, marks: Marks, now: number) {

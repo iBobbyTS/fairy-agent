@@ -217,7 +217,7 @@ export const listFileVersions = (resourceId: string) =>
 // one project holds as a source is replaced in that project, as its own page replaces a source, so the project reads
 // the new version. A save in flight when the page is left still arrives, unless it is too large for that.
 export const fileLeavesWithSave = (text: Uint8Array<ArrayBuffer> | string) => new Blob([text]).size <= keepaliveLimit;
-export async function saveFileVersion(name: string, replace: string, text: Uint8Array<ArrayBuffer> | string, project?: string): Promise<ArtifactFileRecord> {
+export async function saveFileVersion(name: string, replace: string, text: Uint8Array<ArrayBuffer> | string, project?: string): Promise<UploadedFile> {
   const payload = new Blob([text], {type: 'text/plain;charset=utf-8'});
   const target = project ? '/api/chat/collections/' + encodeURIComponent(project) + '/sources?' : '/api/chat/files?';
   const response = await fetch(target + new URLSearchParams({name, replace}), {
@@ -226,8 +226,10 @@ export async function saveFileVersion(name: string, replace: string, text: Uint8
     ...(payload.size <= keepaliveLimit ? {keepalive: true} : {}),
   });
   const saved = await checked<UploadedFile>(response);
-  // The record of the version as the library lists it.
-  return await request<ArtifactFileRecord>(documentPath(saved.id));
+  // The 201 answer is the receipt of the version this request accepted. Do not read the record back to learn the
+  // current version: that read can fail or see a newer save, which would either block this save or let the next
+  // save replace another writer's version without the service refusing it. The next base is the version written here.
+  return saved;
 }
 
 export type UploadedFile = {id: string; name: string; bytes: number; mediaType: string; resourceId?: string; revisionId?: string};

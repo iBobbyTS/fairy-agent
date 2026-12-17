@@ -9,7 +9,9 @@ import {setTimeout as delay} from 'node:timers/promises';
 import pluginPackage from '../integrations/dsh/plugin/package.json' with {type: 'json'};
 
 const temp = await mkdtemp(join(tmpdir(), 'dsh-updates-'));
-const repo = join(temp, 'main');
+const checkout = join(temp, 'main');
+const monorepo = process.argv.includes('--monorepo');
+const repo = monorepo ? join(checkout, 'dsh-remote-host') : checkout;
 const state = join(temp, 'state');
 const git = (...args) => execFileSync('git', ['-C', repo, ...args], {encoding:'utf8',stdio:'pipe'}).trim();
 const key = {'x-dsh-bridge-key':'isolated-test'};
@@ -91,16 +93,20 @@ async function pluginHost() {
 
 let child, upgrade, host;
 try {
-  await mkdir(repo);
+  await mkdir(repo, {recursive:true});
   await mkdir(state);
   await mkdir(join(repo, 'mac'));
   await cp(new URL('../device', import.meta.url), join(repo,'device'), {recursive:true});
   await cp(new URL('device/', dshSource), join(dshRelease, 'device'), {recursive:true});
   await cp(new URL('mac/port-forward.mjs', dshSource), join(repo,'mac','port-forward.mjs'));
-  git('init', '-b', 'main');
+  execFileSync('git', ['init', '-b', 'main', checkout], {stdio:'pipe'});
   git('config', 'user.name', 'DSH Test');
   git('config', 'user.email', 'fixture@example.test');
-  git('remote', 'add', 'origin', repo);
+  git('remote', 'add', 'origin', checkout);
+  if (monorepo) {
+    await writeFile(join(checkout, 'unrelated.txt'), 'unrelated');
+    git('add', '../unrelated.txt');
+  }
   const initialCommit = await version('initial');
   const reservation = net.createServer().listen(0, '127.0.0.1');
   await once(reservation,'listening');
@@ -117,6 +123,11 @@ try {
   await writeFile(legacyManifest,legacySelection);
   await writeFile(join(legacyPlugin,'notifications.js'),'throw Error("Do not load the legacy release.");');
   install();
+  if (monorepo) {
+    git('remote', 'set-url', 'origin', temp);
+    assert.throws(() => install(), /different Git origin/);
+    git('remote', 'set-url', 'origin', checkout);
+  }
   assert.equal(await readFile(join(legacyUpdates,'supervisor.mjs'),'utf8'),'// Legacy rollback fixture');
   child = spawnSupervisor();
   const status = async () => {
@@ -152,6 +163,19 @@ try {
     await cp(new URL('mac/port-forward.mjs', dshSource), join(dshRelease, 'mac', 'port-forward.mjs'));
     hotCommit = await version('hot', true);
     await waitFor(async () => (await status()).release === 'hot');
+    if (monorepo) {
+      const releases = join(state, 'bridge-updates', 'releases');
+      await assert.rejects(readFile(join(releases, hotCommit, 'unrelated.txt')), {code:'ENOENT'});
+      // Wait for the updater to see a root-only change. The persisted standby
+      // below must still be hotCommit, not this unrelated commit.
+      await writeFile(join(checkout, 'unrelated.txt'), 'changed');
+      git('add', '../unrelated.txt');
+      git('commit', '-m', 'unrelated change');
+      const unrelated = git('rev-parse', 'HEAD');
+      const cache = join(state, 'bridge-updates', 'repository');
+      await waitFor(async () => execFileSync('git', ['-C', cache, 'rev-parse', 'refs/remotes/origin/main'],
+        {encoding:'utf8',stdio:'pipe'}).trim() === unrelated);
+    }
     restartCommit = await version('restart', true);
     await waitFor(async () => (await status()).release === 'restart');
     assert.equal((await host.status()).pluginVersion,pluginPackage.version);

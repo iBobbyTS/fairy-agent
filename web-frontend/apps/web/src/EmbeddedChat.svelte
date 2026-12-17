@@ -1,22 +1,11 @@
 <script lang="ts">
   import {onDestroy} from 'svelte';
   import type {ArtifactEdit} from './artifact-api.ts';
-  import {language, translate, type Language} from './i18n/index.ts';
+  import {language, translate} from './i18n/index.ts';
   import {chatMountText} from './i18n/chat.ts';
-  import type {ChatMount, ChatNavigation} from './types.ts';
-
-  interface ChatModule {
-    mount(root: HTMLElement, options: {
-      apiBase: string;
-      startInList: boolean;
-      syncLocation: boolean;
-      locale?: Language;
-      desktopQuery: MediaQueryList;
-      onPortalNavigation: (state: ChatNavigation) => void;
-    }): void | (() => void) | Promise<void | (() => void)>;
-    setLanguage?: (locale: Language) => void;
-    setArtifactPanel?: (open: boolean) => void;
-  }
+  import type {ChatMount} from './types.ts';
+  import type {ChatModule as Module, ChatNavigation} from '@agent/contracts/chat';
+  type ChatModule = Module<HTMLElement, MediaQueryList>;
 
   let {active, chat, desktopQuery, onNavigation}: {
     active: boolean; chat?: ChatMount; desktopQuery?: MediaQueryList; onNavigation: (state: ChatNavigation) => void;

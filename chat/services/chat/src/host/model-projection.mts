@@ -8,7 +8,7 @@ import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { z } from 'zod';
 import { HttpError } from './http.mjs';
 import type { ModelCatalog } from './model-settings.mjs';
-import { searchPolicy } from './search-providers.mjs';
+import { parseSearchPolicy } from './search-providers.mjs';
 
 const providerId = z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,127}$/i);
 const modelId = z.string().min(1).max(512);
@@ -34,7 +34,6 @@ const runtime = z.object({
   revision: z.string().min(1).max(128),
   catalog: z.object({ defaultModel: z.string(), models: z.array(model) }),
   providers: z.record(providerId, runtimeProvider),
-  search: searchPolicy.optional(),
 });
 type Projection = z.infer<typeof runtime>;
 const unavailable = () => new HttpError(503, 'The model configuration is unavailable.');
@@ -122,7 +121,7 @@ export function readModelProjection(ctx: Context, notify: () => void, path = pro
   function search() {
     try {
       const text = readFileSync(filename, 'utf8');
-      if (Buffer.byteLength(text) <= 4 * 1024 * 1024) return searchPolicy.safeParse(JSON.parse(text).search).data;
+      if (Buffer.byteLength(text) <= 4 * 1024 * 1024) return parseSearchPolicy(JSON.parse(text).search);
     } catch { /* Missing or malformed projection: expose no search tools. */ }
   }
 

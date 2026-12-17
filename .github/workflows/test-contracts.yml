@@ -1,0 +1,40 @@
+name: Fairy service contracts
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  projections:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            chat/package-lock.json
+            model-management/package-lock.json
+            memory/package-lock.json
+      - run: npm ci
+        working-directory: chat
+      - run: npm ci
+        working-directory: model-management
+      - run: ln -s ../chat/node_modules ambient/node_modules
+      - run: ./fairy test --contracts
+      - run: npm run check:ui --workspace agent-chat
+        working-directory: chat
+      - run: npm ci
+        working-directory: memory
+      - run: npm test
+        working-directory: memory
+      - run: node --test ambient/test/service.test.mjs web-frontend/tests/artifact-text.test.mjs
+      - run: node --test chat/services/chat/test/delegations.test.mjs chat/services/chat/test/model-projection.test.mjs
+      - run: npm test
+        working-directory: model-management

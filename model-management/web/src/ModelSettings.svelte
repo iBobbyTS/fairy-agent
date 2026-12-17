@@ -12,12 +12,12 @@
   type Assignments = Record<Surface, Assignment>;
   type SearchProvider = {id: string; name: string; available: boolean; unavailableUntil: number | null};
   type SearchProviders = {order: string[]; items: SearchProvider[]};
-  type Change = {assignments: Assignments; searchProviders: {order: string[]}};
   // applied is false while a saved selection is not yet in the files that Chat and Ambient read.
   type Settings = {
     catalog: CatalogModel[];
     providers: Provider[];
     assignments: Assignments;
+    assignmentRevision?: string;
     searchProviders: SearchProviders;
     applied?: boolean;
   };
@@ -29,7 +29,7 @@
   let searchOrder = $state<string[]>([]);
   let saving = $state(false);
   let loadError = $state(false);
-  let feedback = $state<{key: MessageKey; error?: boolean; detail?: string}>();
+  let feedback = $state<{key: MessageKey; error?: boolean; detail?: string; conflict?: boolean}>();
   let t = $derived(translator($language));
   let filter = $state('');
   let providerNames = $derived(new Map(settings?.providers?.map(item => [item.id, item.name])));
@@ -46,27 +46,13 @@
   let searchItems = $derived(settings?.searchProviders.items ?? []);
   let orderedSearchProviders = $derived.by(() => {
     const byId = new Map(searchItems.map(item => [item.id, item]));
-    const ids: string[] = [];
-    const seen = new Set<string>();
-    for (const id of searchOrder) {
-      if (byId.has(id) && !seen.has(id)) {
-        seen.add(id);
-        ids.push(id);
-      }
-    }
-    for (const item of searchItems) {
-      if (!seen.has(item.id)) {
-        seen.add(item.id);
-        ids.push(item.id);
-      }
-    }
-    return ids.flatMap(id => {
-      const item = byId.get(id);
-      return item ? [item] : [];
-    });
+    return searchOrder.flatMap(id => byId.get(id) ?? []);
   });
-  let changed = $derived(Boolean(settings && assignments &&
-    (!sameAssignments(assignments, settings.assignments) || !sameOrder(searchOrder, settings.searchProviders.order))));
+  let excludedSearchProviders = $derived(searchItems.filter(item => !searchOrder.includes(item.id)));
+  let accessChanged = $derived(Boolean(settings && assignments && !sameAssignments(assignments, settings.assignments)));
+  let orderChanged = $derived(Boolean(settings && !sameOrder(searchOrder, settings.searchProviders.order)));
+  let changed = $derived(accessChanged || orderChanged);
+  let missingChat = $derived(accessChanged && available.size > 0 && !activeChatModels);
   // The service keeps trying to publish a selection it saved but could not publish. The same can be asked for here.
   const notApplied = $derived(settings?.applied === false);
 
@@ -108,39 +94,46 @@
     return response.json();
   }
 
-  async function load() {
-    loadError = false;
-    try {
-      settings = await request();
-      assignments = copyAssignments(settings.assignments);
-      searchOrder = [...settings.searchProviders.order];
-      feedback = undefined;
-    } catch { loadError = true; }
+  function acceptSettings(value: Settings) {
+    settings = value;
+    assignments = copyAssignments(value.assignments);
+    searchOrder = [...value.searchProviders.order];
   }
 
-  async function save(change?: Change) {
-    if (saving || !assignments) return false;
+  async function load() {
+    loadError = false;
+    saving = true;
+    try {
+      acceptSettings(await request());
+      feedback = undefined;
+    } catch { loadError = true; }
+    finally { saving = false; }
+  }
+
+  async function save(retryPublish = false) {
+    if (saving || !settings || !assignments || (retryPublish ? changed : !changed || missingChat)) return;
+    const onlyOrder = orderChanged && !accessChanged;
+    const change = retryPublish ? {retryPublish} : {
+      ...(accessChanged && {assignments, assignmentRevision: settings.assignmentRevision}),
+      ...(orderChanged && {searchProviders: {order: searchOrder}}),
+    };
     saving = true;
     feedback = undefined;
     try {
-      settings = await request('', 'PATCH', change ?? {assignments, searchProviders: {order: searchOrder}});
-      assignments = copyAssignments(settings.assignments);
-      searchOrder = [...settings.searchProviders.order];
-      feedback = {key: 'accessSaved'};
+      acceptSettings(await request('', 'PATCH', change));
+      feedback = {key: onlyOrder ? 'orderSaved' : 'accessSaved'};
       window.dispatchEvent(new Event('fairy:models-changed'));
-      return true;
     } catch (failure) {
-      feedback = {key: 'accessFailed', detail: failure instanceof Error ? failure.message : undefined, error: true};
-      // After a failure of the service itself the selection may be saved but not published. Read what it holds now,
-      // so that the page says so instead of showing the selection as in effect.
-      if (((failure as {status?: number} | null)?.status ?? 0) >= 500) settings = await request().catch(() => settings);
-      return false;
+      const status = (failure as {status?: number})?.status ?? 0;
+      feedback = {key: onlyOrder ? 'orderFailed' : 'accessFailed', error: true, conflict: status === 409,
+        detail: failure instanceof Error ? failure.message : undefined};
+      // A failed publish can follow a successful write. Never rebase an unsaved draft onto another editor’s revision.
+      if (status >= 500) {
+        const latest = await request().catch(() => undefined);
+        if (latest && (!accessChanged || sameAssignments(assignments, latest.assignments)) &&
+            (!orderChanged || sameOrder(searchOrder, latest.searchProviders.order))) acceptSettings(latest);
+      }
     } finally { saving = false; }
-  }
-
-  function retryPublish() {
-    const stored = settings;
-    if (stored) void save({assignments: stored.assignments, searchProviders: {order: stored.searchProviders.order}});
   }
 
   function clearFeedback() {
@@ -176,29 +169,17 @@
     return choices;
   }
 
-  function normalizedSearchOrder(): string[] {
-    const result: string[] = [];
-    const seen = new Set<string>();
-    for (const id of searchOrder) {
-      if (!seen.has(id)) {
-        seen.add(id);
-        result.push(id);
-      }
-    }
-    for (const item of searchItems) {
-      if (!seen.has(item.id)) {
-        seen.add(item.id);
-        result.push(item.id);
-      }
-    }
-    return result;
+  function toggleSearchProvider(id: string, include: boolean) {
+    if (saving || searchOrder.includes(id) === include) return;
+    searchOrder = include ? [...searchOrder, id] : searchOrder.filter(value => value !== id);
+    clearFeedback();
   }
 
   function setSearchProviderOrder(visibleIds: string[]) {
     const visible = new Set(visibleIds);
     let nextIndex = 0;
     // Only visible providers move between their slots. Ids that are no longer in items keep their places.
-    searchOrder = normalizedSearchOrder().map(id => visible.has(id) ? visibleIds[nextIndex++] ?? id : id);
+    searchOrder = searchOrder.map(id => visible.has(id) ? visibleIds[nextIndex++] ?? id : id);
     clearFeedback();
   }
 
@@ -231,10 +212,10 @@
   }
 
   function searchProviderStatus(item: SearchProvider): string {
-    if (item.available) return t('available');
-    return typeof item.unavailableUntil === 'number'
+    if (!item.available) return t('unavailable');
+    return item.unavailableUntil !== null && item.unavailableUntil > Date.now()
       ? t('unavailableUntil', {time: localTime(item.unavailableUntil)})
-      : t('unavailable');
+      : t('available');
   }
 
   onMount(() => { void load(); });
@@ -303,7 +284,7 @@
         </div>
         {#if notApplied}
           <p class="model-feedback" role="alert">{t('notApplied')}
-            <button class="btn" type="button" disabled={saving} onclick={retryPublish}>{t('retry')}</button>
+            <button class="btn" type="button" disabled={saving || changed} onclick={() => void save(true)}>{t('retry')}</button>
           </p>
         {/if}
       </section>
@@ -316,28 +297,44 @@
             <SortableList items={orderedSearchProviders} disabled={saving} listRole="list"
               onReorder={reorderSearchProviders}>
               {#snippet children(item, _index, handle)}
-                <button type="button" class="search-provider-row" aria-keyshortcuts="ArrowUp ArrowDown"
-                  {...handle} onkeydown={event => void moveSearchProvider(event, item.id)}>
-                  <span class="search-provider-name">{item.name}</span>
-                  <span class="hint search-provider-status" class:unavailable={!item.available}>{searchProviderStatus(item)}</span>
-                </button>
+                <div class="search-option">
+                  <button type="button" class="search-provider-row" aria-keyshortcuts="ArrowUp ArrowDown"
+                    {...handle} onkeydown={event => void moveSearchProvider(event, item.id)}>
+                    <span class="search-provider-name">{item.name}</span>
+                    <span class="hint search-provider-status">{searchProviderStatus(item)}</span>
+                  </button>
+                  <button class="btn" type="button" disabled={saving} aria-label={t('removeSearch', {name: item.name})}
+                    onclick={() => toggleSearchProvider(item.id, false)}>{t('remove')}</button>
+                </div>
               {/snippet}
             </SortableList>
           </div>
+        {:else if searchItems.length}
+          <p class="search-empty">{t('noSearchSelected')}</p>
         {:else}
           <p class="search-empty">{t('noSearchProviders')}</p>
         {/if}
+        {#if excludedSearchProviders.length}
+          <p class="hint excluded">{t('notInOrder')}</p>
+          {#each excludedSearchProviders as item (item.id)}
+            <button class="btn" type="button" disabled={saving}
+              onclick={() => toggleSearchProvider(item.id, true)}>{t('addSearch', {name: item.name})}</button>
+          {/each}
+        {/if}
       </section>
 
-      {#if catalogRows.length || orderedSearchProviders.length || changed}
+      {#if catalogRows.length || searchItems.length || changed || feedback}
         <div class="save-access">
-          {#if available.size && !activeChatModels}
+          {#if missingChat}
             <p class="model-feedback" role="status">{t('selectForChat')}</p>
           {:else if feedback}
             <p class="model-feedback" role={feedback.error ? 'alert' : 'status'}>{feedback.detail ? translateDetail($language, feedback.detail) : t(feedback.key)}</p>
+            {#if feedback.conflict}
+              <button class="btn" type="button" disabled={saving} onclick={() => void load()}>{t('reload')}</button>
+            {/if}
           {/if}
-          <button class="btn" type="button" disabled={saving || !changed || Boolean(available.size && !activeChatModels)}
-            onclick={() => void save()}>{t('saveAccess')}</button>
+          <button class="btn" type="button" disabled={saving || !changed || missingChat}
+            onclick={() => void save()}>{t(orderChanged ? accessChanged ? 'saveBoth' : 'saveOrder' : 'saveAccess')}</button>
         </div>
       {/if}
     {/if}
@@ -387,6 +384,8 @@
   .search-provider-list {margin:0;border:1px solid var(--agent-border-soft);border-radius:12px;background:var(--agent-surface);overflow:hidden}
   .search-provider-list :global(.suu-sortable-list__item + .suu-sortable-list__item) {border-top:1px solid var(--agent-border-soft)}
   .search-provider-row {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;width:100%;min-height:44px;margin:0;padding:12px 14px;border:0;background:transparent;color:inherit;font:inherit;font-size:.9375rem;text-align:left;cursor:grab;user-select:none}
+  .search-option {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;padding-right:12px}
+  .model-section > .hint.excluded {margin:12px 0 6px}
   .search-provider-row:active {cursor:grabbing}
   .search-provider-row:focus-visible {outline:2px solid var(--agent-accent, currentColor);outline-offset:-2px;border-radius:11px}
   .search-provider-name {min-width:0;font-weight:550;overflow-wrap:anywhere}

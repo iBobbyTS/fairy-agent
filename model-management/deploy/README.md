@@ -1,11 +1,11 @@
 # Model Management on the NAS
 
-Build from a committed source tree on a workstation with Docker Buildx. The release archive contains a Linux amd64 image and an image configuration digest the NAS verifies after import.
+Run from `model-management/` in a clean, committed monorepo on a workstation with Docker Buildx. The release tag uses the monorepo commit, but the build context is only this component. The release archive contains a Linux amd64 image and an image configuration digest the NAS verifies after import.
 
 ```sh
-deploy/release.sh build .agent-work/models-release
+deploy/release.sh build ../.agent-work/models-release
 FAIRY_NAS_SSH_CONFIG=/path/to/ssh-config \
-  deploy/release.sh nas-apply fairy-nas .agent-work/models-release
+  deploy/release.sh nas-apply fairy-nas ../.agent-work/models-release
 ```
 
 The first NAS apply creates the private Docker network and the Chat, Ambient and Memory configuration volumes. It generates the admin token on a new installation. Later releases reuse the management data volume and its admin token.

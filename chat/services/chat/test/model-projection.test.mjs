@@ -128,6 +128,45 @@ test('Codex uses external credentials and DeepSeek Search works without assignin
   search.order = ['unknown'];
   await writeFile(path, JSON.stringify({ revision: 'bad', providers, catalog, search }));
   assert.equal(reader.search(), undefined);
+  assert.deepEqual(await reader.catalog(), catalog, 'an invalid optional search policy does not reject a valid catalog');
+  assert.equal(changes, 2);
+  search.order = ['codex'];
+  await writeFile(path, JSON.stringify({ revision: 'recovered', providers, catalog, search }));
+  assert.deepEqual(reader.search(), search);
+  assert.deepEqual(await reader.catalog(), catalog);
+  assert.equal(changes, 3);
+});
+
+test('invalid models or credentials still reject the projection when search is valid', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'chat-model-search-validation-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'models.json');
+  const reader = readModelProjection({
+    llm: { listProviders: () => [{ id: 'openai-codex' }, { id: 'deepseek-official' }] },
+    get: () => undefined,
+  }, () => {}, path);
+  const codex = model('openai-codex', 'codex-model');
+  const catalog = { defaultModel: codex.id, models: [codex] };
+  const providers = { 'openai-codex': {}, 'deepseek-official': {} };
+  const search = { order: ['codex'], cooldownMs: 3_600_000, providers: {
+    codex: { available: true, unavailableUntil: null }, deepseek: { available: true, unavailableUntil: null },
+  } };
+  const write = (revision, value) => writeFile(path, JSON.stringify({ revision, ...value, search }));
+
+  await write('valid', { catalog, providers });
+  assert.deepEqual(await reader.catalog(), catalog);
+  assert.deepEqual(reader.search(), search);
+  await write('bad-default', { catalog: { ...catalog, defaultModel: 'missing' }, providers });
+  await assert.rejects(reader.catalog(), { status: 503 });
+  await write('duplicate-model', { catalog: { defaultModel: codex.id, models: [codex, codex] }, providers });
+  await assert.rejects(reader.catalog(), { status: 503 });
+  await write('invalid-model', { catalog: { defaultModel: codex.id, models: [{ ...codex, efforts: [{ id: '', name: '' }] }] }, providers });
+  await assert.rejects(reader.catalog(), { status: 503 });
+  await write('missing-provider', { catalog, providers: {} });
+  await assert.rejects(reader.catalog(), { status: 503 });
+  await write('invalid-credential-ref', { catalog, providers: { 'openai-codex': {}, 'deepseek-official': { credentialRef: 'not-valid' } } });
+  await assert.rejects(reader.catalog(), { status: 503 });
+  await write('api-key-without-ref', { catalog, providers: { 'openai-codex': {}, 'deepseek-official': { apiKey: 'secret-without-ref' } } });
   await assert.rejects(reader.catalog(), { status: 503 });
 });
 

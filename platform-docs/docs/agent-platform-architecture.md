@@ -1,6 +1,6 @@
 # Fairy 平台 — 架构与设计
 
-> 仓库组织和发布以[发布手册](release.md)为准。
+> [统一工作区](../../README.md) · [多端演进](client-architecture.md) · [发布手册](release.md)
 >
 > 配套文档 [Fairy 平台需求](agent-platform-requirements.md)
 >
@@ -57,17 +57,17 @@ Chat、Gateway 和设备 Bridge 各自运行。虚线标出可选本地路径和
 
 ### 2.1 仓库
 
-各仓从已部署的 monorepo 源码基线拆出。运行环境、用户数据和生产域名沿用现有身份。
+[Fairy 单仓](../../README.md)统一开发源码；组件保留独立构建、运行身份和回滚边界。以下路径相对仓库根，线上版本仍以生产台账为准。
 
-| 仓库 | 职责 |
+| 目录 | 职责 |
 | --- | --- |
-| [`web-frontend`](https://github.com/fairy-agent-system/web-frontend) | Svelte Portal、Cloudflare Worker、路由、通知，以及共享主题和 Portal–Chat 契约 |
-| [`ios-app`](https://github.com/fairy-agent-system/ios-app) | SwiftUI 壳、WKWebView、Cloudflare Access 登录 |
-| [`chat`](https://github.com/fairy-agent-system/chat) | Chat UI、Host、资源与当前记忆、NAS 环境、文档解析、执行器及 DSH 基础镜像 |
-| [`memory`](https://github.com/fairy-agent-system/memory) | 独立构建的 Python Memory 服务及其 Svelte 管理页 |
-| [`model-management`](https://github.com/fairy-agent-system/model-management) | Fairy 全系统唯一的模型与搜索凭据持有者、Codex OAuth 刷新者与分发者：持有部署时写入的 provider key、Codex 登录、模型分配和搜索顺序，向 Chat、Ambient、Memory 发布只读投影。Model 面板只管理 Model access 与 Search Provider。 |
-| [`dsh-remote-host`](https://github.com/fairy-agent-system/dsh-remote-host) | Mac 和 Windows 设备桥接、DSH 插件及平台安装工具 |
-| `platform-docs`、`.github` | 平台需求、架构与发布说明，以及组织入口 |
+| [`web-frontend`](../../web-frontend) | Svelte Portal、Cloudflare Worker、路由、通知 |
+| [`ios-app`](../../ios-app) | SwiftUI 壳、WKWebView、Cloudflare Access 登录 |
+| [`chat`](../../chat) | Chat UI、Host、资源与记忆来源、NAS 环境、文档解析、执行器及 DSH 基础镜像 |
+| [`memory`](../../memory) | 独立构建的 Python Memory 服务及其 Svelte 管理页 |
+| [`model-management`](../../model-management) | Fairy 全系统唯一的模型与搜索凭据持有者、Codex OAuth 刷新者与分发者：持有部署时写入的 provider key、Codex 登录、模型分配和搜索顺序，向 Chat、Ambient、Memory 发布只读投影。Model 面板只管理 Model access 与 Search Provider。 |
+| [`dsh-remote-host`](../../dsh-remote-host) | Mac 和 Windows 设备桥接、DSH 插件及平台安装工具 |
+| `platform-docs`、`organization` | 平台需求、架构与发布说明，以及组织入口 |
 | `ambient`、`connector` | 独立的助理与触发器服务、外部账号与事件服务。文件和交付继续由 Chat 管理。 |
 
 Ambient 使用 Chat 构建的固定版本 DSH 基础镜像和同一提交的执行客户端。Chat 和 Ambient 各自启动原生 DSH profile，使用独立进程和数据卷。
@@ -86,8 +86,8 @@ Chat 与 Ambient 在每个新轮次和每个模型步前，按全局顺序选择
 
 ### 3.1 共享源码
 
-- [`packages/ui/colors.css`](https://github.com/fairy-agent-system/web-frontend/blob/main/packages/ui/colors.css) 是 Portal、Chat 与独立 Memory 管理页共同使用的 Web 配色。Chat 与 Memory 的构建锁定本仓使用的配色版本。
-- `@agent/contracts/chat` 提供 Portal 与 Chat 共同使用的 `ChatNavigation` 类型。未来的资源引用和任务委派进入共享契约前，应明确调用方和数据边界。
+- [共享 UI](../../packages/ui/README.md) 是 Portal、Chat 和 Memory 的主题来源。构建按各组件的导出清单生成输入。
+- [Portal–Chat 契约](../../packages/contracts/chat.ts) 定义挂载、语言及导航类型；生产者、消费者独立构建，仍需验证混版本行为。
 - Portal 注入导航能力并装载 Chat 构建的浏览器模块。Chat 自己维护会话和渲染，独立运行时使用自己的导航；各服务通过公开 API 访问同伴服务的数据。
 - 共享契约保持低依赖。产品组件通过 Portal 注入的导航完成跨界面交互；各运行时的内部类型、持久化模型和会话控制器由对应产品维护。
 - 规划中的 Ambient 自己管理 Assistant、调度和任务状态。它使用共用 DSH 基础镜像并挂载自己的数据卷；Chat 与 Ambient 可以通过各自的 API 委派任务。

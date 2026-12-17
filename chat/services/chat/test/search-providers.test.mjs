@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { searchProviders, selectSearch } from '../dist/host/search-providers.mjs';
+import { parseSearchPolicy, searchProviders, selectSearch } from '../dist/host/search-providers.mjs';
 
 const hour = 3_600_000;
 const policy = () => ({ order: ['codex', 'deepseek'], cooldownMs: hour, providers: {
@@ -23,6 +23,21 @@ test('selection honors order, availability and the later local or projected dead
   assert.equal(selectSearch(current, { codex: 200 }, 200), 'codex');
   current.order = [];
   assert.equal(selectSearch(current, {}, 200), undefined);
+});
+
+test('the optional search policy accepts a valid value and fails closed otherwise', () => {
+  const current = policy();
+  assert.deepEqual(parseSearchPolicy(current), current);
+  assert.equal(parseSearchPolicy(undefined), undefined);
+  assert.equal(parseSearchPolicy(null), undefined);
+  assert.equal(parseSearchPolicy([]), undefined);
+  assert.equal(parseSearchPolicy({ ...current, cooldownMs: 1000 }), undefined);
+  assert.equal(parseSearchPolicy({ ...current, order: ['codex', 'codex'] }), undefined);
+  assert.equal(parseSearchPolicy({ ...current, order: ['unknown'] }), undefined);
+  assert.equal(parseSearchPolicy({ ...current, providers: { codex: current.providers.codex } }), undefined);
+  assert.equal(parseSearchPolicy({ ...current, providers: { ...current.providers, codex: { available: 'yes', unavailableUntil: null } } }), undefined);
+  assert.equal(parseSearchPolicy({ ...current, providers: { ...current.providers, codex: { available: true, unavailableUntil: -1 } } }), undefined);
+  assert.equal(parseSearchPolicy({ ...current, providers: { ...current.providers, codex: { available: true, unavailableUntil: 1.5 } } }), undefined);
 });
 
 test('an offline mark survives restart, retries unchanged, and a later shared deadline still wins', async t => {

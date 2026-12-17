@@ -1,13 +1,15 @@
 # 本机一键部署
 
-`fairy-stack.sh` 把 Fairy 的全部 Compose 项目跑在同一台 Colima 虚拟机（profile `fairy`）里，并在本机启动 Portal。
+在 Fairy 单仓根目录执行。`fairy-stack.sh` 把全部 Compose 项目跑在同一台 Colima 虚拟机（profile `fairy`）里，并在本机启动 Portal。
+
+**从旧工作区切换时先确认数据卷和设置。** 新目录不会隔离已有虚拟机或数据卷。先用原入口停掉旧栈，再显式选择原状态目录（若单仓就在旧工作区下，可在单仓根执行 `export FAIRY_STACK_HOME="$(cd .. && pwd -P)/.fairy-stack"`）。上一级已有 `.fairy-stack/local.env` 而所选状态目录尚未初始化时，脚本拒绝创建新密钥。不要为旧卷生成新密钥，尤其是 Connector 加密密钥。`FAIRY_STACK_HOME` 不改变开发凭据来源：另行确认单仓根的 `.env` 已按下文配置，脚本不会自动读取或复制上一级 `.env`。
 
 ```sh
 python3 -m pip install -r platform-docs/deploy/requirements.txt  # 首次安装，建议使用虚拟环境
 platform-docs/local-stack/fairy-stack.sh up
 ```
 
-然后打开 <http://localhost:8780>。首次运行会创建虚拟机、构建全部镜像并生成密钥；之后只构建源码有变化的仓库。本机需要 Colima、Docker CLI（含 Compose）、Python 3.9+ 和满足 Model Management 要求的 Node（带 npm）。
+然后打开 <http://localhost:8780>。全新环境首次运行会创建虚拟机、构建全部镜像并生成密钥；之后按组件复用镜像。本机需要 Git、Colima、Docker CLI（含 Compose）、Python 3.9+ 和满足 Model Management 要求的 Node（带 npm）。
 
 ## 命令
 
@@ -43,9 +45,9 @@ platform-docs/local-stack/fairy-stack.sh features --planned --json # 用稳定 I
 
 ## 工作方式
 
-**镜像跟源码走。** 每个镜像的标签是仓库的提交号，有未提交改动时再加上改动内容的摘要。源码变了，下次 `up` 只重建那个仓库，没变的直接复用。Ambient 依赖 Chat 仓库的 `dsh-base`，两者任一变化都会重建它。
+**镜像跟源码走。** `up`、`build` 和 `restart` 构建前从单仓根运行 `node tools/shared.mjs sync`，功能预览不做同步。镜像标签按组件目录里 Git 跟踪及未忽略的新文件的路径、内容和可执行位计算，和单仓提交号无关。Chat 与 Web 还计入根 `packages/ui` 的共享源码和 `packages/contracts/chat.ts`，Memory 只额外计入 `packages/ui/colors.css`。Ambient 的标签同时包含 Chat 摘要，因为它依赖 Chat 的 `dsh-base` 和执行器。
 
-**沿用各仓库的生产 Compose 文件。** 项目名、共享网络、数据卷和健康检查与 NAS 一致。本机差异只在 `compose/*.local.yaml`：
+**沿用各组件的生产 Compose 文件。** 项目名、共享网络、数据卷和健康检查与 NAS 一致。本机差异只在 `compose/*.local.yaml`：
 
 - 运行本机构建的镜像，而不是 NAS 上的发布标签。
 - 关闭 Cloudflare Tunnel（`production-only` profile）。
@@ -56,7 +58,9 @@ platform-docs/local-stack/fairy-stack.sh features --planned --json # 用稳定 I
 
 **共享资源自动创建。** 网络 `fairy-services`、内部网络 `fairy-models`，以及 Model management 写入的卷 `fairy-models_chat`、`fairy-models_ambient` 和 `fairy-models_memory`。
 
-**Portal 在宿主机运行。** 它是 web-frontend 的 Worker，由 `wrangler dev` 以本地模式启动（`wrangler.portal-local.jsonc`），通过回环端口访问各服务。工具会重建 Chat 和 Model 面板的前端包，并把两个本地密钥写进 `web-frontend/.dev.vars`（该仓库已忽略此文件），不出现在进程参数里。日志在 `.fairy-stack/portal.log`。
+**Portal 在宿主机运行。** 它是 web-frontend 的 Worker，由 `wrangler dev` 以本地模式启动（`wrangler.portal-local.jsonc`），通过回环端口访问各服务。`chat`、`model-management`、`model-management/web`、`web-frontend` 分别安装依赖。首次没有依赖戳、锁文件或包清单变化、Node 版本变化或必需模块缺失时，在对应目录重新运行 `npm ci` 并重建 Portal 资源；缺少最终资源也会重建。
+
+`MODEL_ADMIN_TOKEN` 或 `FAIRY_INTEROP_TOKEN` 轮换后运行 `up`，脚本会重启本目录受管的 Portal，原子更新 `web-frontend/.dev.vars`（0600，Git 忽略）。令牌不进命令行、镜像标签或构建戳。遇到未知 PID 或端口占用时，先核对原进程和状态目录；脚本不会按端口杀进程。日志在状态目录的 `portal.log`。
 
 | 地址 | 用途 |
 | --- | --- |
@@ -67,9 +71,9 @@ platform-docs/local-stack/fairy-stack.sh features --planned --json # 用稳定 I
 
 ## 本机配置和密钥
 
-工作区根目录 `.env`（0600）的字段和生产同步命令见[凭据分发](../docs/release.md#凭据分发)。本机只读取开发组和共享 OAuth 客户端。每次启动按 Compose 模板重新生成各项目的私有 env 文件。已有 Portal 进程首次切换到 localhost 回调时用 `restart`，之后换密钥用 `up`。开发端用 `http://localhost:8780` 注册回调，原有 127.0.0.1 入口也可用。
+单仓根目录 `.env`（0600）的字段和生产同步命令见[凭据分发](../docs/release.md#凭据分发)。本机只读取开发组和共享 OAuth 客户端。每次启动按 Compose 模板重新生成各项目的私有 env 文件。已有 Portal 进程首次切换到 localhost 回调时用 `restart`。开发端用 `http://localhost:8780` 注册回调，原有 127.0.0.1 入口也可用。
 
-首次运行生成 `<工作区>/.fairy-stack/local.env`（权限 0600，不进任何仓库），已有文件缺少 `FAIRY_CHAT_CONNECTOR_TOKEN` 时补一个独立随机值供 Chat 与 Connector 共用。可用 `FAIRY_STACK_HOME` 改本机状态目录。
+首次运行默认生成 `<单仓根>/.fairy-stack/local.env`（权限 0600，不进 Git），已有文件缺少 `FAIRY_CHAT_CONNECTOR_TOKEN` 时补一个独立随机值供 Chat 与 Connector 共用。可用 `FAIRY_STACK_HOME` 指定本机状态目录的绝对路径。
 
 - `MODEL_ADMIN_TOKEN`、`FAIRY_INTEROP_TOKEN`、`MEMORY_SERVICE_TOKEN`、`MODEL_SERVICE_TOKEN`：自动生成的随机值。`MODEL_SERVICE_TOKEN` 供 Chat 和 Ambient 向 Model management 上报搜索供应商的冷却。
 - Dream 默认关闭。按[接口说明](../docs/dream-interface.md)在本机私有设置里填写各端独立的 `DREAM_CHAT_TOKEN`、`DREAM_AMBIENT_TOKEN`、`DREAM_CODE_TOKEN`（可只填启用端，不能与旧服务令牌复用）。Dream 的模型来自 Model management 发布给 Memory 的投影：在 Settings → Model 的 Memory 列选择模型，或用 `MODEL_DEFAULT_MEMORY_MODEL` 初始化；`DREAM_API_URL`、`DREAM_MODEL`、`DREAM_API_KEY` 只在没有投影的独立部署里生效。不自动读取桌面凭据，已存在的设置文件不会自动补值。

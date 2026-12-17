@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -17,6 +17,43 @@ async function eventually(condition) {
 
 const source = { threadId: 'chat-thread', branchId: 'chat-branch' };
 const ambient = { module: 'ambient', assistantId: 'work' };
+
+test('a busy branch does not rewrite terminal history and restart resumes only the queued request', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'fairy-queue-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  const request = { requestId: 'waiting', source: { module: 'ambient', assistantId: 'work' },
+    target: { module: 'chat', mode: 'request' }, instruction: 'Summarize' };
+  const attempts = [];
+  const callbacks = { point: () => source, async notice() {}, async deliver(task) {
+    attempts.push(task.requestId);
+    return attempts.length === 1 ? 'queued' : 'completed';
+  } };
+  const env = { FAIRY_INTEROP_TOKEN: 'test' };
+  const seed = createDelegations(path, callbacks, env);
+  const receipt = seed.accept(request);
+  const file = join(path, 'fairy-delegations', 'items.json');
+  const entries = JSON.parse(await readFile(file, 'utf8'));
+  for (let i = 0; i < 10000; i++) {
+    const requestId = 'old-' + i;
+    entries[requestId] = { ...entries.waiting, request: { ...entries.waiting.request, requestId },
+      receipt: { ...receipt, requestId, state: 'completed' } };
+  }
+  const before = JSON.stringify(entries);
+  await writeFile(file, before);
+  const first = createDelegations(path, callbacks, env);
+  const stop = first.start();
+  t.after(stop);
+  await eventually(() => attempts.length > 0);
+  await new Promise(resolve => setImmediate(resolve));
+  stop();
+  assert.equal((await readFile(file, 'utf8')) === before, true, 'busy retry must not checkpoint all history');
+  const resumed = createDelegations(path, callbacks, env);
+  assert.equal(resumed.accept({ ...request, requestId: 'old-7' }).state, 'completed');
+  assert.deepEqual(resumed.accept(request), receipt);
+  t.after(resumed.start());
+  await eventually(() => resumed.get('waiting').state === 'completed');
+  assert.deepEqual(attempts, ['waiting', 'waiting']);
+});
 
 test('Ambient notice is model-free, persists its receipt, and dedupes the same ID', async t => {
   const path = await mkdtemp(join(tmpdir(), 'fairy-chat-inbound-'));

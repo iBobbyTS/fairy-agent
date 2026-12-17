@@ -6,9 +6,9 @@ The Fairy Portal and its Cloudflare Worker share a build and deploy from this re
 | --- | --- |
 | `apps/web/` | Svelte shell, navigation, dashboards, and settings. |
 | `services/gateway/` | Portal assets, Access-protected routing, device proxy, Port Forward, and phone notifications. |
-| `packages/ui/` and `packages/contracts/` | Source for the versioned theme and Portal–Chat contract shared with Chat and Memory. |
+| `packages/ui/` and `packages/contracts/` | Generated build inputs from [shared sources](../packages/). |
 
-Requires Node 24 or later. Run these commands from the repository root.
+From `web-frontend/` in the complete [workspace](../README.md), run:
 
 ```sh
 npm ci
@@ -18,6 +18,8 @@ npm run deploy -- --dry-run
 ```
 
 ## Deploying from main
+
+The settings below describe the existing standalone production connection, not this local monorepo. No automatic cutover: a future connection must use `web-frontend/` as its working directory with access to the full checkout (including `../packages` and `../tools`).
 
 The production `dsh-cloudflare-devices` Worker is connected to `fairy-agent-system/web-frontend` under **Settings → Builds**.
 

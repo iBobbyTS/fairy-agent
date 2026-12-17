@@ -6,7 +6,7 @@ Chat owns conversation APIs, the embedded browser client, scheduled tasks, memor
 - [Build, upload, deploy and roll back on the NAS](services/chat/executor/deploy/README.md)
 - [Shared DSH base image](packages/dsh-runtime/README.md)
 
-Run `npm ci`, `npm run check`, `npm run build` and `npm test` from this checkout with Node 24 or later. The workspace lock includes versioned copies of the Portal navigation contract and UI theme under `packages/`. Updates to those copies follow the matching release in [web-frontend](https://github.com/fairy-agent-system/web-frontend).
+From `chat/`, run `npm ci`, `npm run check`, `npm run build` and `npm test`. The root [workspace](../README.md) owns shared source; `node ../tools/shared.mjs sync chat` prepares the isolated Docker context.
 
 ### Connected accounts
 

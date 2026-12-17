@@ -10,7 +10,9 @@ nas() { ssh "${ssh_args[@]}" "$host" "$@"; }
 
 case "$action" in
   build)
-    [[ $# == 2 && ! -e "$2" && -z "$(git -C "$root" status --porcelain)" ]] ||
+    # Check the whole monorepo, but keep the Docker context component-local.
+    status=$(git -C "$root" status --porcelain)
+    [[ $# == 2 && ! -e "$2" && -z "$status" ]] ||
       { echo 'Build from a clean commit into a new directory.' >&2; exit 64; }
     sha=$(git -C "$root" rev-parse HEAD)
     release="models-${sha:0:12}"

@@ -10,8 +10,11 @@
     "packages/ui"
   ],
   "scripts": {
+    "prebuild": "node ../tools/shared.mjs sync memory",
+    "precheck": "node ../tools/shared.mjs sync memory",
     "check": "npm run check --workspace agent-memory-ui",
     "build": "npm run build --workspace agent-memory-ui",
+    "pretest": "npm run build",
     "test": "cd services/memory && python3 -m unittest discover -s tests"
   }
 }

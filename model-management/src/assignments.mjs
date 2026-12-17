@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { getBuiltinModel } from '@earendil-works/pi-ai/providers/all';
 import { HttpError } from './http-error.mjs';
@@ -38,6 +39,11 @@ function parseAssignments(input, fallbackMemory) {
   if (chat && ambient) return { chat, ambient, memory };
 }
 
+// Both parsed and automatic assignments have a stable field order. Never hash provider credentials.
+export function assignmentRevision(assignments) {
+  return createHash('sha256').update(JSON.stringify(assignments)).digest('hex');
+}
+
 export function openAssignments(path, initial) {
   const memoryUrl = entry => completionsUrl(entry, initial.piProfiles);
   let stored;
@@ -67,40 +73,57 @@ export function openAssignments(path, initial) {
     };
   }
 
+  function persist(next, nextOrder) {
+    const temporary = path + '.new';
+    writeFileSync(temporary, JSON.stringify({ ...next, search: { order: nextOrder } }), { mode: 0o600 });
+    renameSync(temporary, path);
+    stored = next;
+    order = nextOrder;
+  }
+
+  function update(catalog, input, searchProviders, expectedRevision) {
+    const previous = current(catalog);
+    if (expectedRevision !== undefined && expectedRevision !== assignmentRevision(previous)) {
+      throw new HttpError(409, 'Model access changed. Reload settings before editing again.');
+    }
+    const next = parseAssignments(input, previous.memory);
+    if (!next) throw new HttpError(400, 'Choose a default for each app that has models.');
+    const nextOrder = searchProviders === undefined ? order : searchOrder(searchProviders?.order);
+    const memory = new Set(catalog.filter(memoryUrl).map(entry => entry.id));
+    if (next.memory.models.some(id => !memory.has(id))) {
+      throw new HttpError(400, 'Choose an available model for Memory.');
+    }
+    const available = new Set(catalog.map(entry => entry.id));
+    for (const surface of surfaces) {
+      if (next[surface].models.some(id => !available.has(id) && !previous[surface].models.includes(id))) {
+        throw new HttpError(400, 'Select models from the configured providers.');
+      }
+    }
+    if (available.size && !next.chat.models.some(id => available.has(id))) {
+      throw new HttpError(400, 'Keep at least one available model assigned to Chat.');
+    }
+    persist(next, nextOrder);
+  }
+
   return {
     current,
     memoryUrl,
+    update,
     order: () => order,
+    updateOrder({ entries, unavailable }, value) {
+      if (stored) return persist(stored, searchOrder(value));
+      // Older readers require Chat and Ambient in the file. Freeze defaults only from a complete snapshot.
+      if (unavailable.size) {
+        throw new HttpError(400, 'Wait for the model catalogue to recover before the first save.');
+      }
+      update(entries, current(entries), { order: value });
+    },
     select(catalog, surface) {
       const selection = current(catalog)[surface];
       const byId = new Map(catalog.map(entry => [entry.id, entry]));
       const models = selection.models.flatMap(id => byId.has(id) ? [byId.get(id)] : []);
       const defaultModel = models.find(entry => entry.id === selection.defaultModel)?.id ?? models[0]?.id ?? '';
       return { defaultModel, models };
-    },
-    update(catalog, input, searchProviders) {
-      const previous = current(catalog);
-      const next = parseAssignments(input, previous.memory);
-      if (!next) throw new HttpError(400, 'Choose a default for each app that has models.');
-      const nextOrder = searchProviders === undefined ? order : searchOrder(searchProviders?.order);
-      const memory = new Set(catalog.filter(memoryUrl).map(entry => entry.id));
-      if (next.memory.models.some(id => !memory.has(id))) {
-        throw new HttpError(400, 'Choose an available model for Memory.');
-      }
-      const available = new Set(catalog.map(entry => entry.id));
-      for (const surface of surfaces) {
-        if (next[surface].models.some(id => !available.has(id) && !previous[surface].models.includes(id))) {
-          throw new HttpError(400, 'Select models from the configured providers.');
-        }
-      }
-      if (available.size && !next.chat.models.some(id => available.has(id))) {
-        throw new HttpError(400, 'Keep at least one available model assigned to Chat.');
-      }
-      const temporary = path + '.new';
-      writeFileSync(temporary, JSON.stringify({ ...next, search: { order: nextOrder } }), { mode: 0o600 });
-      renameSync(temporary, path);
-      stored = next;
-      order = nextOrder;
     },
   };
 }

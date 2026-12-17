@@ -5,11 +5,10 @@ Gateway’s default test job. It contains the real Bridge transport and the
 generated DSH client and notifications plugins. Refresh it from a reviewed
 revision when updating a device contract.
 
-From the Web checkout, with `revision` set to a reviewed commit in the sibling
-repository:
+From `web-frontend/`, set `revision` to a reviewed monorepo commit:
 
 ```sh
-git -C ../dsh-remote-host archive "$revision" \
+git -C .. archive "$revision:dsh-remote-host" \
   integrations/dsh/mac/bridge.mjs integrations/dsh/mac/port-forward.mjs \
   integrations/dsh/plugin/client.js integrations/dsh/plugin/notifications.js |
   tar -xf - -C tests/fixtures/dsh-remote-host

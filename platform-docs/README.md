@@ -11,7 +11,7 @@ Fairy 是个人使用的 Chat、后台任务及远程 DSH 工作台。
 - [审计范围和稳定要求](docs/audit.md)
 - [本机一键部署](local-stack/README.md)
 
-历史来源为原 monorepo 的 `41dc7e364f4abe3a4a6f2e7f3b5b396e1be956af`。新仓保留各自可追溯的源码历史。多仓的实际部署组合由发布记录固定。
+[统一工作区与源码来源](../README.md) · [多端设计](docs/client-architecture.md)。生产连接与部署组合仍以发布记录为准。
 
 ## 平台功能注册表
 
@@ -19,7 +19,7 @@ Fairy 是个人使用的 Chat、后台任务及远程 DSH 工作台。
 
 ### 环境配置路径
 
-配置目录相对于本仓库，不随运行命令的位置变化。首次使用可复制模板，已有文件不要覆盖：
+配置目录位于单仓的 `platform-docs/config`，不随运行命令的位置变化。首次使用可复制模板，已有文件不要覆盖：
 
 ```sh
 cd platform-docs/config

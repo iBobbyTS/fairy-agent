@@ -4,7 +4,7 @@ Fairy's **Code** and **Port Forward** tabs reach DeepSeek Harness Desktop over t
 
 ## Build the Desktop plugin
 
-Use Node 22 or later and run from this repository.
+Use Node 22 or later and run these commands from `dsh-remote-host/` in a monorepo checkout, or from the root of a standalone release checkout.
 
 ```sh
 npm ci
@@ -38,7 +38,9 @@ For an optional integration check from a Desktop shell after `npm run check:plug
 3. Install the bridge from a trusted checkout of this repository using the existing dashboard host, loopback port and user account. Pass the existing Windows registry directory and task name if customized. The installer reuses the existing bridge key. The existing Tunnel and Port Forward registry stay in use.
 4. Check the local `/bridge/status` response for `state: ready` and the installed `pluginVersion`. For a managed bridge, also check the active commit in `bridge-updates/active.json`; releases built with the rollback support also report it as `commit` in `/bridge/status`. In Fairy, open an existing Code session, confirm live updates connect and open one configured Port Forward service.
 
-An existing managed bridge enrolls the new checkout in a separate `bridge-updates/` directory under the same local registry. Its Git history and `origin` can differ from the old checkout. The old `updates/` directory and release metadata remain available for compatibility with previous installers, but current supervisors do not read them. Managed bridge updates retain the last healthy release and require the new `origin/main` to be reachable from the device's logged-in user without prompts. An unenrolled bridge stays on the locally installed checkout unless the operator opts in.
+Managed updates require a trusted Git checkout with an `origin` and noninteractive read access to `origin/main` as the logged-in device user. **Only enroll from a monorepo on a device authorized for the entire repository and its history.** The private Git cache clones the repository. Each release checks out only `dsh-remote-host/`; changes elsewhere do not restart the bridge, and status reports the actual running commit. If full repository access is not allowed, keep using a separately authorized standalone release source. Do not grant new access just to enable automatic updates.
+
+The installer keeps legacy `updates/` and release metadata untouched. An existing `bridge-updates/repository` stays bound to its enrolled origin and layout: reinstalling from a different source is refused, not an automatic migration. Keep the existing deployment until a separate migration is authorized. Managed updates retain the last healthy release. An unenrolled bridge stays on the locally installed checkout unless the operator opts in.
 
 ### Roll back a managed bridge
 

@@ -11,6 +11,8 @@
     "packages/contracts"
   ],
   "scripts": {
+    "prebuild": "node ../tools/shared.mjs sync chat",
+    "precheck": "node ../tools/shared.mjs sync chat",
     "build": "npm run build --workspace agent-chat",
     "check": "npm run check:host --workspace agent-chat && npm run check:ui --workspace agent-chat",
     "test": "npm test --workspace agent-chat"

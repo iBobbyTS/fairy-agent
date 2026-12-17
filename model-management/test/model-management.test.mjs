@@ -208,6 +208,15 @@ test('native DSH manager authenticates writes, distributes scoped files, and res
   assert.deepEqual(finalAmbient.providers['deepseek-official'], official);
   assert.equal(finalAmbient.providers['opencode-go'].apiKey, keys.OPENCODE_GO_API_KEY);
   assert.deepEqual(await projection(memory), finalMemory);
+  const disabled = JSON.parse((await request('/v1/settings', { method: 'PATCH',
+    body: { searchProviders: { order: [] } } })).output);
+  assert.deepEqual(disabled.assignments, assignments);
+  assert.deepEqual(disabled.searchProviders.order, []);
+  assert.deepEqual(disabled.searchProviders.items.map(item => item.id), ['deepseek']);
+  assert.deepEqual((await projection(chat)).search.order, []);
+  assert.deepEqual((await projection(ambient)).search.order, []);
+  assert.deepEqual(await projection(memory), finalMemory);
+  await request('/v1/settings', { method: 'PATCH', body: { searchProviders: { order } } });
   assert.equal((await stat(join(home, 'search-provider-state.json'))).mode & 0o777, 0o600);
   for (const secret of secrets) assert.equal(run.logs().includes(secret), false, 'logs exposed a key');
   await run.stop();
@@ -226,6 +235,120 @@ test('native DSH manager authenticates writes, distributes scoped files, and res
   await waitForLaunch();
   assert.equal((await projection(memory)).apiKey, replacement);
   for (const secret of secrets) assert.equal(run.logs().includes(secret), false, 'logs exposed a key');
+});
+
+test('order-only PATCH preserves the latest permissions and projections through a Memory catalogue outage', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'fairy-search-order-'));
+  const directories = { chat: join(root, 'chat'), ambient: join(root, 'ambient'), memory: join(root, 'memory') };
+  await Promise.all(Object.values(directories).map(dir => mkdir(dir)));
+  const path = join(root, 'model-assignments.json');
+  const failing = new Set();
+  const ctx = providerContext({ alpha: ['one'], 'deepseek-official': ['two'] }, failing);
+  const providers = createModelProviders(ctx);
+  const assignments = openAssignments(path, { provider: 'alpha' });
+  const publish = projectionWriter({ providers, assignments, directories });
+  let broken = false;
+  const { server, initialize } = modelServer({ providers, assignments, adminToken, serviceToken,
+    searchState: openSearchState(join(root, 'search.json')), reportError() {},
+    publish: async (...args) => {
+      if (broken) throw Error('publication failed');
+      await publish(...args);
+    },
+  });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+  await initialize();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  async function settings(body, status = 200, token = adminToken) {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/settings`, {
+      method: body ? 'PATCH' : 'GET', headers: { 'content-type': 'application/json',
+        ...(token && { authorization: 'Bearer ' + token }) }, body: JSON.stringify(body),
+    });
+    const result = await response.json();
+    assert.equal(response.status, status, JSON.stringify(result));
+    return result;
+  }
+  const projection = async name => JSON.parse(await readFile(join(directories[name], 'models.json'), 'utf8'));
+  const order = (...order) => ({ searchProviders: { order } });
+  const stale = await settings();
+  const latest = { chat: selection('deepseek-official:two'), ambient: selection('alpha:one'), memory: selection('deepseek-official:two') };
+  const saved = await settings({ assignments: latest, assignmentRevision: stale.assignmentRevision });
+  assert.equal(typeof saved.assignmentRevision, 'string');
+  assert.notEqual(saved.assignmentRevision, stale.assignmentRevision);
+  const memory = await projection('memory');
+  assert.equal(memory.model, 'two');
+  await settings({ assignments: stale.assignments, assignmentRevision: stale.assignmentRevision, ...order() }, 409);
+  failing.add('deepseek-official');
+  providers.invalidate();
+  await settings(order(), 403, null);
+  await settings(order(), 403, serviceToken);
+  for (const invalid of [{}, { searchProviders: {} }, { searchProviders: { order: null } }, order('unknown'),
+    { searchProviders: { order: [], items: [] } }, { ...order(), assignments: null }, { ...order(), assignments: {} },
+    { ...order(), memory: empty }, { ...order(), retryPublish: true }, { ...order(), assignments: latest },
+    { ...order(), assignments: { ...latest, memory: empty } },
+    { ...order(), assignments: { ...stale.assignments, memory: selection('alpha:one') } },
+  ]) await settings(invalid, 400);
+  assert.deepEqual((await settings()).searchProviders.order, saved.searchProviders.order);
+  const subset = await settings(order('codex', 'codex'));
+  assert.deepEqual(subset.searchProviders.order, ['codex']);
+  assert.deepEqual(subset.assignments, latest);
+  assert.equal(subset.assignmentRevision, saved.assignmentRevision);
+  assert.deepEqual(subset.catalog.map(item => item.id), ['alpha:one']);
+  assert.deepEqual((await projection('chat')).search.order, ['codex']);
+  broken = true;
+  await settings(order(), 500);
+  const pending = await settings();
+  assert.equal(pending.applied, false);
+  assert.deepEqual(pending.searchProviders.order, []);
+  assert.deepEqual((await projection('ambient')).search.order, ['codex']);
+  broken = false;
+  const retried = await settings({ retryPublish: true });
+  assert.equal(retried.applied, true);
+  assert.deepEqual(retried.assignments, latest);
+  for (const app of ['chat', 'ambient']) {
+    const { catalog, search } = await projection(app);
+    assert.deepEqual(search.order, []);
+    assert.equal(catalog.defaultModel, latest[app].defaultModel);
+  }
+  assert.deepEqual(await projection('memory'), memory);
+  const reopened = openAssignments(path, {});
+  assert.deepEqual(reopened.order(), []);
+  assert.deepEqual(reopened.current([]), latest);
+  failing.clear();
+  providers.invalidate();
+  const recovered = await settings({ assignments: stale.assignments, assignmentRevision: saved.assignmentRevision });
+  assert.deepEqual(recovered.assignments, stale.assignments);
+  assert.deepEqual(recovered.searchProviders.order, []);
+});
+
+test('first order save needs a complete catalogue and keeps both old assignment formats readable', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'fairy-search-defaults-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const initial = { provider: 'deepseek-official', memoryModel: 'flash' };
+  const catalog = [{ id: 'deepseek-official:flash', provider: initial.provider, model: 'flash' }];
+  const expected = selection(catalog[0].id);
+  const legacy = { chat: selection('previous'), ambient: empty };
+  const partial = { entries: [], unavailable: new Set([initial.provider]) };
+  for (const stored of [undefined, legacy]) {
+    const path = join(root, stored ? 'legacy.json' : 'new.json');
+    if (stored) await writeFile(path, JSON.stringify(stored));
+    const settings = openAssignments(path, initial);
+    if (!stored) {
+      assert.throws(() => settings.updateOrder(partial, []), /before the first save/);
+      await assert.rejects(stat(path), { code: 'ENOENT' });
+    }
+    settings.updateOrder(stored ? partial : { entries: catalog, unavailable: new Set() }, []);
+    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {
+      ...(stored ?? { chat: expected, ambient: empty, memory: expected }), search: { order: [] },
+    });
+    const reopened = openAssignments(path, initial);
+    assert.deepEqual(reopened.order(), []);
+    assert.deepEqual(reopened.current(catalog), { chat: stored?.chat ?? expected, ambient: empty, memory: expected });
+  }
 });
 
 test('legacy assignments migrate a matching Memory model once and reject unsupported protocols', async t => {

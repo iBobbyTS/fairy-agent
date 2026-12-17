@@ -23,6 +23,16 @@ const messages = {
   noModels: {en: 'No models are available.', 'zh-CN': '没有可用模型。'},
   selectForChat: {en: 'Select at least one available model for Chat.', 'zh-CN': '请为聊天选择至少一个可用模型。'},
   saveAccess: {en: 'Save model access', 'zh-CN': '保存模型权限'},
+  saveBoth: {en: 'Save access and search order', 'zh-CN': '保存模型权限和搜索顺序'},
+  saveOrder: {en: 'Save search order', 'zh-CN': '保存搜索顺序'},
+  orderSaved: {en: 'Search order saved.', 'zh-CN': '已保存搜索顺序。'},
+  orderFailed: {en: 'Could not save search order.', 'zh-CN': '无法保存搜索顺序。'},
+  reload: {en: 'Discard changes and reload', 'zh-CN': '放弃更改并重新加载'},
+  remove: {en: 'Remove', 'zh-CN': '移除'},
+  removeSearch: {en: 'Remove {name} from search order', 'zh-CN': '从搜索顺序移除 {name}'},
+  addSearch: {en: 'Add {name}', 'zh-CN': '加入 {name}'},
+  notInOrder: {en: 'Not in the search order', 'zh-CN': '未加入搜索顺序'},
+  noSearchSelected: {en: 'No configured providers are in the search order.', 'zh-CN': '搜索顺序中没有已配置的供应商。'},
   searchProvider: {en: 'Search Provider', 'zh-CN': '搜索供应商'},
   searchProviderHint: {en: 'Drag a row to reorder, or focus it and use the up and down arrows.', 'zh-CN': '拖动标题行排序，聚焦后用上下箭头。'},
   noSearchProviders: {
@@ -38,6 +48,8 @@ const messages = {
 } as const;
 
 const detailTranslations: Readonly<Record<string, string>> = {
+  'Wait for the model catalogue to recover before the first save.': '请等待模型目录恢复后再首次保存。',
+  'Model access changed. Reload settings before editing again.': '模型权限已更改。请重新加载设置后再编辑。',
   'Choose a default for each app that has models.': '请为每个已分配模型的功能选择一个默认模型。',
   'Select models from the configured providers.': '请从已配置的供应商中选择模型。',
   'Keep at least one available model assigned to Chat.': '请为聊天保留至少一个可用模型。',

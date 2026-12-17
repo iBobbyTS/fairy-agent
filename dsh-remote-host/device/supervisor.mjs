@@ -67,17 +67,32 @@ let rejected;
 let stopping = false;
 const children = new Set();
 
-async function checkout(commit) {
+async function releaseTree(commit) {
   if (!sha.test(commit)) throw Error('Invalid release commit');
+  if (!component) return commit;
+  const tree = await git('ls-tree', '-d', commit, '--', component);
+  if (!tree) throw Error('Missing bridge component in release');
+  return tree;
+}
+async function checkout(commit) {
   const root = join(releases, commit);
   // Detached releases keep long-lived connections and lazy imports on their own commit.
   if (!(await readFile(join(root, '.git'), 'utf8').catch(error => {
     if (error.code !== 'ENOENT') throw error;
     return null;
-  }))) await git('worktree', 'add', '--detach', root, commit);
-  return root;
+  }))) {
+    await git('worktree', 'add', '--detach', ...(component ? ['--no-checkout'] : []), root, commit);
+  }
+  // A worktree's .git exists even if the separate component checkout was interrupted.
+  const marker = join(root, '.bridge-checkout.json');
+  if (component && (await read(marker))?.commit !== commit) {
+    await git('-C', root, 'checkout', commit, '--', component);
+    await save(marker, {commit});
+  }
+  return join(root, component);
 }
-async function start(commit) {
+async function start(commit, tree) {
+  tree ??= await releaseTree(commit);
   const root = await checkout(commit);
   const child = fork(join(root, 'mac', 'bridge.mjs'), [], {
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
@@ -89,7 +104,7 @@ async function start(commit) {
       ...(config.appPath && {DSH_APP_PATH: config.appPath}),
       ...(config.processPattern && {DSH_PROCESS_PATTERN: config.processPattern}) }
   });
-  const backend = {child, commit, sockets: new Set(), port: 0, stopped: false};
+  const backend = {child, commit, tree, sockets: new Set(), port: 0, stopped: false};
   children.add(backend);
   const exited = new Promise(resolveExit => {
     child.once('error', resolveExit);
@@ -167,6 +182,8 @@ async function publish({clearPrevious = false} = {}) {
 }
 
 const seed = await git('rev-parse', 'HEAD');
+// Bind the layout to the enrolled seed, never to a candidate or dashboard input.
+const component = await git('ls-tree', '-d', seed, '--', 'dsh-remote-host') ? 'dsh-remote-host' : '';
 const startup = pin ? [pin.commit] : [persisted?.commit, persisted?.previous, seed];
 for (const commit of new Set(startup)) {
   if (!commit) continue;
@@ -217,11 +234,18 @@ while (!stopping) {
     await publish();
     await git('fetch', '--no-tags', '--no-recurse-submodules', 'origin', 'refs/heads/main:refs/remotes/origin/main');
     const commit = await git('rev-parse', 'refs/remotes/origin/main');
-    if (commit !== active.commit && commit !== rejected) {
+    if (commit !== active.commit && commit !== rejected && commit !== active.unchanged) {
       await git('merge-base', '--is-ancestor', active.commit, commit);
+      const tree = await releaseTree(commit);
+      if (tree === active.tree) {
+        // Keep reporting the actual running commit, not an unrelated monorepo change.
+        active.unchanged = commit;
+        await delay(interval);
+        continue;
+      }
       let candidate;
       try {
-        candidate = await start(commit);
+        candidate = await start(commit, tree);
         if (candidate.stopped) throw Error('Bridge candidate stopped before promotion');
       } catch (error) {
         rejected = commit;

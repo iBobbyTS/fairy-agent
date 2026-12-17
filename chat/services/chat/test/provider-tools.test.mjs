@@ -10,10 +10,11 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import Tools, { defineTool, ToolArgsError, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools';
 import * as native from '@deepseek-ai/dsh-tool-registry-native';
-import { access, mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { providerTools, registerProviderTools } from '../dist/host/provider-tools.mjs';
+import { readModelProjection } from '../dist/host/model-projection.mjs';
 import { searchProviders } from '../dist/host/search-providers.mjs';
 import { project } from '../dist/host/projection.mjs';
 
@@ -116,6 +117,47 @@ test('a token replaced during a tool call changes the next step and failure hint
   const codex = ['imagegen', 'web_run'];
   assert.deepEqual(requests.map(req => req.tools), [deepseek, codex, deepseek, codex]);
   assert.ok(requests[3].messages.some(message => message.content.some(block => block.text?.endsWith('Try again with web_run'))));
+});
+
+test('an invalid projected search policy exposes no search tools and does not reuse an earlier policy', async t => {
+  const { ctx, home } = await fixture(t);
+  ctx.provide('openAICodex', { authStatus: async () => ({ authenticated: true }) });
+  for (const name of ['web_run', 'web_search', 'web_fetch']) ctx.tools.register(defineTool({
+    name, description: name, parameters: {},
+    output: { schema: { type: 'json' }, render: () => [] },
+    async execute() { return []; },
+  }));
+  const model = { id: 'text-only', provider: 'synthetic', model: 'text-only', efforts: [], defaultEffort: null };
+  const catalog = { defaultModel: model.id, models: [model] };
+  const providers = { synthetic: {} };
+  const policy = { order: ['codex', 'deepseek'], cooldownMs: 3_600_000, providers: {
+    codex: { available: true, unavailableUntil: null }, deepseek: { available: true, unavailableUntil: null },
+  } };
+  const path = join(home, 'models.json');
+  const write = (revision, search) => writeFile(path, JSON.stringify({ revision, catalog, providers, search }), { mode: 0o600 });
+  await write('valid', policy);
+  const reader = readModelProjection({
+    llm: { listProviders: () => [{ id: 'synthetic' }] },
+    get: () => undefined,
+  }, () => {}, path);
+  assert.deepEqual(await reader.catalog(), catalog);
+  const projected = registerProviderTools(ctx, searchProviders(home, { url: '' }), undefined, () => reader.search());
+  const { agent } = await ctx.agents.create({
+    sessionId: 'projected-search-policy', agentOptions: { provider: 'synthetic', model: 'text-only' },
+    setup(agentCtx) { projected.setup(agentCtx, ['web_run', 'web_search', 'web_fetch']); },
+  });
+  const visible = () => ctx.tools.getAll(agent).map(tool => tool.name).sort();
+  await projected.begin(agent);
+  assert.deepEqual(visible(), ['web_run']);
+  await write('unknown-provider', { ...policy, order: ['codex', 'unknown'] });
+  assert.deepEqual(await reader.catalog(), catalog);
+  assert.equal(reader.search(), undefined);
+  await projected.begin(agent);
+  assert.deepEqual(visible(), []);
+  await write('reordered', { ...policy, order: ['deepseek'] });
+  assert.deepEqual(reader.search(), { ...policy, order: ['deepseek'] });
+  await projected.begin(agent);
+  assert.deepEqual(visible(), ['web_fetch', 'web_search']);
 });
 
 test('DSH switches providers within one turn, keeps imagegen independent and projects only the delivery', async t => {

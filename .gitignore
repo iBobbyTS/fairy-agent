@@ -1,0 +1,20 @@
+.DS_Store
+node_modules/
+.env
+.env.*
+!.env.example
+.fairy-stack/
+.dev.vars
+__pycache__/
+*.pyc
+
+# Generated from root packages by tools/shared.mjs.
+/chat/packages/ui/*.svelte
+/chat/packages/ui/*.css
+/chat/packages/ui/*.ts
+/chat/packages/contracts/chat.ts
+/web-frontend/packages/ui/*.svelte
+/web-frontend/packages/ui/*.css
+/web-frontend/packages/ui/*.ts
+/web-frontend/packages/contracts/chat.ts
+/memory/packages/ui/colors.css

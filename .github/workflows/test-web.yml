@@ -3,8 +3,18 @@ name: Test Fairy Web
 on:
   push:
     branches: [main]
+    paths:
+      - web-frontend/**
+      - packages/**
+      - tools/shared.mjs
+      - .github/workflows/test-web.yml
   pull_request:
     branches: [main]
+    paths:
+      - web-frontend/**
+      - packages/**
+      - tools/shared.mjs
+      - .github/workflows/test-web.yml
   workflow_dispatch:
 
 permissions:
@@ -13,13 +23,19 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web-frontend
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
-          node-version-file: .node-version
+          node-version-file: web-frontend/.node-version
           cache: npm
+          cache-dependency-path: web-frontend/package-lock.json
+      - run: node tools/shared.mjs sync web-frontend
+        working-directory: .
       - run: npm ci
       - run: npm run check:worker
       - run: npm run test:build

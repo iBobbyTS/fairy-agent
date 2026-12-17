@@ -200,7 +200,9 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       : ['completed', 'failed', 'skipped', 'cancelled'].includes(status) ? { finishedAt: iso(now()) } : {}), ...extra });
   }
   function hasPending(ruleId) {
-    return ['queued', 'running'].some(state => store.byStatus('run', state).some(run => run.ruleId === ruleId));
+    // A Chat handoff can still be queued or tracking after its run row was settled; wait for both.
+    return ['queued', 'running'].some(state => store.byStatus('run', state).some(run => run.ruleId === ruleId)) ||
+      ['queued', 'tracking'].some(state => store.byStatus('outbox', state).some(entry => entry.schedule === ruleId));
   }
   function listSources() {
     return connector('/internal/v1/sources').then(result => result.sources);
@@ -309,6 +311,16 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
   function schedule(ruleId) {
     const saved = store.get('rule', id(ruleId, 'scheduled task'));
     if (!saved || saved.type !== 'schedule') throw new HttpError(404, 'Scheduled task not found.');
+    return saved;
+  }
+  // Every scheduled task removal goes through this owning Assistant lookup and pending-run/delivery guard.
+  // Connector triggers keep their existing semantics: removing one leaves any pending run to notice the absent rule.
+  function removeTrigger(owner, ruleId) {
+    const saved = rule(owner, ruleId);
+    if (saved.type === 'schedule' && hasPending(saved.id)) {
+      throw new HttpError(409, 'Wait for the current run of this task to finish.');
+    }
+    store.remove('rule', saved.id);
     return saved;
   }
   // What the model reads about one scheduled task. A rule made before targets existed runs in its Assistant.
@@ -729,9 +741,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
         editSchedule: (ruleId, value) => showSchedule(
           saveSchedule(schedule(ruleId).assistantId, value, schedule(ruleId), run.assistantId), 'edited'),
         deleteSchedule(ruleId) {
-          const saved = schedule(ruleId);
-          if (hasPending(saved.id)) throw new HttpError(409, 'Wait for the current run of this task to finish.');
-          store.remove('rule', saved.id);
+          const saved = removeTrigger(schedule(ruleId).assistantId, ruleId);
           return showSchedule(saved, 'deleted');
         },
         // The model asks and keeps working. The answer arrives later as a new user message, in this run or in a new one.
@@ -932,7 +942,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     rules(owner) { assistant(owner); return store.list('rule', owner, 1000).reverse(); },
     createRule: (owner, value) => saveRule(owner, value),
     editRule: (owner, ruleId, value) => saveRule(owner, value, rule(owner, ruleId)),
-    removeRule(owner, ruleId) { rule(owner, ruleId); store.remove('rule', ruleId); },
+    removeRule(owner, ruleId) { removeTrigger(owner, ruleId); },
     runs(owner, ruleId) {
       rule(owner, ruleId);
       // The local attachment references and previews of an answer belong to the model run, not to this history.
@@ -945,9 +955,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     createSchedule: (owner, value) => scheduleView(saveSchedule(owner, value)),
     editSchedule: (ruleId, value) => scheduleView(saveSchedule(schedule(ruleId).assistantId, value, schedule(ruleId))),
     deleteSchedule(ruleId) {
-      const saved = schedule(ruleId);
-      if (hasPending(saved.id)) throw new HttpError(409, 'Wait for the current run of this task to finish.');
-      store.remove('rule', saved.id);
+      removeTrigger(schedule(ruleId).assistantId, ruleId);
     },
     deliveries(owner) {
       assistant(owner);

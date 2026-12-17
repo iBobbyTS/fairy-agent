@@ -34,6 +34,18 @@ function fixture(driver, events = [], peers = { code() {}, chat() {} },
   return { service, store, calls, advance(ms) { current += ms; }, async close() { await service.stop(); store.close(); } };
 }
 
+// Call the real HTTP handler with a request stream and response sink, including its auth and error mapping.
+function httpCall(service, token = 'fairy-test-token-0123456789abcdef') {
+  const handler = createHttpHandler(service, { token, logger: { warn() {} } });
+  return async (method, url, body) => {
+    const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
+    Object.assign(req, { method, url, headers: { authorization: 'Bearer ' + token } });
+    const res = { statusCode: 200, setHeader() {}, end(value) { this.body = value; } };
+    await handler(req, res);
+    return [res.statusCode, JSON.parse(res.body)];
+  };
+}
+
 // A small in-memory attachment store with the surface of ctx.attachments that Ambient uses, for the service tests.
 function attachmentStore(limits = {}) {
   let serial = 0;
@@ -2145,4 +2157,208 @@ test('artifact_read passes located reads with imageModel and saves inline PNG lo
     } });
   assert.deepEqual(plainFields, [{ id: 'file-1', ocr: true, imageModel: false }]);
   assert.equal(plainStore.images.length, 0);
+});
+
+test('scheduled task deletion shares its owner and pending delivery guard across settings and restart', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'ambient-schedule-delete-'));
+  let store = createStore(folder + '/ambient.sqlite');
+  let current = timeStart;
+  let peerState = 'queued';
+  const chat = async (path, body) => {
+    const requestId = body ? body.requestId : path.split('/').at(-1);
+    return { requestId, state: peerState };
+  };
+  const create = () => createAmbient({ store, driver: { async run() { return 'Done'; } },
+    connector: async () => ({ sources: [] }), peers: { chat, code() {} }, now: () => current, logger: { warn() {} } });
+  let service = create();
+  t.after(async () => {
+    await service?.stop();
+    try { store.close(); } catch {}
+    rmSync(folder, { recursive: true, force: true });
+  });
+  const owner = service.createAssistant({ name: 'Owner' });
+  const other = service.createAssistant({ name: 'Other' });
+  const cadence = { unit: 'day', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC' };
+  const rule = service.createSchedule(owner.id, { name: 'Briefing', task: 'Summarize the release',
+    schedule: cadence, target: { module: 'chat', thread_id: 'thread-1' } });
+  const run = service.manualRun(owner.id, rule.id);
+  let call = httpCall(service);
+  const path = '/api/ambient/assistants/' + owner.id + '/rules/' + rule.id;
+  const otherPath = '/api/ambient/assistants/' + other.id + '/rules/' + rule.id;
+  const wait = 'Wait for the current run of this task to finish.';
+  assert.equal(store.get('outbox', run.requestId).status, 'queued');
+  assert.deepEqual(await call('DELETE', path), [409, { error: wait }]);
+  assert.throws(() => service.deleteSchedule(rule.id), { status: 409, message: wait });
+  assert.throws(() => service.removeRule(owner.id, rule.id), { status: 409, message: wait });
+  assert.deepEqual(await call('DELETE', otherPath), [404, { error: 'Trigger not found.' }]);
+  assert.throws(() => service.removeRule(other.id, rule.id), { status: 404 });
+  assert.equal(service.runs(owner.id, rule.id)[0].status, 'running');
+  assert.deepEqual(service.rules(owner.id).map(item => item.id), [rule.id]);
+  await service.tick();
+  for (let i = 0; i < 20 && store.get('outbox', run.requestId).status !== 'tracking'; i++) await setImmediate();
+  assert.equal(store.get('outbox', run.requestId).status, 'tracking');
+  assert.deepEqual(await call('DELETE', path), [409, { error: wait }]);
+  assert.throws(() => service.deleteSchedule(rule.id), { status: 409 });
+  assert.equal(service.runs(owner.id, rule.id)[0].status, 'running');
+  await service.stop();
+  store.close();
+  store = createStore(folder + '/ambient.sqlite');
+  service = create();
+  call = httpCall(service);
+  service.start();
+  await setImmediate();
+  assert.equal(store.get('outbox', run.requestId).status, 'tracking');
+  assert.equal(store.get('run', run.id).status, 'running');
+  assert.deepEqual(await call('DELETE', path), [409, { error: wait }]);
+  assert.throws(() => service.deleteSchedule(rule.id), { status: 409 });
+  assert.equal(service.runs(owner.id, rule.id)[0].status, 'running');
+  peerState = 'completed';
+  current += 11_000;
+  await service.tick();
+  for (let i = 0; i < 20 && store.get('run', run.id).status !== 'completed'; i++) await setImmediate();
+  assert.equal(store.get('outbox', run.requestId).status, 'completed');
+  assert.equal(store.get('run', run.id).status, 'completed');
+  assert.equal(service.runs(owner.id, rule.id)[0].status, 'completed');
+  assert.deepEqual(await call('DELETE', otherPath), [404, { error: 'Trigger not found.' }]);
+  assert.deepEqual(await call('DELETE', path), [200, { ok: true }]);
+  assert.throws(() => service.schedule(rule.id), { status: 404 });
+  assert.equal(service.schedules().some(item => item.id === rule.id), false);
+  const second = service.createSchedule(owner.id, { name: 'Second', task: 'Check the queue',
+    schedule: cadence, target: { module: 'chat', thread_id: 'thread-2' } });
+  const secondRun = service.manualRun(owner.id, second.id);
+  assert.throws(() => service.deleteSchedule(second.id), { status: 409 });
+  await service.tick();
+  for (let i = 0; i < 20 && store.get('run', secondRun.id).status !== 'completed'; i++) await setImmediate();
+  assert.equal(store.get('run', secondRun.id).status, 'completed');
+  service.deleteSchedule(second.id);
+  assert.throws(() => service.schedule(second.id), { status: 404 });
+});
+
+test('a queued or tracking Chat handoff keeps its scheduled task guarded after its run is terminal', async t => {
+  let peerState = 'queued';
+  const chat = async (path, body) => {
+    const requestId = body ? body.requestId : path.split('/').at(-1);
+    return { requestId, state: peerState };
+  };
+  const f = fixture({ async run() { return 'Done'; } }, [], { chat });
+  t.after(() => f.close());
+  const owner = f.service.createAssistant({ name: 'Owner' });
+  const cadence = { unit: 'day', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC' };
+  const rule = f.service.createSchedule(owner.id, { name: 'Briefing', task: 'Summarize the release',
+    schedule: cadence, target: { module: 'chat', thread_id: 'thread-1' } });
+  const run = f.service.manualRun(owner.id, rule.id);
+  // A persisted run can already be terminal while the Chat handoff that belongs to it is still pending.
+  f.store.put('run', { ...f.store.get('run', run.id), status: 'completed' }, owner.id);
+  const call = httpCall(f.service);
+  const path = '/api/ambient/assistants/' + owner.id + '/rules/' + rule.id;
+  const wait = 'Wait for the current run of this task to finish.';
+  assert.equal(f.store.get('outbox', run.requestId).status, 'queued');
+  assert.deepEqual(await call('DELETE', path), [409, { error: wait }]);
+  assert.throws(() => f.service.deleteSchedule(rule.id), { status: 409, message: wait });
+  await f.service.tick();
+  for (let i = 0; i < 20 && f.store.get('outbox', run.requestId).status !== 'tracking'; i++) await setImmediate();
+  assert.equal(f.store.get('outbox', run.requestId).status, 'tracking');
+  assert.deepEqual(await call('DELETE', path), [409, { error: wait }]);
+  assert.throws(() => f.service.deleteSchedule(rule.id), { status: 409, message: wait });
+  peerState = 'completed';
+  f.advance(11_000);
+  await f.service.tick();
+  for (let i = 0; i < 20 && f.store.get('outbox', run.requestId).status !== 'completed'; i++) await setImmediate();
+  assert.equal(f.store.get('outbox', run.requestId).status, 'completed');
+  assert.deepEqual(await call('DELETE', path), [200, { ok: true }]);
+  assert.throws(() => f.service.schedule(rule.id), { status: 404 });
+});
+
+test('the scheduled task tool keeps cross-owner task management under the pending delivery guard', async t => {
+  testModel(t);
+  let peerState = 'queued';
+  const chat = async (path, body) => {
+    const requestId = body ? body.requestId : path.split('/').at(-1);
+    return { requestId, state: peerState };
+  };
+  let ruleId;
+  let stage = 0;
+  const attempts = [];
+  const harness = artifactDriver(async () => {
+    const tool = harness.registered.find(item => item.name === 'delete_scheduled_task');
+    const attempt = { stage };
+    try {
+      const result = await tool.execute({ task_id: ruleId }, { agent: harness.agent, signal: new AbortController().signal });
+      attempt.value = JSON.parse(result);
+    } catch (error) {
+      attempt.status = error.status;
+      attempt.message = error.message;
+    }
+    attempts.push(attempt);
+  });
+  const f = fixture(harness.driver, [], { chat });
+  t.after(async () => { await f.close(); await harness.driver.close(); });
+  const owner = f.service.createAssistant({ name: 'Owner' });
+  const other = f.service.createAssistant({ name: 'Other' });
+  const cadence = { unit: 'day', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC' };
+  const rule = f.service.createSchedule(owner.id, { name: 'Briefing', task: 'Summarize the release',
+    schedule: cadence, target: { module: 'chat', thread_id: 'thread-1' } });
+  ruleId = rule.id;
+  const run = f.service.manualRun(owner.id, rule.id);
+  const say = async text => {
+    const before = f.store.list('run', other.id).length;
+    const seen = attempts.length;
+    f.service.enqueueUser(other.id, { text });
+    for (let i = 0; i < 100 && (attempts.length === seen || f.store.list('run', other.id).length === before ||
+      f.store.list('run', other.id)[0]?.status !== 'completed'); i++) await setImmediate();
+    assert.equal(attempts.length, seen + 1, 'the conversation reached the delete tool');
+    assert.notEqual(f.store.list('run', other.id).length, before, 'the conversation run completed');
+    await setImmediate();
+  };
+  await say('Delete the task');
+  assert.deepEqual(attempts[0], { stage: 0, status: 409, message: 'Wait for the current run of this task to finish.' });
+  assert.equal(f.service.runs(owner.id, rule.id)[0].status, 'running');
+  assert.equal(f.service.schedule(rule.id).id, rule.id);
+  // A terminal run row still leaves its queued Chat handoff under the pending delivery guard.
+  f.store.put('run', { ...f.store.get('run', run.id), status: 'completed' }, owner.id);
+  await f.service.tick();
+  for (let i = 0; i < 20 && f.store.get('outbox', run.requestId).status !== 'tracking'; i++) await setImmediate();
+  assert.equal(f.store.get('outbox', run.requestId).status, 'tracking');
+  stage = 1;
+  await say('Delete the task while tracking');
+  assert.deepEqual(attempts[1], { stage: 1, status: 409, message: 'Wait for the current run of this task to finish.' });
+  peerState = 'completed';
+  f.advance(11_000);
+  await f.service.tick();
+  for (let i = 0; i < 20 && f.store.get('outbox', run.requestId).status !== 'completed'; i++) await setImmediate();
+  assert.equal(f.store.get('outbox', run.requestId).status, 'completed');
+  stage = 2;
+  await say('Delete the finished task');
+  assert.equal(attempts[2].stage, 2);
+  assert.equal(attempts[2].status, undefined);
+  assert.equal(attempts[2].value.id, rule.id);
+  assert.throws(() => f.service.schedule(rule.id), { status: 404 });
+  const card = f.service.messages(other.id).find(message => message.schedule?.id === rule.id);
+  assert.equal(card.schedule.action, 'deleted');
+  assert.equal(card.schedule.name, 'Briefing');
+});
+
+test('removing a connector trigger keeps working while its connector run is pending', async t => {
+  let release;
+  let markStarted;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  const f = fixture({
+    async classify() { return { decision: 'must' }; },
+    async run() { markStarted(); await new Promise(resolve => { release = resolve; }); return 'Done'; },
+  }, [{ cursor: 1, id: 'mail-1', sourceId: 'outlook-main:mail', occurredAt: '2026-12-02T09:01Z' }]);
+  t.after(async () => { release?.(); await f.close(); });
+  const owner = f.service.createAssistant({ name: 'Work' });
+  const rule = await f.service.createRule(owner.id, { type: 'connector', sourceId: 'outlook-main:mail',
+    mustWhen: 'Any mail', mustTask: 'Read it' });
+  f.advance(120_000);
+  await f.service.tick();
+  await started;
+  const running = f.service.runs(owner.id, rule.id)[0];
+  assert.equal(running.status, 'running');
+  const call = httpCall(f.service);
+  assert.deepEqual(await call('DELETE', '/api/ambient/assistants/' + owner.id + '/rules/' + rule.id), [200, { ok: true }]);
+  assert.equal(f.service.rules(owner.id).some(item => item.id === rule.id), false);
+  release();
+  for (let i = 0; i < 20 && f.store.get('run', running.id).status !== 'completed'; i++) await setImmediate();
+  assert.equal(f.store.get('run', running.id).status, 'completed');
 });

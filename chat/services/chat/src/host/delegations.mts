@@ -102,12 +102,23 @@ export function createDelegations(home: string, callbacks: {
   let entries = data.read('items') ?? {};
   let active = false;
   const inboundJobs = new Set<string>();
+  // Index only work still owed. Terminal receipts stay in the durable map for replay.
+  const pending = new Map<string, Entry>();
+  function index(entry: Entry) {
+    if (entry.direction === 'in' ? entry.receipt.state === 'queued' : !entry.notified) {
+      pending.set(entry.request.requestId, entry);
+    } else {
+      pending.delete(entry.request.requestId);
+    }
+  }
   const commit = (entry: Entry) => {
     const next = { ...entries, [entry.request.requestId]: entry };
     data.write('items', next);
     entries = next;
+    index(entry);
   };
   for (const entry of Object.values(entries)) {
+    index(entry);
     if (entry.direction === 'in' && (entry.receipt.state === 'running' || entry.receipt.state === 'waiting_input')) {
       commit({ ...entry, receipt: { ...entry.receipt, state: 'failed', detail: 'The Chat process stopped during this turn. Open the Chat to review the result before retrying.' } });
     }
@@ -166,7 +177,7 @@ export function createDelegations(home: string, callbacks: {
   function enqueue(source: ChatRef, target: Target, text: unknown) {
     if (!upstreams[target.module] || !token) throw new HttpError(503, 'The Fairy destination is not configured.');
     const instruction = instructionText(text);
-    const renewed = Object.values(entries).find(entry => entry.direction === 'out' && entry.request.source.threadId === source.threadId &&
+    const renewed = Array.from(pending.values()).find(entry => entry.direction === 'out' && entry.request.source.threadId === source.threadId &&
       entry.request.source.branchId === source.branchId && !terminal.has(entry.receipt.state) && entry.request.instruction === instruction &&
       JSON.stringify(entry.request.target) === JSON.stringify(target));
     if (renewed) return renewed.receipt;
@@ -218,8 +229,7 @@ export function createDelegations(home: string, callbacks: {
     if (active) return;
     active = true;
     try {
-      const tasks = Object.values(entries).filter(entry => entry.nextAt <= Date.now() &&
-        (entry.direction === 'in' ? entry.receipt.state === 'queued' : !entry.notified));
+      const tasks = Array.from(pending.values()).filter(entry => entry.nextAt <= Date.now());
       for (const entry of tasks) {
         const { request } = entry;
         if (entry.direction === 'out') { await deliverOutgoing(entry); continue; }
@@ -228,7 +238,15 @@ export function createDelegations(home: string, callbacks: {
         const update = (state: State, detail?: string, nextAt = 0) => commit({ ...entry, nextAt, receipt: { ...entry.receipt, state, detail } });
         void callbacks.deliver({ ...request, target: request.target }, Boolean(entry.newThread),
           state => { if (entries[request.requestId]?.receipt.state !== state) update(state); }, entry.options)
-          .then(state => update(state, undefined, state === 'queued' ? Date.now() + 2000 : 0), () => update('failed', 'Chat could not deliver the task.'))
+          .then(state => {
+            if (state === 'queued' && entries[request.requestId].receipt.state === 'queued') {
+              // A busy branch did not accept the job. Only the in-process wake-up changes;
+              // after restart the original queued request is safe to try immediately.
+              pending.set(request.requestId, { ...entry, nextAt: Date.now() + 2000 });
+            } else {
+              update(state, undefined, state === 'queued' ? Date.now() + 2000 : 0);
+            }
+          }, () => update('failed', 'Chat could not deliver the task.'))
           .catch(() => console.error('[agent-chat] Could not checkpoint a delegation.'))
           .finally(() => inboundJobs.delete(request.requestId));
       }

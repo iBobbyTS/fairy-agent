@@ -6,10 +6,11 @@
 
 ## 在 NAS 之外构建和上传 Chat
 
-从已提交且干净的 Chat 仓库根目录执行。构建机需要 Git、Python 3 和支持 `linux/amd64` 的 Docker Buildx。Apple Silicon 可使用已启用 amd64 模拟的 Colima。构建脚本生成固定架构的归档、Compose 配置、镜像 ID、源码提交、DSH 基础镜像 ID 和 SHA-256 校验表。下列 SSH 命令分别上传镜像、切换 Compose，应用时复用已安装的 VMM 连接与生产配置。
+从已提交且干净的单仓根目录执行本节命令。构建机需要 Git、Node.js 24+、Python 3 和支持 `linux/amd64` 的 Docker Buildx。Apple Silicon 可使用已启用 amd64 模拟的 Colima。`build` 自动从根 `packages/` 同步共享源，Docker 上下文仅为 `chat/`；导出前复核副本和整个单仓的提交及清洁状态。归档记录固定架构、Compose 配置、镜像 ID、单仓提交、DSH 基础镜像 ID 和 SHA-256 校验表。下列 SSH 命令分别上传镜像、切换 Compose，应用时复用已安装的 VMM 连接与生产配置。
 
 ```sh
-deploy=services/chat/executor/deploy
+node tools/shared.mjs sync chat
+deploy=chat/services/chat/executor/deploy
 release=$(git rev-parse --short HEAD)
 bundle=".agent-work/tmp/chat-release-$(date +%Y%m%d-%H%M)/nas-$release"
 
@@ -40,9 +41,11 @@ bash "$deploy/release.sh" nas-apply agent-nas "$bundle" /volume1/docker/agent-ch
 
 `check-context` 核对 UI exports 和共享执行器输入白名单，不能替代 Buildx。备份无法 reflink 时，Docker stop 返回后最多等待 15 秒观察卷占用收敛；归档前后仍须只剩只读助手。Compose 启动的宿主命令预算为 420 秒，健康等待仍为 180 秒；切换后两个独立 `exec` 各计时、外层各 120 秒，应用自身的网络超时未延长。超时仍触发回退，须留存第一个错误和最终运行镜像。
 
-配套[全栈预检与验收](https://github.com/fairy-agent-system/platform-docs/blob/main/docs/release.md)；NAS 重启时按[恢复手册](https://github.com/fairy-agent-system/platform-docs/blob/main/docs/nas-recovery.md)逐项核实依赖。
+配套[全栈预检与验收](../../../../../platform-docs/docs/release.md)；NAS 重启时按[恢复手册](../../../../../platform-docs/docs/nas-recovery.md)逐项核实依赖。
 
 ## 准备新版 VMM 客机或连接器配置
+
+以下本地命令以单仓的 `chat/` 为工作目录，先在单仓根运行 `node tools/shared.mjs sync chat`。
 
 在操作机准备经过来源验证的官方 Node.js v24 Linux x64 归档和 Docker **29.2.1** amd64 静态归档，固定各自 SHA-256。构建任务镜像并保存 `docker image save` 归档。客机上的离线解析容器使用 `services/chat/Dockerfile` 的 `documents` target。NAS 的 `agent-nas/documents:<release>` 标签使用同一 Dockerfile 的 `documents-relay` target，负责转发 Unix socket 请求。NAS 上预载三个发布镜像标签 `agent-nas/{chat,sandbox,documents}:<release>`。可将内容未变的 sidecar 用其已验证的镜像 ID 加上新标签。
 

@@ -22,15 +22,47 @@ class NasBundle(unittest.TestCase):
         build_nas.check_context()
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for name in ("packages/ui", "services/chat/executor"):
+            for name in ("packages/ui", "packages/contracts", "services/chat/executor"):
                 (root / name).mkdir(parents=True)
             for name in ("client.mjs", "client.d.mts", "broker-target.mjs", "broker-target.d.mts"):
                 (root / "services/chat/executor" / name).touch()
             (root / "packages/ui/package.json").write_text(json.dumps({"exports": {"./new.ts": "./new.ts"}}))
             (root / "packages/ui/new.ts").touch()
-            (root / "services/chat/Dockerfile.dockerignore").write_text("**\n!packages/ui/package.json\n")
+            (root / "packages/contracts/package.json").write_text(json.dumps({"exports": {"./chat": "./chat.ts"}}))
+            rules = root / "services/chat/Dockerfile.dockerignore"
+            rules.write_text("**\n!packages/ui/package.json\n!packages/contracts/package.json\n!packages/contracts/chat.ts\n")
+            with self.assertRaisesRegex(ValueError, "packages/contracts/chat.ts"):
+                build_nas.check_context(root)
+            (root / "packages/contracts/chat.ts").touch()
             with self.assertRaisesRegex(ValueError, "packages/ui/new.ts"):
                 build_nas.check_context(root)
+
+    def test_monorepo_shared_sources_bracket_chat_only_builds(self):
+        def simulate(*args, **kwargs):
+            if args[:3] == ("node", "tools/shared.mjs", "check"):
+                raise subprocess.CalledProcessError(1, args)
+
+        with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
+            target = Path(temp) / "bundle"
+            source = "a" * 40
+            stack.enter_context(patch.object(build_nas, "output", side_effect=[source, ""]))
+            stack.enter_context(patch.object(build_nas, "target_image"))
+            commands = stack.enter_context(patch.object(build_nas, "run", side_effect=simulate))
+            save = stack.enter_context(patch.object(build_nas, "save_archive"))
+            with self.assertRaises(subprocess.CalledProcessError):
+                build_nas.build("fixture", target, None)
+            save.assert_not_called()
+            sync, *builds, check = commands.call_args_list
+            root = CHAT.parent.parent
+            self.assertEqual(sync, call("node", "tools/shared.mjs", "sync", "chat", cwd=root.parent))
+            self.assertEqual(check, call("node", "tools/shared.mjs", "check", "chat", cwd=root.parent))
+            self.assertEqual(len(builds), 4)
+            for command in builds:
+                self.assertEqual(command.args[:3], ("docker", "buildx", "build"))
+                self.assertEqual(command.args[-1], root)
+                self.assertIn(CHAT / "Dockerfile", command.args)
+            for command in builds[1:]:
+                self.assertIn(f"org.opencontainers.image.revision={source}", command.args)
 
     def test_missing_overlay_in_new_manifest_fails_but_original_bundle_can_be_verified(self):
         with tempfile.TemporaryDirectory() as temp:

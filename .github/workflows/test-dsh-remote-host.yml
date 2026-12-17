@@ -3,7 +3,13 @@ name: Test DSH Remote Host
 on:
   push:
     branches: [main]
+    paths:
+      - dsh-remote-host/**
+      - .github/workflows/test-dsh-remote-host.yml
   pull_request:
+    paths:
+      - dsh-remote-host/**
+      - .github/workflows/test-dsh-remote-host.yml
   workflow_dispatch:
 
 permissions:
@@ -12,6 +18,9 @@ permissions:
 jobs:
   package:
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: dsh-remote-host
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
@@ -21,6 +30,7 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+          cache-dependency-path: dsh-remote-host/package-lock.json
       - run: npm ci
       - name: Check plugin version
         env:
@@ -28,7 +38,8 @@ jobs:
         run: node integrations/dsh/check-plugin-version.mjs
       - run: npm run check:plugin
       - run: npm test
-      - run: mkdir -p .agent-work && npm run pack:plugin -- --pack-destination .agent-work
+      - run: node tests/device-updates.mjs --monorepo
+      - run: mkdir -p ../.agent-work && npm run pack:plugin -- --pack-destination ../.agent-work
       - uses: actions/upload-artifact@v7
         with:
           name: dsh-desktop-plugin

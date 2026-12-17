@@ -43,7 +43,7 @@
 
 ## 启用与信任边界
 
-1. 在私有服务网络运行 Memory，使用仓库服务指南的 `compose.interop.yaml` 覆盖层。单一服务实例负责日结。设置完整的 HTTPS 模型端点 `DREAM_API_URL`、模型名和独立密钥；不自动读取桌面凭据。模型提供方会接收该单元的合规文本与旧摘要。
+1. 在私有服务网络运行 Memory，按 [Memory 服务指南](../../memory/services/memory/README.md#dream-service) 使用 `compose.interop.yaml` 覆盖层。每份数据库只运行一个日结调度器。联调栈在 Settings → Model 的 Memory 列分配模型，Model Management 将配置发布到 `fairy-models_memory` 卷。Memory 每次处理时通过只读的 `MEMORY_MODEL_PROJECTION`（`/run/fairy-models/models.json`）重读模型；投影缺失或无效时稍后重试，不回退到环境变量。仅在未配置投影的独立部署中，才设置完整的 HTTPS 模型端点 `DREAM_API_URL`、`DREAM_MODEL` 和 `DREAM_API_KEY`。不自动读取桌面凭据。模型提供方会接收该单元的合规文本与旧摘要。
 2. 为 Chat、Ambient、Code 各配独立令牌，不能复用旧服务令牌。Chat 的凭据兼有所有者管理能力。密钥仅给后端和受信任的本机 Host，不交给浏览器、提示词或远程网页。端点和格式见[接口说明](dream-interface.md)。本机栈设置见[联调说明](../local-stack/README.md)。
 3. 每台参与的电脑更新设备插件、在 Desktop Host 环境配置自己的服务地址和 Code 角色凭据。远程访问只暴露受保护的 Dream 路径，不公开数据库、管理页或整个服务端口。
 4. 这是单人系统。凭据区分产品，具体项目和助手标识由受信任产品确定，不是逐设备、逐项目的多租户访问控制。关闭服务或撤去接入配置不会清除已保存的数据；日常检索与记忆管理是不同操作。

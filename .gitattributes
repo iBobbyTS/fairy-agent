@@ -1,0 +1,5 @@
+/fairy text eol=lf
+*.mjs text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+/packages/** text eol=lf

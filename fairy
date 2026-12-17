@@ -1,0 +1,79 @@
+#!/usr/bin/env node
+import {spawnSync} from "node:child_process";
+import {existsSync, lstatSync, symlinkSync} from "node:fs";
+import {fileURLToPath} from "node:url";
+
+process.chdir(fileURLToPath(new URL(".", import.meta.url)));
+const [command, ...args] = process.argv.slice(2);
+const node = process.execPath;
+function run(cwd, program, ...argv) {
+  console.log(`> ${cwd}: ${program} ${argv.join(" ")}`);
+  const result = spawnSync(program, argv, {cwd, stdio: "inherit"});
+  if (result.error) throw result.error;
+  if (result.status !== 0) process.exit(result.status ?? 1);
+}
+const npm = (cwd, task, ...options) => run(cwd, "npm", "run", task, ...options);
+const shared = mode => run(".", node, "tools/shared.mjs", mode);
+const stack = "./platform-docs/local-stack/fairy-stack.sh";
+const installs = ["chat", "web-frontend", "memory", "model-management",
+  "model-management/web", "connector", "dsh-remote-host"];
+
+function contracts() {
+  npm("chat", "build:host", "--workspace", "agent-chat");
+  run(".", node, "--test", "tools/contracts.test.mjs", "tools/shared.test.mjs");
+}
+function usage() {
+  console.log("./fairy install | sync | check | build | test [--contracts] | dev | features [--planned] [--json]");
+}
+
+if (command === "features") {
+  run(".", stack, "features", ...args);
+} else if (args.length && !(command === "test" && args.length === 1 && args[0] === "--contracts")) {
+  usage(); process.exitCode = 2;
+} else switch (command) {
+  case "install":
+    shared("sync");
+    for (const dir of installs) run(dir, "npm", "ci");
+    // Ambient tests import the very same DSH packages used by Chat.
+    if (!lstatSync("ambient/node_modules", {throwIfNoEntry: false})) {
+      symlinkSync("../chat/node_modules", "ambient/node_modules", "dir");
+    }
+    if (!existsSync("ambient/node_modules/@deepseek-ai/dsh-tools")) {
+      throw Error("Check ambient/node_modules: expected the Chat DSH runtime");
+    }
+    break;
+  case "sync": shared("sync"); break;
+  case "check":
+    shared("sync");
+    npm("chat", "check");
+    npm("web-frontend", "check:worker");
+    npm("memory", "check");
+    npm("model-management/web", "check");
+    npm("dsh-remote-host", "check:plugin");
+    run(".", "bash", "-n", stack);
+    run(".", "python3", "-B", "chat/services/chat/executor/deploy/build_nas.py", "check-context");
+    shared("check");
+    break;
+  case "build":
+    shared("sync");
+    npm("chat", "build");
+    npm("memory", "build");
+    npm("model-management/web", "build");
+    npm("web-frontend", "build:portal", "--", "--chat", "../chat/services/chat/dist/chat-portal.js",
+      "--models", "../model-management/web/dist/panel.js");
+    break;
+  case "test":
+    shared("sync");
+    if (args.length) { contracts(); break; }
+    npm("chat", "test"); // also rebuilds the host used by the contract tests
+    run(".", node, "--test", "tools/contracts.test.mjs", "tools/shared.test.mjs");
+    for (const dir of ["ambient", "connector", "memory", "model-management", "dsh-remote-host"]) npm(dir, "test");
+    run("dsh-remote-host", node, "tests/device-updates.mjs", "--monorepo");
+    npm("web-frontend", "test:build");
+    npm("web-frontend", "test:edge-contracts");
+    run("platform-docs/deploy", "python3", "-B", "-m", "unittest", "discover");
+    break;
+  case "dev": run(".", stack, "up"); break;
+  case undefined: case "--help": case "help": usage(); break;
+  default: usage(); process.exitCode = 2;
+}

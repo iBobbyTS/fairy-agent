@@ -7,17 +7,17 @@ Python and SQLite service for centrally generated Dreams. See [the service guide
 ```sh
 npm ci
 npm run check
-npm run build
-npm test
+npm test   # builds the management UI before exercising its HTTP assets
 ```
 
-The vendored `@agent/ui` workspace is version 0.1.0 from the Fairy platform snapshot `41dc7e3`. Theme updates should use the corresponding version from [web-frontend](https://github.com/fairy-agent-system/web-frontend).
+The shared theme comes from [the workspace UI package](../packages/ui/README.md). Run these commands from `memory/` inside a full checkout.
 
 ## Manual NAS release
 
 From a clean checkout on the build machine, set a release name such as `v0.1.0` and build the NAS image. The Docker archive can be installed on an amd64 NAS using its existing Docker CLI.
 
 ```sh
+node ../tools/shared.mjs sync memory
 release=v0.1.0
 docker buildx build --platform linux/amd64 \
   --tag "fairy-memory:$release" --output "type=docker,dest=fairy-memory-$release.tar" \
