@@ -36,7 +36,7 @@ cp -n features.example.yaml features.production.yaml
 
 私有文件可以缺省，`switches: {}` 表示不覆盖。只读取所选环境，不回退到示例或另一环境。把空映射改为 `switches: {chat.resumable: true}` 即可指定开关。只接受已登记的布尔开关；不能开启 `fixed_off` 项。配置要求与实际状态分别显示为 `requested` 和 `status`，缺少依赖时即使要求开启也可能不可用。
 
-本机按固定限制、显式 YAML、同名 Shell 变量、`local.env`、公共默认值的顺序取值（从高到低）。生产部署仍由 NAS 上各项目的 Compose 和私有 env 控制。`python3 -B platform-docs/deploy/feature_registry.py --environment production --env chat` 只导出所选服务明确指定的 `名称=0/1`，供发布时核对和应用；不会连接或修改 NAS。只改操作机的 YAML 不会改变线上状态。
+本机 `explicit_only` 项仅允许在私有 YAML 显式开启，忽略 Shell 与旧环境中的同名开关，见[本机功能接入](local-stack/README.md#功能开关与接入)。其他开关按固定限制、显式 YAML、同名 Shell 变量、`local.env`、公共默认值的顺序取值（从高到低）。生产部署仍由 NAS 上各项目的 Compose 和私有 env 控制。`python3 -B platform-docs/deploy/feature_registry.py --environment production --env chat` 只导出所选服务明确指定的 `名称=0/1`，供发布时核对和应用；不会连接或修改 NAS。只改操作机的 YAML 不会改变线上状态。
 
 ### 校验和查询
 

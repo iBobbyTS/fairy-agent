@@ -25,7 +25,7 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(list(explicit_env(production, "chat")), ["CHAT_RESUMABLE_UPLOADS=1"])
             row = next(r for r in evaluate({"chat": {}}, production) if r["id"] == "chat.resumable")
             self.assertEqual((row["requested"], row["status"]), ("on", "off"))
-            for bad in ("chat.exec: true", "chat.unknown: false", "memory.dream: true",
+            for bad in ("chat.local-uploads: true", "chat.unknown: false", "memory.dream: true",
                         "chat.resumable: 1", "chat.resumable: true, chat.resumable: false"):
                 (config / "features.local.yaml").write_text("version: 1\nswitches: {" + bad + "}")
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -66,18 +66,31 @@ class RegistryTests(unittest.TestCase):
         self.assertIn("CHAT_PROJECT_EMBEDDING_KEY", history["reason"])
 
     def test_local_policy_does_not_pin_production_or_override_live_observations(self):
-        local, production = rules_for("local"), rules_for("production")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "features.yaml"
+        path.write_text(REGISTRY.read_text())
+        local, production = rules_for("local", path), rules_for("production", path)
         self.assertEqual(local.keys(), production.keys())
-        self.assertTrue(local["chat.exec"]["fixed"])
+        self.assertTrue(local["chat.exec"]["explicit_only"])
+        self.assertNotIn("explicit_only", production["chat.exec"])
         self.assertFalse(production["chat.exec"]["fixed"])
         values = {"CHAT_EXEC_ENABLED": "1", "CHAT_RESUMABLE_UPLOADS": "1"}
         before = values.copy()
-        apply_switches("chat", values, {"CHAT_EXEC_ENABLED", "CHAT_RESUMABLE_UPLOADS", "CHAT_FILE_EMBEDDING_ENABLED"})
+        apply_switches("chat", values, {"CHAT_EXEC_ENABLED", "CHAT_RESUMABLE_UPLOADS", "CHAT_FILE_EMBEDDING_ENABLED"}, path=path)
         self.assertEqual(values, {"CHAT_EXEC_ENABLED": "0", "CHAT_RESUMABLE_UPLOADS": "1",
                                   "CHAT_FILE_EMBEDDING_ENABLED": "0"})
         for rules in (local, production):
             rows = evaluate({"chat": before}, rules)
             self.assertEqual(next(r["status"] for r in rows if r["id"] == "chat.exec"), "on")
+        (path.parent / "config").mkdir()
+        (path.parent / "config/features.local.yaml").write_text(
+            "version: 1\nswitches: {chat.exec: true, ambient.exec: true, chat.resumable: true, chat.local-uploads: true}")
+        for service, flag in (("chat", "CHAT_EXEC_ENABLED"), ("ambient", "AMBIENT_EXEC_ENABLED"),
+                              ("chat", "CHAT_ALLOW_LOCAL_UPLOADS")):
+            env = {flag: "0"}
+            apply_switches(service, env, {flag}, path=path)
+            self.assertEqual(env[flag], "1")
 
     def test_nas_report_runs_offline_without_dependencies_or_secret_output(self):
         self.assertEqual(check.nas_program(False), (check.HERE / "nas_status.py").read_text())

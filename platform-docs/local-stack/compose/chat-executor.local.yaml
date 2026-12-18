@@ -1,0 +1,14 @@
+# Append only after executor.sh has verified this private, offline broker.
+services:
+  chat:
+    environment:
+      CHAT_EXEC_ENABLED: ${CHAT_EXEC_ENABLED:-0}
+      CHAT_EXEC_BACKEND: container
+      CHAT_EXEC_SOCKET: /run/chat-executor/executor.sock
+    volumes:
+      - type: bind
+        source: /run/fairy-executor/chat
+        target: /run/chat-executor
+        read_only: true
+        bind:
+          create_host_path: false

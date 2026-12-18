@@ -46,6 +46,7 @@ class Feature(Model):
 
 class Policy(Model):
     fixed_off: list[FeatureId]
+    explicit_only: list[FeatureId] = []
 
 
 class Environments(Model):
@@ -104,9 +105,11 @@ def load_registry(path=REGISTRY):
     except CycleError as exc:
         raise ValueError("Feature dependency cycle") from exc
     for policy in (registry.environments.local, registry.environments.production):
-        for key in policy.fixed_off:
+        if set(policy.fixed_off).intersection(policy.explicit_only):
+            raise ValueError("Conflicting switch policies")
+        for key in policy.fixed_off + policy.explicit_only:
             if key not in registry.features or not registry.features[key].switch:
-                raise ValueError(f"{key}: fixed_off must reference a switch")
+                raise ValueError(f"{key}: policy must reference a switch")
     return registry
 
 
@@ -117,6 +120,8 @@ def rules_for(environment, path=REGISTRY):
     policy = getattr(registry.environments, environment)
     rules = {key: {**item.model_dump(), "fixed": key in policy.fixed_off}
              for key, item in registry.features.items()}
+    for key in policy.explicit_only:
+        rules[key]["explicit_only"] = True
     target = path.parent / "config" / f"features.{environment}.yaml"
     try:
         overrides = read_yaml(target, Overrides)
@@ -128,6 +133,9 @@ def rules_for(environment, path=REGISTRY):
         if enabled and rules[key]["fixed"]:
             raise ValueError(f"{target}: {key} is fixed off")
         rules[key]["override"] = enabled
+    if (environment == "local" and overrides.switches.get("chat.local-uploads")
+            and not overrides.switches.get("chat.resumable")):
+        raise ValueError("Local upload bypass requires an explicit chat.resumable opt-in")
     return rules
 
 
@@ -135,7 +143,7 @@ def apply_switches(project, values, allowed, *, path=REGISTRY):
     for item in rules_for("local", path).values():
         key = item["switch"]
         if item["service"] == project and key in allowed:
-            if item["fixed"]:
+            if item["fixed"] or (item.get("explicit_only") and not item.get("override")):
                 values[key] = "0"
             elif "override" in item or not values.get(key):
                 values[key] = "1" if item.get("override", item["default"]) else "0"
@@ -153,6 +161,7 @@ if __name__ == "__main__":
     output.add_argument("--schema", action="store_true")
     output.add_argument("--override-schema", action="store_true")
     output.add_argument("--managed", action="store_true", help="list switches protected from shell overrides")
+    output.add_argument("--local-executor", action="store_true", help="local executor services selected by private YAML")
     output.add_argument("--env", choices=("chat", "ambient", "connector", "memory", "model-management"),
                         help="emit only explicitly configured switch assignments for one service")
     parser.add_argument("--environment", choices=("local", "production"), default="local")
@@ -160,8 +169,12 @@ if __name__ == "__main__":
     try:
         if args.managed:
             for item in rules_for(args.environment).values():
-                if item["fixed"] or "override" in item:
+                if item["fixed"] or item.get("explicit_only") or "override" in item:
                     print(item["switch"])
+        elif args.local_executor:
+            local = rules_for("local")
+            clients = [name for name in ("chat", "ambient") if local[name + ".exec"].get("override")]
+            print("both" if len(clients) == 2 else "".join(clients))
         elif args.env:
             for line in explicit_env(rules_for(args.environment), args.env):
                 print(line)

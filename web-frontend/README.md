@@ -49,6 +49,20 @@ Open `http://127.0.0.1:8780`. The loopback profile uses simulated Access and doe
 
 For browser checks, install Playwright's Chromium with `npx --no-install playwright install chromium` and run `npm run test:browser`. Set `PLAYWRIGHT_CHANNEL=chrome` to use installed Chrome. GitHub Actions runs `npm run test:devices` using a small, pinned snapshot of the real Bridge and generated plugin. For tests against another version, set `DSH_REMOTE_HOST_ROOT` to its checkout. Settings contract fixtures run in CI. For the real Model and Chat organizer panels, build the owning repositories and run `tests/portal-browser.mjs` with `FAIRY_MODEL_SETTINGS_PANEL` and `FAIRY_CHAT_SETTINGS_PANEL` pointing to their panel and portal bundles. iPhone push delivery requires a device check.
 
+### Local Code delegation (optional)
+
+The [local stack](../platform-docs/local-stack/README.md) can run `node services/gateway/local-code.mjs` on the Mac (Node 24+). This is a separate **loopback-only** service on `127.0.0.1:8790`, not the Wrangler preview or the production Worker. It cannot open a desktop, expose the Code UI or forward arbitrary requests. Do not publish its port.
+
+The stack sets `FAIRY_CODE_DEVICES_FILE` to `code-devices.json` in its private state directory. For standalone use, supply an absolute path outside version control. Include only existing trusted bridges, one entry per computer; for example:
+
+```json
+[{"id":"mac1","label":"Mac 1","port":39391,"keyFile":"/Users/yourname/.dsh-cloudflare/bridge.key"}]
+```
+
+Use stable lowercase device IDs (letters, digits, hyphens), unique ports and a separate existing bridge key for each. Both files must be regular files owned by the current user, mode `0600`, not symlinks. Each port must already belong to that trusted bridge on `127.0.0.1` or to a dedicated authenticated loopback tunnel to it. Do not point at arbitrary local processes. Production VPC bindings do not create local tunnels. There is no discovery, default device or production fallback. Restart after changing bindings or keys.
+
+Supply a separate random `FAIRY_CODE_TOKEN` (e.g. 32 random bytes encoded as hex) only to this service and Chat/Ambient; the latter use `FAIRY_CODE_URL` to reach it. Never put bridge keys in those clients, browser settings or command arguments. `--check` validates local files and settings without contacting devices. `GET /healthz` reports process readiness only. With the service bearer token, `GET /internal/v1/code-targets` lists configured devices and `GET /internal/v1/code-targets/<id>` asks just that bridge for registered workspaces. The [Desktop plugin](../dsh-remote-host/README.md) checks workspace and session membership at dispatch; no folder scanning or additional DSH permissions are needed. A listed device is not proof it is online or has a compatible plugin.
+
 ## Web shell
 
 The Portal opens on Code by default. A computer has seven tabs in its rail: **Chat / Code / Ambient / Artifacts / Port Forward / Connectors / Settings**. The sidebar button opens Chat history or the artifact list. On narrow screens the tab bar has four entries, **Chat / Code / Ambient / More**. **More** is a page that lists Artifacts, Port Forward, Connectors and Settings. Its tab stays selected on each of the four, and tapping it returns to the list. The tab bar appears on overview pages and while Chat history is open. Use the back button on a detail page to return to its list. Open Connectors to add Microsoft or Google services and check permissions separately for Chat and Ambient.

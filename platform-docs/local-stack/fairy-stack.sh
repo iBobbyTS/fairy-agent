@@ -35,6 +35,7 @@ dk() { docker --context "colima-$profile" "$@"; }
 vm_running() { colima list --json | grep "\"name\":\"$profile\"" | grep -q '"status":"Running"'; }
 
 local_build() { python3 -B "$here/../deploy/local_build.py" "$@"; }
+gateway() { python3 -B "$here/../deploy/local_gateway.py" "$1" "$state" "$workspace"; }
 src_id() { local_build source "$workspace" "$1"; }
 
 # A nested checkout can still point to the original VM and encrypted data volumes.
@@ -141,6 +142,9 @@ compose() {
       files=(-f "$dir/compose.nas.yaml" -f "$here/compose/ambient.local.yaml") ;;
     *) die "unknown project '$project'; choose one of: $order" ;;
   esac
+  if [[ "$project" = chat || "$project" = ambient ]] && [[ "$executor" = both || "$executor" = "$project" ]]; then
+    files+=(-f "$here/compose/$project-executor.local.yaml")
+  fi
   if [ "${1:-}" = render-env ]; then
     shift
     local args=() templates=() item
@@ -167,6 +171,9 @@ with_local_settings() (
     if [ -n "$key" ]; then unset "$key"; fi
   done <<< "$managed_switches"
   unset OPENCODE_GO_API_KEY DEEPSEEK_API_KEY CHAT_PROJECT_EMBEDDING_KEY \
+    CHAT_PROJECT_EMBEDDING_URL CHAT_PROJECT_EMBEDDING_MODEL FAIRY_DREAM_URL DREAM_CHAT_TOKEN \
+    DREAM_AMBIENT_TOKEN DREAM_CODE_TOKEN FAIRY_CODE_URL FAIRY_CODE_TOKEN \
+    FAIRY_CODE_ACCESS_CLIENT_ID FAIRY_CODE_ACCESS_CLIENT_SECRET \
     OUTLOOK_CLIENT_ID OUTLOOK_CLIENT_SECRET OUTLOOK_REDIRECT_URI GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET \
     GMAIL_REDIRECT_URI GOOGLE_CHAT_REDIRECT_URI FAIRY_CHAT_CONNECTOR_TOKEN
   "$@"
@@ -341,6 +348,13 @@ portal_down() {
   rm -f "$state/portal.pid"
 }
 
+stop_executor() {
+  if [ -f "$state/executor.managed" ]; then
+    "$here/executor.sh" down
+    rm -f "$state/executor.managed"
+  fi
+}
+
 start_projects() {
   local project
   for project in $order; do
@@ -401,15 +415,19 @@ esac
 # Validate private overrides before starting the VM or stopping any service.
 if [ "$action" != status ]; then
   managed_switches=$(python3 -B "$here/../deploy/feature_registry.py" --managed)
+  executor=$(python3 -B "$here/../deploy/feature_registry.py" --local-executor)
 fi
 
 case "$action" in
   features) show_features "$@" ;;
   down)
     portal_down
-    if vm_running; then prepare_env; stop_projects; fi ;;
+    if vm_running; then prepare_env; stop_projects; stop_executor; fi
+    gateway down ;;
   status)
-    if vm_running; then show_status; else die "Colima VM $profile is not running"; fi ;;
+    if vm_running; then show_status; else die "Colima VM $profile is not running"; fi
+    gateway status
+    if [ -f "$state/executor.managed" ]; then "$here/executor.sh" status; fi ;;
   logs | compose)
     ensure_vm
     prepare_env
@@ -426,7 +444,13 @@ case "$action" in
     build_images
     ensure_resources
     build_portal_bundles
+    if [ -n "$executor" ]; then
+      touch "$state/executor.managed"
+      "$here/executor.sh" up "$chat_id" "$executor"
+    fi
+    gateway up
     start_projects
+    if [ -z "$executor" ]; then stop_executor; fi
     portal_up
     show_status ;;
 esac

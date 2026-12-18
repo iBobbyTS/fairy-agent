@@ -5,6 +5,9 @@
 services:
   chat:
     image: fairy-local/chat:${CHAT_RELEASE:?Set CHAT_RELEASE to the locally built image tag}
+    environment:
+      # Only this loopback overlay can override the NAS profile’s hard zero.
+      CHAT_ALLOW_LOCAL_UPLOADS: ${CHAT_ALLOW_LOCAL_UPLOADS:-0}
     ports:
       - "127.0.0.1:8781:8781"
   sandbox:

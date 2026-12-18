@@ -39,7 +39,13 @@ platform-docs/local-stack/fairy-stack.sh features --planned --json # 用稳定 I
 
 **开启表示满足对应的配置条件**，不检查镜像版本、账号授权、模型分配或服务可用性。HTTP 来源项只表示 Compose 已传入来源配置；Dream 指 Memory 至少配置了一个客户端令牌；Code 委派按 Chat 和 Ambient 两端都已配置计算。
 
-从[配置模板](../config/features.example.yaml)创建 `platform-docs/config/features.local.yaml`，在 `switches` 下设置 `chat.file-search`、`chat.history-search`、`chat.resumable` 等布尔项。未指定时仍兼容 Shell 和 `.fairy-stack/local.env` 的旧开关。文件和历史语义检索还依赖 HTTPS `CHAT_PROJECT_EMBEDDING_URL` 和开发组密钥。预览无误后执行 `up` 生效。本机不启用原生执行器和本地上传绕过。
+从[配置模板](../config/features.example.yaml)创建 `platform-docs/config/features.local.yaml`，在 `switches` 下设置布尔项。预览后运行 `up` 生效。以下配置只用于本机，不修改 NAS。
+
+- **语义检索**：将可信的 HTTPS `CHAT_PROJECT_EMBEDDING_URL` 和可选 `CHAT_PROJECT_EMBEDDING_MODEL` 写入 `.fairy-stack/local.env`。密钥来自根 `.env` 的开发组。启用项目资料检索后，还可分别开启 `chat.file-search`、`chat.history-search`。这些配置会向模型服务发送查询和[既有内容](../../chat/services/chat/README.md#L190)，包括旧分支；先确认隐私范围和费用。
+- **断点续传**：没有 Access 身份的本机测试需在私有 YAML 中同时指定 `chat.resumable: true` 和 `chat.local-uploads: true`。后者仅在本机叠加层生效，不接受 Shell 或旧环境文件单独开启。仅在可信本机使用，不对局域网发布端口或转发到公网。
+- **隔离执行器**：私有 YAML 显式设置 `chat.exec` 和/或 `ambient.exec` 为 `true`。首次启动会构建任务镜像，并通过 `colima ssh` 在 `fairy` 虚拟机内以 root 设置独立的临时 systemd 服务和 ext4 稀疏工作盘。每端一个槽、1 GiB 工作盘和 1 GiB 总输入上限，仅挂载本端 Unix socket。任务断网，不使用 VMM 全局转发规则；构建可联网。探针失败时中止，不回退到宿主执行。`down` 停止受管执行器并保留卷与工作盘。虚拟机重启后重新执行 `up`。
+- **Code 委派**：在 `.fairy-stack/local.env` 配置 `FAIRY_CODE_URL=http://host.lima.internal:8790` 和独立随机 `FAIRY_CODE_TOKEN`，按[本机设备格式](../../web-frontend/README.md#local-code-delegation-optional)创建 `.fairy-stack/code-devices.json`（0600）。`up` 管理 Mac 回环网关，`status` 检查进程。只转交已受信设备的 DSH 注册工作区；生产 VPC 绑定不会自动出现在本机。
+- **Code Dream** 与委派相互独立。Memory 需要 `DREAM_CODE_TOKEN`，每台设备还需[支持 Dream 的 Desktop 插件和进程环境](../../dsh-remote-host/README.md#optional-code-dream-integration)。仅本机使用时 Desktop 端 URL 为 `http://127.0.0.1:8782`，其他设备需独立安全通道。
 
 [平台功能注册表](../features.yaml)统一定义功能 ID、条件、开关和依赖。环境策略、校验和导出见[使用说明](../README.md#平台功能注册表)。
 

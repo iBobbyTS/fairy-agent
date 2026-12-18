@@ -3,7 +3,8 @@
 version: 1
 environments:
   local:
-    fixed_off: [chat.local-uploads, chat.exec, ambient.exec]
+    fixed_off: []
+    explicit_only: [chat.local-uploads, chat.exec, ambient.exec]
   production:
     fixed_off: []
 

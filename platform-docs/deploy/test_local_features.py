@@ -114,3 +114,13 @@ class LocalFeatureTests(unittest.TestCase):
             self.assertEqual(local.read_text(), settings)
             self.assertEqual(generated.read_text(), "preserve")
             self.assertEqual(set(state.iterdir()), {local, state / "env"})
+            (fixture / "config/features.local.yaml").write_text(
+                "version: 1\nswitches: {chat.resumable: true, chat.local-uploads: true, ambient.exec: true}\n")
+            result = subprocess.run([fixture / "local-stack/fairy-stack.sh", "features", "--planned", "--json"],
+                                    capture_output=True, text=True, check=True, env={
+                                        "PATH": os.environ["PATH"], "HOME": os.environ["HOME"],
+                                        "FAIRY_WORKSPACE": directory, "CHAT_ALLOW_LOCAL_UPLOADS": "0"})
+            enabled = {row["id"] for row in json.loads(result.stdout)["features"] if row["status"] == "on"}
+            self.assertTrue({"chat.resumable", "chat.local-uploads", "ambient.exec"} <= enabled)
+            self.assertNotIn("chat.exec", enabled)
+            self.assertNotIn("not-for-output", result.stdout + result.stderr)

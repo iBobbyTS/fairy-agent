@@ -142,6 +142,15 @@
           },
           "title": "Fixed Off",
           "type": "array"
+        },
+        "explicit_only": {
+          "default": [],
+          "items": {
+            "pattern": "^[a-z][a-z0-9-]*[.][a-z][a-z0-9-]*$",
+            "type": "string"
+          },
+          "title": "Explicit Only",
+          "type": "array"
         }
       },
       "required": [

@@ -40,15 +40,35 @@ async function boundedPayload(request: Request) {
 
 export async function codeDelegations(request: Request, url: URL, env: WorkerEnv,
     devices: ReadonlyMap<string, DeviceConfig>) {
+  return routeCodeRequest(request, url, env.FAIRY_CODE_TOKEN, () => {
+    const configured = new Map<string, CodeEndpoint>();
+    for (const {id, label, binding, key} of devices.values()) {
+      const bridge = env[binding], secret = env[key];
+      if (bridge && secret) configured.set(id, {id, label, bridge, key: secret});
+    }
+    return configured;
+  });
+}
+
+interface CodeEndpoint {
+  id: string;
+  label: string;
+  bridge: Pick<Fetcher, 'fetch'>;
+  key: string;
+}
+
+// Both the Access-protected Worker and the loopback service use the same private protocol.
+export async function routeCodeRequest(request: Request, url: URL, token: string | undefined,
+    configured: () => ReadonlyMap<string, CodeEndpoint>) {
   const dispatch = url.pathname === dispatchPath || url.pathname.startsWith(dispatchPath + '/');
   const targets = url.pathname === targetsPath || url.pathname.startsWith(targetsPath + '/');
   if (!dispatch && !targets) return;
-  if (request.headers.has('origin') || !(await bearerMatches(request.headers.get('authorization'), env.FAIRY_CODE_TOKEN))) {
+  if (request.headers.has('origin') || !(await bearerMatches(request.headers.get('authorization'), token))) {
     return json(403, {error: 'forbidden'});
   }
+  const devices = configured();
   if (targets && request.method === 'GET' && url.pathname === targetsPath) {
-    return json(200, {devices: [...devices.values()].filter(device => env[device.binding] && env[device.key])
-      .map(({id, label}) => ({id, label}))});
+    return json(200, {devices: [...devices.values()].map(({id, label}) => ({id, label}))});
   }
   let deviceId;
   let requestId;
@@ -71,9 +91,8 @@ export async function codeDelegations(request: Request, url: URL, env: WorkerEnv
   } else return json(405, {error: 'method_not_allowed'});
 
   const device = typeof deviceId === 'string' && devices.get(deviceId);
-  const bridge = device && env[device.binding];
-  const key = device && env[device.key];
-  if (!device || !bridge || !key) return json(404, {error: 'device_not_configured'});
+  if (!device) return json(404, {error: 'device_not_configured'});
+  const {bridge, key} = device;
   const target = new URL('http://127.0.0.1:39391/bridge/delegations');
   if (requestId && !body) target.searchParams.set('requestId', requestId);
   try {
