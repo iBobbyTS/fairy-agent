@@ -234,7 +234,7 @@ try {
   {
     const page = await openPage();
     const accounts = [
-      {id: 'a1', label: 'Work', email: 'work@example.test', provider: 'outlook', pollIntervalMinutes: 5, status: 'connected',
+      {id: 'a1', label: 'Work', email: 'work@example.test', provider: 'outlook', pollIntervalMinutes: 5, calendarPollIntervalMinutes: 1, status: 'connected',
         permissions: {mailRead: true, mailDraft: true, mailSend: true, calendarRead: true},
         chatPermissions: {mailRead: true, mailDraft: true, mailSend: true, calendarRead: true},
         mailWriteGranted: true, calendarWriteGranted: true},

@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { projectScope, repository } from '../integrations/dsh/plugin/dream-project.js';
 import { input } from '../integrations/dsh/plugin/dream-input.js';
 import { installDreams } from '../integrations/dsh/plugin/dreams.js';
+import { timers } from './plugin-timers.mjs';
 
 const token = 'synthetic-only';
 const text = text => ({ type: 'text', text });
@@ -189,6 +190,61 @@ test('offline events survive restart, retry until an explicit ack and retain dev
   await eventually(() => attempts.length === 5);
   assert.notEqual(attempts[4].eventId, attempts[0].eventId);
   assert.equal(attempts[4].scope, attempts[0].scope);
+});
+
+test('only unconfirmed deliveries arm a retry; new input and shutdown cancel it', async t => {
+  const root = await sandbox(t), spool = join(root, 'device');
+  const session = { id: 'main', header: { cwd: root } };
+  const wakes = timers(t), attempts = [];
+  let online = false;
+  t.mock.method(globalThis, 'fetch', async (_, { body }) => {
+    attempts.push(JSON.parse(body).messageId);
+    return Response.json({ ok: online });
+  });
+  const h = host(t, spool, { FAIRY_DREAM_URL: 'http://localhost', FAIRY_DREAM_TOKEN: token });
+  const folder = join(spool, (await readdir(spool)).find(name => name.startsWith('outbox-')));
+  assert.deepEqual(wakes.delays, []);
+  h.send(session, event(1, text('第一条')));
+  await eventually(() => wakes.delays.length > 0);
+  assert.deepEqual(attempts, [1]);
+  wakes.fire(30_000);
+  await eventually(() => wakes.delays.length > 0);
+  assert.deepEqual(attempts, [1, 1]);
+  online = true;
+  h.send(session, event(2, text('第二条')));
+  await eventually(async () => (await readdir(folder)).length === 0);
+  assert.deepEqual(attempts, [1, 1, 1, 2]);
+  assert.deepEqual(wakes.delays, []);
+  online = false;
+  h.send(session, event(3, text('第三条')));
+  await eventually(() => wakes.delays.length > 0);
+  await h.stop();
+  assert.deepEqual(wakes.delays, []);
+  assert.equal((await readdir(folder)).length, 1);
+});
+
+test('an enqueue during failed delivery wakes the outbox without parallel sends', async t => {
+  const root = await sandbox(t);
+  const session = { id: 'main', header: { cwd: root } };
+  const wakes = timers(t), attempts = [];
+  const first = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', async (_, { body }) => {
+    attempts.push(JSON.parse(body).messageId);
+    if (attempts.length === 1) await first.promise;
+    return Response.json({ ok: attempts.length > 1 });
+  });
+  const h = host(t, root, { FAIRY_DREAM_URL: 'http://localhost', FAIRY_DREAM_TOKEN: token });
+  const folder = join(root, (await readdir(root)).find(name => name.startsWith('outbox-')));
+  h.send(session, event(1, text('第一条')));
+  await eventually(() => attempts.length === 1);
+  h.send(session, event(2, text('第二条')));
+  try {
+    await eventually(async () => (await readdir(folder)).filter(name => name.endsWith('.json')).length === 2);
+    assert.deepEqual(attempts, [1]);
+  } finally { first.resolve(); }
+  await eventually(async () => (await readdir(folder)).length === 0);
+  assert.deepEqual(attempts, [1, 1, 2]);
+  assert.deepEqual(wakes.delays, []);
 });
 
 test('refresh only this project, withdraw absent versions, never follow redirects', async t => {

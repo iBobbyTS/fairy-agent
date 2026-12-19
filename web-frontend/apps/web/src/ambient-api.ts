@@ -18,7 +18,17 @@ export interface Assistant {
   id: string;
   name: string;
   instruction?: string;
+  mainModelId: string | null;
+  classifierModelId: string | null;
+  emailThreadCount: number;
+  emailCharacterLimit: number;
+  chatHistoryCount: number;
   lastMessageAt?: string | null;
+}
+
+export interface AmbientModels {
+  models: {id: string; name: string}[];
+  defaultModel: string | null;
 }
 
 export type AssistantArtifact =
@@ -104,7 +114,7 @@ export type ScheduleTarget =
   | {module: 'chat'; title: string; organization: 'none' | 'group' | 'project'; collection_id?: string};
 
 export type RuleInput = {enabled: boolean} & (
-  | {type: 'connector'; sourceId: string; chatScope?: ChatScope; mustWhen: string; mustTask: string; mayWhen: string; mayTask: string; ignoreWhen: string}
+  | {type: 'connector'; sourceId: string; chatScope?: ChatScope; mustWhen: string; mustTask: string; askWhen: string; askTask: string; ignoreWhen: string}
   | {type: 'schedule'; schedule: Schedule; task: string; target?: ScheduleTarget}
 );
 

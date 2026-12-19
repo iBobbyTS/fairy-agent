@@ -31,9 +31,19 @@ Each account provides `<accountId>:mail` and `<accountId>:calendar`. Inbox sync 
 
 Calendar sync follows the primary calendar. On connection and when renewing its bounded window, it starts with the previous 30 days and the next 400 days. Calendar writing is limited to creating personal appointments and editing existing personal, non-recurring appointments. The connector does not send meeting invitations or delete calendar events. A delta removal means a previously tracked event left the calendar view. For moved or canceled events Graph can report a change or a removal.
 
-Account poll intervals default to five minutes and can be configured independently. The event log provides a monotonic cursor, and pages use stable event IDs so consumers can deduplicate delivery. Credential state, provider continuation and events survive service restarts. The service honors Microsoft rate-limit hints and reinitializes expired delta state.
+The service honors Microsoft rate-limit hints and reinitializes expired delta state.
 
 `POST /internal/v1/actions` accepts `sourceId`, `action`, and a structured `input` object. Calendar reads use `input.start` and `input.end` as optional ISO dates. Calendar writes require a unique `requestId`, a subject, and explicit offset timestamps. Updates also require the target event ID. Ambient auto-reply requires the matching `eventId` from the mail trigger. Outlook determines the recipients using its native reply operation. See the email provider integration contract for the shared mail tools and write behavior.
+
+## Sync settings and event delivery
+
+`GET /api/connectors/accounts` and `PATCH /api/connectors/accounts/{id}` use integer minutes (1–1440). `pollIntervalMinutes` controls Outlook mail, Gmail or Google Chat and defaults to **1** on new accounts. Outlook also has `calendarPollIntervalMinutes`, default **5**. A partial update leaves other intervals alone. Existing accounts keep their stored intervals; on upgrade the previous shared Outlook interval seeds both fields, including when it was explicitly set to five.
+
+Outlook and Google each schedule the earliest `next_poll` among connected sources that Ambient may read. With none, there is no polling timer. Startup, authorization, permission or interval changes, disconnection and completed polls recompute the deadline. Continuation pages can run immediately; sustained chains are paced and failures retry no sooner than the source interval or a longer provider retry hint. Credential state, provider checkpoints and event cursors survive restarts.
+
+Use the private service token (not the Chat token) for `GET /internal/v1/events?after=N&wait=25`. `wait` is optional, in whole seconds from 0 to 25. Omitting it or using 0 returns immediately. The response remains `{ events, cursor }`: up to 50 rows are scanned, with unreadable events filtered out. Always use the returned cursor, even for an empty filtered page. A page that advances the cursor returns immediately. Otherwise the request waits for a committed event or timeout. Set the client timeout above the requested wait.
+
+Run one Connector writer per database: a committed insert wakes all eligible requests in that process. A timeout without changes returns an empty page and the same cursor. A disconnected reader can resume from its last processed cursor and deduplicate by stable event ID. `GET /internal/v1/events/head` remains available for a new subscription.
 
 ## Gmail and Google Chat
 

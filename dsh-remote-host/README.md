@@ -25,7 +25,7 @@ The plugin uses the original session project directory, not the current shell di
 
 Only new top-level user messages and final visible assistant text are eligible. The plugin skips relays, injected context, reasoning, tool calls, raw attachments and interrupted responses. It filters common credential patterns, code and local paths before writing or sending. These checks cannot identify every secret in free text. Leave the integration disabled when messages must not leave the machine.
 
-Keep the `dreams/` directory beside the private Host registry local to each device. It contains a random device ID and a per-server outbox of filtered messages, not the service token. Delivery retries on startup, on new input and every 30 seconds until the service confirms receipt. No session history is uploaded on restart.
+Keep the `dreams/` directory beside the private Host registry local to each device. It contains a random device ID and a per-server outbox of filtered messages, not the service token. Delivery runs on startup and on new input. A failed delivery schedules a retry after 30 seconds; an empty outbox has no timer. No session history is uploaded on restart.
 
 Only the current project Dream is admitted. Current rules and explicit user requests or corrections take precedence. The Host retires missing or unavailable context, suppresses unchanged versions and rebuilds the current section after compaction. Context requests time out after 1.2 seconds.
 

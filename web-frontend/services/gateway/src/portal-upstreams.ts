@@ -109,7 +109,7 @@ function memoryMethods(path: string) {
 }
 
 function ambientMethods(path: string) {
-  if (path === '/sources' || path === '/sources/conversations') return ['GET'];
+  if (path === '/models' || path === '/sources' || path === '/sources/conversations') return ['GET'];
   if (path === '/schedules/preview') return ['POST'];
   if (path === '/assistants') return ['GET', 'POST'];
   if (/^\/assistants\/[\w-]+$/.test(path)) return ['GET', 'PATCH', 'DELETE'];

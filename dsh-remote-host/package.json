@@ -9,7 +9,7 @@
     "build:plugin": "node integrations/dsh/build-plugin.mjs",
     "check:plugin": "node integrations/dsh/build-plugin.mjs --check",
     "pack:plugin": "npm pack ./integrations/dsh/plugin",
-    "test": "node tests/smoke.mjs && node tests/device-updates.mjs && node --test tests/fairy-delegation.test.mjs tests/dreams.test.mjs"
+    "test": "node tests/smoke.mjs && node tests/device-updates.mjs && node --test tests/fairy-delegation.test.mjs tests/dreams.test.mjs tests/notifications.test.mjs"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

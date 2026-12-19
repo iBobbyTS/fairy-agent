@@ -1,6 +1,7 @@
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { deadline } from './deadline.mjs';
 
 const provider = z.enum(['codex', 'deepseek']);
 const until = z.number().int().nonnegative();
@@ -41,12 +42,16 @@ export function searchProviders(home: string, { url = process.env.CHAT_MODEL_MAN
 
   // Keep even acknowledged marks until expiry: the local projection may lag the POST.
   const reported: Marks = {};
+  const retryAt: Marks = {};
+  let started = false;
+  let lifetime = new AbortController();
+  const arm = deadline(() => void retry(), now);
   const inFlight = new Map<SearchProvider, Promise<void>>();
-  async function report(id: SearchProvider, deadline: number) {
+  async function report(id: SearchProvider, deadline: number, signal: AbortSignal) {
     if (!url || !token) return;
     try {
       const response = await request(new URL('/v1/search-providers/unavailable', url), {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+        method: 'POST', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider: id, until: deadline }),
       });
@@ -54,27 +59,48 @@ export function searchProviders(home: string, { url = process.env.CHAT_MODEL_MAN
       if (!response.ok) throw new Error();
       reported[id] = deadline;
     } catch {
+      if (signal.aborted) return;
+      if (marks[id] === deadline) retryAt[id] = now() + 5000;
       console.warn('[agent-chat] Could not report search cooldown for', id);
     }
   }
 
   function retry() {
+    let next = Infinity;
     for (const id of provider.options) {
       const deadline = marks[id];
-      if (!deadline || deadline <= now() || reported[id] === deadline || inFlight.has(id)) continue;
-      inFlight.set(id, report(id, deadline).finally(() => {
+      if (!url || !token || lifetime.signal.aborted || !deadline || deadline <= now() ||
+          reported[id] === deadline || inFlight.has(id)) continue;
+      const at = retryAt[id] ?? 0;
+      if (at > now()) {
+        if (at < deadline) next = Math.min(next, at);
+        continue;
+      }
+      inFlight.set(id, report(id, deadline, lifetime.signal).finally(() => {
         inFlight.delete(id);
-        if (marks[id] !== deadline) void retry();
+        if (started || marks[id] !== deadline) void retry();
       }));
     }
+    if (started) arm(next);
     return Promise.all(inFlight.values());
   }
 
   return {
     retry,
+    start() {
+      if (lifetime.signal.aborted) lifetime = new AbortController();
+      started = true;
+      void retry();
+      return () => {
+        started = false;
+        arm();
+        lifetime.abort();
+      };
+    },
     select: (policy: SearchPolicy) => selectSearch(policy, marks, now()),
     failed(id: SearchProvider, policy: SearchPolicy) {
       const time = now();
+      if ((marks[id] ?? 0) < time + policy.cooldownMs) delete retryAt[id];
       marks[id] = Math.max(marks[id] ?? 0, time + policy.cooldownMs);
       try {
         writeFileSync(path + '.new', JSON.stringify(marks), { mode: 0o600 });

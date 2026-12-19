@@ -53,6 +53,10 @@ interface PushMessage {
 }
 
 const DAY=86400000;
+type PollOutcome = 'active' | 'idle' | 'failed';
+interface PollState {delay: number; outcome: PollOutcome}
+const maxIdleDelay = 15_000;
+const maxFailureDelay = 120_000;
 const response=(data: unknown,status=200)=>Response.json(data,{status,headers:{'cache-control':'no-store'}});
 export function validSubscription(value: unknown): value is PushSubscription {
   if (!value || typeof value !== 'object') return false;
@@ -97,12 +101,13 @@ export class Notifications {
       const existing=await store.get<Subscriber>(key),all=await store.list({prefix:'sub:'});
       if(!existing&&all.size>=8)return response({error:'subscription_limit'},409);
       await store.put(key,{subscription:sub,since:existing?.since||Date.now(),language:language??existing?.language??'zh-CN'});
-      await store.setAlarm(Date.now()+1000);
+      if(!existing || await store.getAlarm()===null)await store.setAlarm(Date.now()+1000);
       return response({ok:true});
     }
     if(path==='/unsubscribe'){
       await store.delete(key);
       const jobs=await store.list({prefix:'job:'+id+':'});await removeKeys(store,[...jobs.keys()]);
+      await this.scheduleNext();
       return response({ok:true});
     }
     if(path==='/language'){
@@ -144,8 +149,28 @@ export class Notifications {
       throw error;
     }
   }
+  // A partial device outage must not slow down the devices that still answer. Persist the
+  // delay alongside the alarm so idle eviction cannot restart a failing mailbox at full speed.
+  private async scheduleNext(outcome?: PollOutcome) {
+    await this.state.storage.transaction(async tx => {
+      if (!(await tx.list({prefix: 'sub:', limit: 1})).size) {
+        await tx.delete('poll');
+        await tx.deleteAlarm();
+        return;
+      }
+      if (!outcome) return;
+      const previous = await tx.get<PollState>('poll');
+      const delay = outcome === 'failed'
+        ? previous?.outcome === 'failed' ? Math.min(maxFailureDelay, previous.delay * 2) : maxIdleDelay
+        : outcome === 'active' ? 3_000 : Math.min(maxIdleDelay, (previous?.delay ?? 3_000) * 2);
+      if (previous?.delay !== delay || previous.outcome !== outcome) await tx.put('poll', {outcome, delay});
+      await tx.setAlarm(Date.now() + delay);
+    });
+  }
   async alarm(){
     const store=this.state.storage;
+    let outcome: PollOutcome = 'failed';
+    let active = false, deliveryFailed = false;
     try{
       const subs=await store.list<Subscriber>({prefix:'sub:'});
       if(!subs.size)return;
@@ -170,6 +195,7 @@ export class Notifications {
             if(!Object.hasOwn(MESSAGES.en.kinds,event.kind)||typeof event.id!=='string'||event.id.length>200||typeof event.sessionId!=='string'||event.sessionId.length>200||!Number.isFinite(event.time)||event.time<Date.now()-DAY||event.time>Date.now()+60000)continue;
             const eventKey='seen:'+deviceId+':'+event.id;
             if(seen.has(eventKey))continue;
+            active=true;
             const watched=event.kind==='completed'&&open.has(event.sessionId);
             const project=typeof event.project==='string'?event.project.trim().slice(0,100):'';
             const name=typeof event.name==='string'?event.name.trim().slice(0,200):'';
@@ -200,15 +226,17 @@ export class Notifications {
           const url=job.event.kind==='completed'?completionUrl(job.deviceId,job.event.sessionId):'/#code/'+job.deviceId;
           const r=await this.send(sub.subscription,{title,body,tag:job.deviceId+':'+job.event.id,url});
           await r.body?.cancel();
-          if(r.ok){await store.delete(key);continue;}
+          if(r.ok){active=true;await store.delete(key);continue;}
           if([404,410].includes(r.status)){await store.delete(job.subKey);await store.delete(key);continue;}
         }catch{console.warn('Notification push temporarily unavailable');}
+        deliveryFailed=true;
         job.attempts++;await store.put(key,job);
       }
       const expired=[...seen].filter(([,time])=>time<Date.now()-DAY).map(([key])=>key);
       await removeKeys(store,expired);
+      if(onScreen.size && !deliveryFailed)outcome=active?'active':'idle';
     }finally{
-      if((await store.list({prefix:'sub:',limit:1})).size)await store.setAlarm(Date.now()+15000);
+      await this.scheduleNext(outcome);
     }
   }
 }

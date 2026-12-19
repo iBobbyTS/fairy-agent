@@ -54,35 +54,43 @@ type Post = (operation: 'ingest' | 'context', payload: Ingest | { scope: string 
 function outbox(ctx: DreamContext, path: string, post: Post, controller: AbortController) {
   let pending = Promise.resolve();
   let delivery: Promise<void> | undefined;
+  let retry: ReturnType<typeof setTimeout> | undefined;
   let dirty = false;
   const warn = () => console.warn('[fairy-dream] Local outbox unavailable.');
   async function drain() {
-    do {
-      dirty = false;
-      const files = await readdir(path);
-      for (const file of files.sort()) {
-        if (controller.signal.aborted) return;
-        if (!/^[0-9]+-[0-9]+-[a-f0-9]{64}[.]json$/.test(file)) continue;
-        const source = join(path, file);
-        const entry: Ingest = JSON.parse(await readFile(source, 'utf8'));
-        const reply = await post('ingest', entry).catch(() => undefined);
-        if (!reply || typeof reply !== 'object' || !('ok' in reply) || reply.ok !== true) return;
-        await unlink(source);
-      }
-    } while (dirty);
+    const files = await readdir(path);
+    for (const file of files.sort()) {
+      if (controller.signal.aborted) return false;
+      if (!/^[0-9]+-[0-9]+-[a-f0-9]{64}[.]json$/.test(file)) continue;
+      const source = join(path, file);
+      const entry: Ingest = JSON.parse(await readFile(source, 'utf8'));
+      const reply = await post('ingest', entry).catch(() => undefined);
+      if (!reply || typeof reply !== 'object' || !('ok' in reply) || reply.ok !== true) return false;
+      await unlink(source);
+    }
+    return true;
   }
   function flush() {
     if (controller.signal.aborted) return;
     if (delivery) { dirty = true; return; }
-    delivery = drain().catch(warn).finally(() => { delivery = undefined; });
+    clearTimeout(retry);
+    dirty = false;
+    delivery = drain().catch(() => { warn(); return false; }).then(drained => {
+      delivery = undefined;
+      if (controller.signal.aborted) return;
+      // An enqueue during the scan (even a failed one) gets its own wake.
+      if (dirty) flush();
+      else if (!drained) {
+        retry = setTimeout(flush, 30_000);
+        retry.unref();
+      }
+    });
   }
   ctx.effect(() => {
     flush();
-    const timer = setInterval(flush, 30_000);
-    timer.unref();
     return async () => {
-      clearInterval(timer);
       controller.abort();
+      clearTimeout(retry);
       await pending;
       await delivery;
     };
@@ -132,7 +140,7 @@ export function installDreams(ctx: DreamContext, dir: string, env = process.env)
     return scope;
   }
   ctx.on('session/event', (session, event) => {
-    if (!topLevel(session)) return;
+    if (controller.signal.aborted || !topLevel(session)) return;
     if (event.type === 'turn/start') scopes.delete(session);
     const entry = input(session, event, config.token);
     if (!entry) return;

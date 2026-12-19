@@ -47,6 +47,9 @@ export function createHttpHandler(service, { token, logger = console, now = Date
         } else if (req.method === 'GET' && parts.length === 4) {
           value = service.receipt(id(parts[3], 'request ID'));
         } else method();
+      } else if (key === 'api/ambient/models' && parts.length === 3) {
+        if (req.method !== 'GET') method();
+        value = service.models();
       } else if (key === 'api/ambient/sources' && parts.length === 3) {
         if (req.method !== 'GET') method();
         value = { sources: await service.sources() };

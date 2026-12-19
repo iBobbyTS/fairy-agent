@@ -64,6 +64,8 @@ export const settingsText = {
   notSynced: {en: 'Not yet synced', 'zh-CN': '尚未同步'},
   accountName: {en: 'Account name', 'zh-CN': '账号名称'},
   pollInterval: {en: 'Poll interval (minutes)', 'zh-CN': '轮询间隔（分钟）'},
+  mailPollInterval: {en: 'Email poll interval (minutes)', 'zh-CN': '邮件轮询间隔（分钟）'},
+  calendarPollInterval: {en: 'Calendar poll interval (minutes)', 'zh-CN': '日历轮询间隔（分钟）'},
   ambientMailSendNote: {en: 'Applies to a new message, a reply, a reply to all, a forward and an existing draft, as it does for Chat.', 'zh-CN': '与 Chat 一致：新邮件、回复、全部回复、转发和发送已有草稿。'},
   mail: {en: 'Mail', 'zh-CN': '邮件'},
   calendar: {en: 'Calendar (read-only)', 'zh-CN': '日历（只读）'},

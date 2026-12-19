@@ -21,7 +21,8 @@ export function openStore(path, encryptionKey) {
       generation INTEGER NOT NULL DEFAULT 0,
       connected_at INTEGER NOT NULL,
       allow_reply INTEGER NOT NULL DEFAULT 0,
-      poll_minutes INTEGER NOT NULL DEFAULT 5,
+      poll_minutes INTEGER NOT NULL DEFAULT 1,
+      calendar_poll_minutes INTEGER NOT NULL DEFAULT 5,
       status TEXT NOT NULL DEFAULT 'connected'
     );
     CREATE TABLE IF NOT EXISTS google_oauth_attempts (
@@ -124,6 +125,14 @@ export function openStore(path, encryptionKey) {
 
   if (!db.prepare('PRAGMA table_info(accounts)').all().some(entry => entry.name === 'provider')) {
     db.exec("ALTER TABLE accounts ADD COLUMN provider TEXT NOT NULL DEFAULT 'outlook'");
+  }
+
+  // Legacy Outlook used one interval for both sources. Preserve even an explicit five.
+  if (!db.prepare('PRAGMA table_info(accounts)').all().some(entry => entry.name === 'calendar_poll_minutes')) {
+    db.exec(`BEGIN IMMEDIATE;
+      ALTER TABLE accounts ADD COLUMN calendar_poll_minutes INTEGER NOT NULL DEFAULT 5;
+      UPDATE accounts SET calendar_poll_minutes = poll_minutes WHERE provider = 'outlook';
+      COMMIT;`);
   }
 
   return {

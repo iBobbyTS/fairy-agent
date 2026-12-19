@@ -35,6 +35,13 @@ test('Ambient and Outlook use private bindings and restrict callback navigation 
   const callback = '/api/connectors/outlook/callback?code=fixture&state=example';
   const navigation = {'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document'};
   assert.equal((await call('/api/ambient/assistants', 'GET', {}, {})).status, 403);
+  const models = '/api/ambient/models';
+  assert.equal((await call(models, 'GET', {}, {})).status, 403);
+  assert.equal((await call(models, 'GET', {'sec-fetch-site': 'cross-site'})).status, 403);
+  assert.equal((await call(models, 'POST', {origin})).status, 405);
+  assert.equal((await call(models + '/providers')).status, 404);
+  assert.equal((await call('/api/connectors/internal/v1/events?after=0&wait=25')).status, 404);
+  assert.equal((await call(models)).status, 200);
   const conversations = '/api/ambient/sources/conversations?source=google%3Achat';
   assert.equal((await call(conversations, 'GET', {}, {})).status, 403);
   assert.equal((await call(conversations, 'GET')).status, 200);
@@ -72,6 +79,7 @@ test('Ambient and Outlook use private bindings and restrict callback navigation 
     assert.equal((await call('/api/connectors/' + group + '/callback', 'GET', navigation)).status, 403);
   }
   assert.deepEqual(forwarded, [
+    ['8784', '/api/ambient/models', 'GET'],
     ['8784', '/api/ambient/sources/conversations', 'GET'],
     ['8784', '/api/ambient/assistants', 'POST'], ['8789', '/api/connectors/accounts', 'GET'],
     ...Array.from({length: 4}, () => ['8789', '/api/connectors/outlook/callback', 'GET']),

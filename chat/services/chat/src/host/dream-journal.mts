@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { deadline } from './deadline.mjs';
 import type { Delivery, DreamClient, DreamEvent } from './dream-client.mjs';
 import { chatScope, type Thread, type ThreadStore } from './store.mjs';
 import { memoryText } from './memory-turn.mjs';
@@ -21,8 +22,10 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
   `);
   const remember = db.prepare('INSERT OR REPLACE INTO origins VALUES (?, ?)');
   const enqueue = db.prepare('INSERT INTO deliveries(thread, body) VALUES (?, ?)');
-  const pending = db.prepare(`SELECT seq, body, attempts FROM deliveries AS item WHERE due <= ?
-    AND NOT EXISTS (SELECT 1 FROM deliveries WHERE thread = item.thread AND seq < item.seq) ORDER BY seq LIMIT 1`);
+  // A later item with due = 0 is blocked by a deferred head and must not wake the worker.
+  const head = `NOT EXISTS (SELECT 1 FROM deliveries WHERE thread = item.thread AND seq < item.seq)`;
+  const pending = db.prepare(`SELECT seq, body, attempts FROM deliveries AS item WHERE due <= ? AND ${head} ORDER BY seq LIMIT 1`);
+  const next = db.prepare(`SELECT min(due) AS due FROM deliveries AS item WHERE ${head}`);
   const sent = db.prepare('DELETE FROM deliveries WHERE seq = ?');
   const retry = db.prepare('UPDATE deliveries SET attempts = attempts + 1, due = ? WHERE seq = ?');
   const expired = db.prepare('DELETE FROM recent WHERE at < ?');
@@ -43,7 +46,8 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
     SELECT thread, branch, message, at, text FROM ranked WHERE rank <= 6 ORDER BY latest DESC, thread, rank`);
   const controller = new AbortController();
   let job: Promise<void> | undefined;
-  let timer: NodeJS.Timeout | undefined;
+  let started = false;
+  const arm = deadline(() => void flush(), now);
 
   function transaction(work: () => void) {
     db.exec('BEGIN IMMEDIATE');
@@ -66,9 +70,20 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
       }
     }
   }
-  function flush() {
-    return job ??= drain().catch(() => console.warn('[agent-chat] Dream delivery deferred.'))
-      .finally(() => { job = undefined; });
+  function flush(): Promise<void> {
+    if (job) return job;
+    arm();
+    return job = Promise.resolve().then(drain).then(() => {
+      job = undefined;
+      if (!started) return;
+      // Recheck after releasing the worker: a commit can land as drain returns.
+      const due = next.get()?.due;
+      if (typeof due === 'number') arm(due);
+    }).catch(() => {
+      job = undefined;
+      console.warn('[agent-chat] Dream delivery deferred.');
+      if (started) arm(now() + 2000);
+    });
   }
   function changed(threadId: string, thread?: Thread) {
     transaction(() => {
@@ -84,7 +99,7 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
         queue({ operation: 'move', data: { threadId, scope } });
       }
     });
-    if (timer) void flush();
+    if (started) void flush();
   }
   // Repair the crash window between committing the thread index and scheduling move/detach.
   expired.run(now() - fortnight);
@@ -95,13 +110,14 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
   return {
     changed, flush,
     start() {
-      if (client) {
-        timer = setInterval(flush, 2000);
+      if (client && !controller.signal.aborted) {
+        started = true;
         void flush();
       }
     },
     async close() {
-      clearInterval(timer);
+      started = false;
+      arm();
       controller.abort();
       await job;
       db.close();
@@ -114,6 +130,7 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
           if (store.get(threadId)) tombstone.run(threadId, branchId, messageId, now());
         }
       });
+      if (started) void flush();
     },
     ingest(event: DreamEvent) {
       const thread = store.get(event.threadId);
@@ -124,7 +141,7 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
         remember.run(thread.id, scope);
         queue({ operation: 'ingest', data: { ...event, scope } });
       });
-      if (timer) void flush();
+      if (started) void flush();
     },
     user({ threadId, branchId, messageId, at, user }: DreamEvent) {
       if (!user) return;

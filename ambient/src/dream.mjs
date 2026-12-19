@@ -1,4 +1,5 @@
 import { peerClient } from './interop.mjs';
+import { deadline } from './deadlines.mjs';
 
 // Unlike the other peers, Dream must never inherit an interop credential.
 export function createDreamClient(env = process.env) {
@@ -106,10 +107,18 @@ export function createDreamOutbox({ client, store, now, logger }) {
     }
   }
 
+  const arm = deadline(now, flush, logger);
   function flush() {
     if (sending || signal.aborted) return;
-    sending = send().catch(() => logger.warn('Could not flush Ambient Dream evidence.'))
-      .finally(() => { sending = undefined; });
+    arm();
+    let failed = false;
+    sending = send().catch(() => {
+      logger.warn('Could not flush Ambient Dream evidence.');
+      failed = true;
+    }).finally(() => {
+      sending = undefined;
+      if (!signal.aborted) arm(failed ? now() + 30_000 : store.nextDream());
+    });
   }
 
   function record(run, input, output, { eventId = run.id, excluded } = {}) {
@@ -123,5 +132,5 @@ export function createDreamOutbox({ client, store, now, logger }) {
     } catch { logger.warn('Could not queue Ambient Dream evidence.'); }
   }
 
-  return { record, flush, stop() { control.abort(); return sending; } };
+  return { record, flush, stop() { control.abort(); arm(); return sending; } };
 }

@@ -116,7 +116,22 @@ export function createConnectorServer({ connector, token, chatToken, returnUrl =
       }
       if (method === 'GET' && pathname === '/internal/v1/sources') return json(res, 200, { sources: connector.sources() });
       if (method === 'GET' && pathname === '/internal/v1/events/head') return json(res, 200, { cursor: connector.head() });
-      if (method === 'GET' && pathname === '/internal/v1/events') return json(res, 200, connector.eventsAfter(Number(url.searchParams.get('after') ?? 0)));
+      if (method === 'GET' && pathname === '/internal/v1/events') {
+        const after = Number(url.searchParams.get('after') ?? 0);
+        const wait = url.searchParams.get('wait') ?? '0';
+        if (!/^\d{1,2}$/.test(wait) || Number(wait) > 25) throw new ConnectorError(400, 'Invalid event wait');
+        if (!Number(wait)) return json(res, 200, connector.eventsAfter(after));
+        const controller = new AbortController();
+        const cancel = () => controller.abort();
+        res.once('close', cancel);
+        try {
+          const page = await connector.waitForEvents(after, Number(wait), controller.signal);
+          if (!res.destroyed) json(res, 200, page);
+        } finally {
+          res.off('close', cancel);
+        }
+        return;
+      }
       if (method === 'POST' && pathname === '/internal/v1/actions') return json(res, 200, { result: await connector.runAction(await readJson(req, 1024 * 1024)) });
       return json(res, 404, { error: 'Connector route not found' });
     } catch (error) {
@@ -142,22 +157,16 @@ function start() {
   const server = createConnectorServer({ connector, token: env.FAIRY_INTEROP_TOKEN, chatToken: env.FAIRY_CHAT_CONNECTOR_TOKEN, returnUrl: env.OUTLOOK_RETURN_URL });
   const host = env.CONNECTOR_HOST ?? '127.0.0.1';
   const port = Number(env.CONNECTOR_PORT ?? 8789);
-  const poll = () => connector.poll().catch(() => console.error('Outlook poll could not finish'));
-  let googlePoll;
-  function pollGoogle() {
-    googlePoll ??= connector.googleAccounts.poll().catch(() => console.error('Google connector poll could not finish'))
-      .finally(() => { googlePoll = undefined; });
-    return googlePoll;
-  }
-  const timer = setInterval(() => { void poll(); void pollGoogle(); }, 5000);
   server.listen(port, host, () => {
     console.log(`Fairy Connector listening on ${host}:${port}`);
-    void poll();
-    void pollGoogle();
+    connector.startPolling();
   });
+  let stopping = false;
   function stop() {
-    clearInterval(timer);
-    server.close(() => void Promise.allSettled([connector.poll(), googlePoll]).then(() => store.db.close()));
+    if (stopping) return;
+    stopping = true;
+    const drained = connector.stop();
+    server.close(() => void drained.then(() => store.db.close()));
   }
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);

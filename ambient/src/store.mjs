@@ -23,6 +23,7 @@ export function createStore(path) {
   const status = db.prepare('SELECT data FROM records WHERE kind = ? AND status = ? ORDER BY sequence');
   // Dream retries use the indexed status column for their next due time (UTC ISO), oldest first.
   const dueDreams = db.prepare("SELECT data FROM records WHERE kind = 'dream' AND status <= ? ORDER BY status, sequence LIMIT 16");
+  const nextDream = db.prepare("SELECT min(status) AS due FROM records WHERE kind = 'dream'");
   const write = db.prepare(`
     INSERT INTO records (kind, id, owner, status, data) VALUES (?, ?, ?, ?, ?)
     ON CONFLICT (kind, id) DO UPDATE SET owner = excluded.owner, status = excluded.status, data = excluded.data
@@ -40,6 +41,7 @@ export function createStore(path) {
     all: kind => values(all.all(kind)),
     byStatus: (kind, state) => values(status.all(kind, state)),
     dueDreams: now => values(dueDreams.all(new Date(now).toISOString())),
+    nextDream: () => Date.parse(nextDream.get().due),
     remove: (kind, id) => remove.run(kind, id),
     removeOwned: (kind, owner) => removeOwned.run(kind, owner),
     atomic(work) {

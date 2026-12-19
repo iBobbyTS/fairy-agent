@@ -38,7 +38,7 @@ import { branchPoints, buildTranscript, callsTools, textOf, lastAnswerEndAt, pro
   HISTORY_TOOL, MEMORY_TOOL, UPDATE_MEMORY_TOOL, QUESTION_TOOL } from './projection.mjs';
 import { transcriptPage, type TranscriptCursor } from './transcript.mjs';
 import { classifyFirstMessage, firstTurnOrganizer } from './classification.mjs';
-import { loadModelSettings } from './model-settings.mjs';
+import { loadModelSettings, modelQueueRetries } from './model-settings.mjs';
 import { createModelProviders } from './model-providers.mjs';
 import { readModelProjection } from './model-projection.mjs';
 import { codexExpiry, providerTools, registerProviderTools, withToolDescription } from './provider-tools.mjs';
@@ -237,10 +237,16 @@ export function apply(ctx: Context) {
     if (!state.failed && reason === 'completed') return { status: 'completed' as const };
     return { status: 'failed' as const, detail: 'The Chat run did not finish. Open the result for details.' };
   }
-  function waitFor(state: BranchState, idle: () => boolean, signal: AbortSignal) {
+  const waitingBranches = new Set<() => void>();
+  function available(threadId: string) {
+    const thread = store.get(threadId);
+    return thread && !thread.archived;
+  }
+  function waitFor(state: BranchState, idle: () => boolean, signal: AbortSignal, threadId?: string) {
     return new Promise<void>((resolve, reject) => {
+      signal.throwIfAborted();
       const check = () => {
-        if (!idle()) return;
+        if (!idle() && (!threadId || available(threadId))) return;
         release();
         resolve();
       };
@@ -248,9 +254,11 @@ export function apply(ctx: Context) {
       const release = () => {
         signal.removeEventListener('abort', abort);
         state.watchers.delete(check);
+        waitingBranches.delete(check);
       };
       signal.addEventListener('abort', abort, { once: true });
       state.watchers.add(check);
+      if (threadId) waitingBranches.add(check);
       check();
     });
   }
@@ -262,8 +270,10 @@ export function apply(ctx: Context) {
     if (!thread || !branch) return { status: 'failed' as const, detail: 'The chat of this task was deleted or archived.' };
     reportThread(thread.id);
     const state = await load(thread.id, branch);
-    await waitFor(state, () => !busy(state) && !state.queue.length && !state.queueActive, signal);
+    const idle = () => !busy(state) && !state.queue.length && !state.queueActive;
+    while (!idle() && available(threadId)) await waitFor(state, idle, signal, threadId);
     signal.throwIfAborted();
+    if (!available(threadId)) return { status: 'failed' as const, detail: 'The chat of this task was deleted or archived.' };
     const startSeq = state.agent.session.seq;
     const stop = () => state.task?.abort();
     signal.addEventListener('abort', stop, { once: true });
@@ -277,17 +287,17 @@ export function apply(ctx: Context) {
     }
   }
   // An Ambient assistant starts the task when it is idle, or takes it into the conversation it is running.
-  async function sendToAmbient(task: ScheduledTask, assistantId: string) {
+  async function sendToAmbient(task: ScheduledTask, assistantId: string, signal: AbortSignal) {
     if (!delegations?.ambient) return { status: 'failed' as const, detail: 'Ambient is not configured for this Chat.' };
     const path = '/api/ambient/assistants/' + encodeURIComponent(assistantId) + '/messages';
     await delegations.remote('ambient', path, { text: task.prompt,
-      source: { module: 'chat', kind: 'schedule', taskId: task.id, taskName: task.name } } as RequestBody);
+      source: { module: 'chat', kind: 'schedule', taskId: task.id, taskName: task.name } } as RequestBody, signal);
     return { status: 'completed' as const, detail: 'The task was handed to the Ambient assistant, which runs it now or with its current conversation.' };
   }
   const scheduledTasks = createScheduledTasks(join(home, 'chat-scheduled-tasks.json'), async (task, reportThread, signal) => {
     const target = task.target;
     if (target?.kind === 'thread') return runInExistingChat(task, target.threadId, reportThread, signal);
-    if (target?.kind === 'ambient') return sendToAmbient(task, target.assistantId);
+    if (target?.kind === 'ambient') return sendToAmbient(task, target.assistantId, signal);
     signal.throwIfAborted();
     const state = await create({ meta: { cwd } });
     signal.throwIfAborted();
@@ -699,7 +709,9 @@ export function apply(ctx: Context) {
   const connectors = connectorUrl && connectorToken ? createConnectorTools(connectorUrl, connectorToken, connectorRun,
     undefined, (reference, sessionId) => artifacts.recordEmailDraft({ ...reference, source: artifactSource(sessionId) })) : undefined;
   for (const { definition } of connectors?.tools ?? []) allowedTools.push(definition.name);
-  modelSettings.onChange(() => { for (const state of states.values()) runQueue(state); });
+  const queueRetries = modelQueueRetries(Boolean(projection), runQueue);
+  modelSettings.onChange(queueRetries.changed);
+  ctx.effect(() => queueRetries.close);
   ctx.on('agent/pre-step', async ({ agent, messages, signal, modelSelection }, next) => {
     const state = states.get(agent.id);
     if (!state) return next();
@@ -817,6 +829,7 @@ export function apply(ctx: Context) {
   }
   store.onChange = () => {
     chatSearch.markStoreDirty();
+    for (const check of waitingBranches) check();
     for (const sessionId of searchVariants.keys()) syncSearchVariant(sessionId);
   };
 
@@ -1226,6 +1239,7 @@ export function apply(ctx: Context) {
     if (queue.length) queues.write(state.agent.id, queue);
     else queues.remove(state.agent.id);
     state.queue = queue;
+    if (!queue.length) queueRetries.forget(state);
     notify(state);
   }
 
@@ -1274,6 +1288,7 @@ export function apply(ctx: Context) {
 
   function runQueue(state: BranchState) {
     if (scheduledSessions.has(state.agent.id) || busy(state) || state.queueActive || state.queuePromotion || !state.queue.length || !state.queueOwner) return;
+    queueRetries.forget(state);
     const { threadId, branchId } = state.queueOwner;
     const next = state.queue[0];
     state.queueActive = next.message.id;
@@ -1282,6 +1297,7 @@ export function apply(ctx: Context) {
     } catch (error) {
       state.queueActive = undefined;
       console.error('[agent-chat] Could not start a queued message', error);
+      queueRetries.hold(state, queueRetries.revision);
       state.failed = true;
       notify(state);
     }
@@ -1303,6 +1319,7 @@ export function apply(ctx: Context) {
     { mode, ids = [], attachments = [], selection, queued, delegationId, scheduledTurn }: SubmitOptions = {}) {
     dispatchable(state);
     const controller = new AbortController();
+    const modelRevision = queueRetries.revision;
     const continuation = mode === 'continue';
     const scheduled = scheduledSessions.has(state.agent.id) || scheduledTurn === true;
     state.scheduledTurn = scheduled;
@@ -1424,7 +1441,8 @@ export function apply(ctx: Context) {
           }
         }
         notify(state);
-        if (!holdQueued) runQueue(state);
+        if (holdQueued) queueRetries.hold(state, modelRevision);
+        else runQueue(state);
       }
     })();
   }
@@ -1547,6 +1565,7 @@ export function apply(ctx: Context) {
       widgets.remove(sessionId);
       queues.remove(sessionId);
       if (!state) continue;
+      queueRetries.forget(state);
       states.delete(sessionId);
       searchVariants.delete(sessionId);
       edits.discard(sessionId);
@@ -1740,7 +1759,7 @@ export function apply(ctx: Context) {
       if (!branch) throw new HttpError(404, 'The source Chat branch is unavailable.');
       await appendDelegationNotice(await load(threadId, branch), requestId, text);
     },
-    async deliver({ requestId, source, target, instruction }, createNewThread, report, options) {
+    async deliver({ requestId, source, target, instruction }, createNewThread, report, options, signal) {
       const { threadId, branchId } = target;
       if (!store.get(threadId) && createNewThread) {
         const state = await create({ meta: { cwd } });
@@ -1758,12 +1777,17 @@ export function apply(ctx: Context) {
       const branch = thread.branches.find(item => item.id === branchId);
       if (!branch || thread.archived) return 'failed';
       const state = await load(threadId, branch);
+      signal.throwIfAborted();
       const sender = options?.name ? 'The scheduled task ' + JSON.stringify(options.name) + ' in Ambient' : 'Ambient ' + (source.assistantId ?? '');
       if (target.mode === 'notice') {
         await appendDelegationNotice(state, requestId, `**${sender}**\n\n${instruction}`);
         return 'completed';
       }
-      if (busy(state) || state.queue.length) return 'queued';
+      // Waiting does not claim the receipt. Recheck after every wake: another waiter can win the branch.
+      const idle = () => !busy(state) && !state.queue.length;
+      while (!idle() && available(threadId)) await waitFor(state, idle, signal, threadId);
+      signal.throwIfAborted();
+      if (!available(threadId)) return 'failed';
       const startSeq = state.agent.session.seq;
       report('running');
       submit(state, threadId, branchId,
@@ -2122,13 +2146,7 @@ export function apply(ctx: Context) {
   ctx.inject(['credentials'], () => {
     ctx.effect(() => scheduledTasks.start());
     if (delegations) ctx.effect(() => delegations.start());
-    if (projection) ctx.effect(() => {
-      const interval = setInterval(() => {
-        void cooldowns.retry();
-        for (const state of states.values()) runQueue(state);
-      }, 5000);
-      return () => clearInterval(interval);
-    });
+    if (projection) ctx.effect(() => cooldowns.start());
     ctx.effect(() => {
       const controller = new AbortController();
       const rebuild = (async () => {

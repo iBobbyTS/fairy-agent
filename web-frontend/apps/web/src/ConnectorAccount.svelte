@@ -2,7 +2,7 @@
   import {untrack} from 'svelte';
   import TimeText from '@agent/ui/TimeText.svelte';
   import {errorText, requestJson, routeId} from './ambient-api.ts';
-  import {authorizeConnector, connectorName, connectorProvider, sourceKinds, type Account, type AccountPatch, type ConnectorConsumer, type Permission} from './connectors.ts';
+  import {authorizeConnector, connectorName, connectorProvider, sourceKinds, type Account, type AccountPatch, type ConnectorConsumer, type Permission, type PollInterval} from './connectors.ts';
   import {ambientErrorMessage} from './i18n/ambient.ts';
   import {language} from './i18n/index.ts';
   import {settingsTranslator, type SettingsKey} from './i18n/settings.ts';
@@ -18,7 +18,6 @@
   } = $props();
   let t = $derived(settingsTranslator($language));
   let labelDraft = $state(untrack(() => account.label));
-  let intervalDraft = $state<number | undefined>(untrack(() => account.pollIntervalMinutes));
   let pending = $state(0);
   let action = $state(false);
   let error = $state<SettingsKey>();
@@ -32,6 +31,9 @@
   const retries = new Map<string, () => void>();
   let path = $derived('/api/connectors/accounts/' + routeId(account.id));
   let provider = $derived(connectorProvider(account));
+  const intervals = $derived<PollInterval[]>(provider === 'outlook' ? ['pollIntervalMinutes', 'calendarPollIntervalMinutes'] : ['pollIntervalMinutes']);
+  const intervalLabel = (key: PollInterval) => t(key === 'calendarPollIntervalMinutes' ? 'calendarPollInterval'
+    : provider === 'outlook' ? 'mailPollInterval' : 'pollInterval');
   let permissionKeys = $derived<Permission[]>(provider === 'outlook' ? ['mailRead', 'mailDraft', 'mailSend', 'calendarRead', 'calendarWrite']
     : provider === 'gmail' ? ['mailRead', 'mailDraft', 'mailSend'] : ['chatRead']);
   const consumers = ['chat', 'ambient'] as const;
@@ -81,14 +83,15 @@
     });
   }
 
-  function saveInterval(input: HTMLInputElement) {
-    const pollIntervalMinutes = input.valueAsNumber;
-    if (!input.checkValidity() || !Number.isInteger(pollIntervalMinutes)) {
-      intervalDraft = account.pollIntervalMinutes;
+  function saveInterval(key: PollInterval, input: HTMLInputElement) {
+    const minutes = input.valueAsNumber;
+    const restore = () => { input.value = String(account[key] ?? ''); };
+    if (!input.checkValidity() || !Number.isInteger(minutes)) {
+      restore();
       return;
     }
-    save('interval', () => t('pollInterval'), {pollIntervalMinutes}, () => {
-      if (intervalDraft === pollIntervalMinutes) intervalDraft = account.pollIntervalMinutes;
+    save(key, () => intervalLabel(key), {[key]: minutes}, () => {
+      if (input.valueAsNumber === minutes) restore();
     });
   }
 
@@ -165,12 +168,15 @@
           onchange={event => saveName(event.currentTarget)} onkeydown={blurOnEnter} />
       </SettingsField>
     </SettingsRow>
-    <SettingsRow stacked>
-      <SettingsField label={t('pollInterval')}>
-        <input type="number" bind:value={intervalDraft} min="1" max="1440" step="1" required disabled={action}
-          onchange={event => saveInterval(event.currentTarget)} onkeydown={blurOnEnter} />
-      </SettingsField>
-    </SettingsRow>
+    {#each intervals as key (key)}
+      {@const minutes = account[key]}
+      <SettingsRow stacked>
+        <SettingsField label={intervalLabel(key)}>
+          <input type="number" name={key} value={minutes} min="1" max="1440" step="1" required disabled={action}
+            onchange={event => saveInterval(key, event.currentTarget)} onkeydown={blurOnEnter} />
+        </SettingsField>
+      </SettingsRow>
+    {/each}
     {#each sourceKinds(provider) as kind}
       {@const source = account.sources?.find(item => item.kind === kind)}
       <SettingsRow>

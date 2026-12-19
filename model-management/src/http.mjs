@@ -6,6 +6,8 @@ import { HttpError } from './http-error.mjs';
 import { searchSettings } from './search.mjs';
 
 const hash = value => createHash('sha256').update(value).digest();
+const MAX_TIMEOUT = 2_147_483_647;
+const AUTH_CHECK_MS = 60_000;
 const jsonHeaders = {
   'Cache-Control': 'no-store',
   'Content-Type': 'application/json; charset=utf-8',
@@ -42,17 +44,24 @@ async function readBody(req) {
 }
 
 export function modelServer({ providers, assignments, searchState, publish, checkCodex,
-  adminToken, serviceToken, panelPath, reportError, retryMs = 30_000 }) {
+  watchCodex, adminToken, serviceToken, panelPath, reportError, retryMs = 30_000, maxRetryMs }) {
   const authorize = configuredAuth(adminToken, 'MODEL_ADMIN_TOKEN');
   const authorizeService = serviceToken && configuredAuth(serviceToken, 'MODEL_SERVICE_TOKEN');
   const retryDelay = Number.isFinite(retryMs) && retryMs > 0 ? retryMs : 30_000;
+  const retryLimit = Number.isFinite(maxRetryMs) && maxRetryMs >= retryDelay
+    ? maxRetryMs : Math.min(300_000, retryDelay * 16);
   let lastMutation = Promise.resolve();
   let published = false;
   // Whether the published files are known to match the saved settings. A write that saved the settings and then
   // could not publish leaves the settings ahead of the files until a publish succeeds.
   let settled = true;
   let retryTimer;
+  let retryAttempt = 0;
   let codexTimer;
+  let codexRunning = false;
+  let codexAgain = false;
+  let watchingCodex = false;
+  let stopCodexWatch;
   let stopped = false;
 
   function mutate(change) {
@@ -62,9 +71,11 @@ export function modelServer({ providers, assignments, searchState, publish, chec
   }
 
   /** Publish again on its own after a failure, and re-read the catalogue while a provider stays unavailable, so
-   *  the published files recover without another settings write. */
+   *  the published files recover without another settings write. Retry delays grow up to retryLimit. */
   function retryLater() {
     if (stopped || retryTimer !== undefined) return;
+    const delay = Math.min(retryLimit, retryDelay * 2 ** Math.min(retryAttempt, 16));
+    retryAttempt++;
     retryTimer = setTimeout(() => {
       retryTimer = undefined;
       mutate(async () => {
@@ -74,8 +85,14 @@ export function modelServer({ providers, assignments, searchState, publish, chec
         reportError();
         retryLater();
       });
-    }, retryDelay);
+    }, delay);
     retryTimer.unref?.();
+  }
+
+  function cancelRetry() {
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
+    retryAttempt = 0;
   }
 
   async function publishConfiguration(snapshot) {
@@ -85,6 +102,10 @@ export function modelServer({ providers, assignments, searchState, publish, chec
       await publish(snapshot.entries, { ...snapshot, search });
       published = true;
       settled = true;
+      // A complete publication needs no later retry; a provider that could not be enumerated
+      // still needs one so its models and credentials recover without another settings write.
+      if (snapshot.unavailable?.size > 0) retryLater();
+      else cancelRetry();
       return search;
     } catch (error) {
       // The settings may have been saved ahead of the files. They are reconciled by the next publish, and until
@@ -92,22 +113,57 @@ export function modelServer({ providers, assignments, searchState, publish, chec
       settled = false;
       retryLater();
       throw error;
-    } finally {
-      if (snapshot?.unavailable.size > 0) retryLater();
     }
   }
 
+  function clearCodexTimer() {
+    clearTimeout(codexTimer);
+    codexTimer = undefined;
+  }
+
+  function scheduleCodex(at) {
+    clearCodexTimer();
+    if (stopped || !Number.isFinite(at)) return;
+    const wait = Math.min(MAX_TIMEOUT, Math.max(0, at - Date.now()));
+    codexTimer = setTimeout(() => {
+      codexTimer = undefined;
+      // A deadline farther away than the largest timer was clamped; keep waiting for it.
+      if (Date.now() < at) { scheduleCodex(at); return; }
+      monitor().catch(reportError);
+    }, wait);
+    codexTimer.unref?.();
+  }
+
+  function wakeCodex() {
+    if (stopped) return;
+    if (codexRunning) { codexAgain = true; return; }
+    clearCodexTimer();
+    monitor().catch(reportError);
+  }
+
   async function monitor(initial = false) {
+    if (stopped) return;
+    if (codexRunning) { codexAgain = true; return; }
+    codexRunning = true;
+    codexAgain = false;
+    let nextCheckAt;
     try {
       const document = await checkCodex();
       if (stopped) return;
+      nextCheckAt = checkCodex.nextCheckAt;
       await mutate(async () => {
         if (providers.updateCodex(document) || initial) await publishConfiguration();
       });
     } finally {
+      codexRunning = false;
       if (!stopped) {
-        codexTimer = setTimeout(() => monitor().catch(reportError), 60_000);
-        codexTimer.unref();
+        if (codexAgain) {
+          codexAgain = false;
+          monitor().catch(reportError);
+        } else {
+          // Custom checkers can still omit the computed deadline; keep a bounded fallback.
+          scheduleCodex(Number.isFinite(nextCheckAt) ? nextCheckAt : Date.now() + AUTH_CHECK_MS);
+        }
       }
     }
   }
@@ -185,12 +241,21 @@ export function modelServer({ providers, assignments, searchState, publish, chec
   });
   server.on('close', () => {
     stopped = true;
-    clearTimeout(codexTimer);
+    clearCodexTimer();
     clearTimeout(retryTimer);
     retryTimer = undefined;
+    if (typeof stopCodexWatch === 'function') stopCodexWatch();
+    stopCodexWatch = undefined;
+    watchingCodex = false;
   });
   return {
     server,
-    initialize: () => checkCodex ? monitor(true) : mutate(() => publishConfiguration()),
+    initialize: () => {
+      if (checkCodex && typeof watchCodex === 'function' && !watchingCodex) {
+        watchingCodex = true;
+        stopCodexWatch = watchCodex(wakeCodex);
+      }
+      return checkCodex ? monitor(true) : mutate(() => publishConfiguration());
+    },
   };
 }

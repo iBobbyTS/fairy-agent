@@ -2,6 +2,7 @@ import type { IncomingMessage } from 'node:http';
 import { join } from 'node:path';
 import { statfs } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
+import { deadline } from './deadline.mjs';
 import type { createFiles } from './files.mjs';
 import { fileIdPattern } from './files.mjs';
 import type { createProjectSources } from './project-sources.mjs';
@@ -42,10 +43,17 @@ export function createResourceUploads(directory: string, files: ReturnType<typeo
   const lifetime = new AbortController();
   const operations = new Set<Promise<unknown>>();
   let publication: Promise<void> | undefined;
+  const arm = deadline(wake);
+  let cleanupRetry = 0;
+  let requested = false;
 
   function track<T>(promise: Promise<T>) {
     operations.add(promise);
-    void promise.then(() => operations.delete(promise), () => operations.delete(promise));
+    const settled = () => {
+      operations.delete(promise);
+      scheduleCleanup();
+    };
+    void promise.then(settled, settled);
     return promise;
   }
 
@@ -79,11 +87,33 @@ export function createResourceUploads(directory: string, files: ReturnType<typeo
     }
   }
 
-  function wake() {
+  function scheduleCleanup() {
     if (publication || lifetime.signal.aborted) return;
-    publication = new Promise<void>(resolve => setImmediate(resolve)).then(publish)
-      .catch(() => console.error('[agent-chat] Could not process upload publications'))
-      .finally(() => { publication = undefined; });
+    if (cleanupRetry > Date.now()) return arm(cleanupRetry);
+    try { arm(uploads.nextCleanup()); } catch {
+      console.error('[agent-chat] Could not schedule upload cleanup');
+      arm(Date.now() + 15 * 60_000);
+    }
+  }
+
+  // Publish before reaping: a finalized upload can still be streaming its staging file.
+  function wake() {
+    if (lifetime.signal.aborted) return;
+    if (publication) { requested = true; return; }
+    arm();
+    publication = new Promise<void>(resolve => setImmediate(resolve)).then(async () => {
+      await publish();
+      if (lifetime.signal.aborted || Date.now() < cleanupRetry) return;
+      const next = uploads.nextCleanup();
+      if (next !== undefined && next <= Date.now()) await uploads.reapExpired();
+    }).catch(() => {
+      console.error('[agent-chat] Could not process pending uploads');
+      cleanupRetry = Date.now() + 15 * 60_000;
+    }).finally(() => {
+      publication = undefined;
+      if (requested) { requested = false; wake(); }
+      else scheduleCleanup();
+    });
   }
   function checkedJob(owner: string, id: string, target: Target) {
     const job = find.get(id) as Job | undefined;
@@ -92,15 +122,11 @@ export function createResourceUploads(directory: string, files: ReturnType<typeo
     }
     return job;
   }
-  const cleanup = setInterval(() => {
-    if (!publication) void track(uploads.reapExpired()).catch(() => console.error('[agent-chat] Could not clean up expired uploads'));
-  }, 15 * 60_000);
-  cleanup.unref();
   wake();
 
   return {
     async close() {
-      clearInterval(cleanup);
+      arm();
       lifetime.abort();
       await Promise.allSettled([...operations, publication]);
       db.close();
@@ -114,7 +140,7 @@ export function createResourceUploads(directory: string, files: ReturnType<typeo
         throw new HttpError(400, 'Supply the filename, size, and upload checksum.');
       }
       const target = targetOf(input);
-      return uploads.create({ ...uploadScope(owner, target), name, bytes, manifest, confirmed: confirmed === true,
+      const upload = uploads.create({ ...uploadScope(owner, target), name, bytes, manifest, confirmed: confirmed === true,
         idempotencyKey: key }, () => {
           if (!target.projectId) return;
           const sources = projects.list(target.projectId);
@@ -122,6 +148,8 @@ export function createResourceUploads(directory: string, files: ReturnType<typeo
             throw new HttpError(404, 'Project source not found.');
           }
         });
+      scheduleCleanup();
+      return upload;
     },
     status(owner: string, id: string, target: Target) {
       return uploads.status(uploadScope(owner, target), id);

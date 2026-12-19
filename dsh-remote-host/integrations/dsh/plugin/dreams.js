@@ -44,25 +44,24 @@ function deviceIdentity(dir) {
 function outbox(ctx, path, post, controller) {
     let pending = Promise.resolve();
     let delivery;
+    let retry;
     let dirty = false;
     const warn = () => console.warn('[fairy-dream] Local outbox unavailable.');
     async function drain() {
-        do {
-            dirty = false;
-            const files = await readdir(path);
-            for (const file of files.sort()) {
-                if (controller.signal.aborted)
-                    return;
-                if (!/^[0-9]+-[0-9]+-[a-f0-9]{64}[.]json$/.test(file))
-                    continue;
-                const source = join(path, file);
-                const entry = JSON.parse(await readFile(source, 'utf8'));
-                const reply = await post('ingest', entry).catch(() => undefined);
-                if (!reply || typeof reply !== 'object' || !('ok' in reply) || reply.ok !== true)
-                    return;
-                await unlink(source);
-            }
-        } while (dirty);
+        const files = await readdir(path);
+        for (const file of files.sort()) {
+            if (controller.signal.aborted)
+                return false;
+            if (!/^[0-9]+-[0-9]+-[a-f0-9]{64}[.]json$/.test(file))
+                continue;
+            const source = join(path, file);
+            const entry = JSON.parse(await readFile(source, 'utf8'));
+            const reply = await post('ingest', entry).catch(() => undefined);
+            if (!reply || typeof reply !== 'object' || !('ok' in reply) || reply.ok !== true)
+                return false;
+            await unlink(source);
+        }
+        return true;
     }
     function flush() {
         if (controller.signal.aborted)
@@ -71,15 +70,26 @@ function outbox(ctx, path, post, controller) {
             dirty = true;
             return;
         }
-        delivery = drain().catch(warn).finally(() => { delivery = undefined; });
+        clearTimeout(retry);
+        dirty = false;
+        delivery = drain().catch(() => { warn(); return false; }).then(drained => {
+            delivery = undefined;
+            if (controller.signal.aborted)
+                return;
+            // An enqueue during the scan (even a failed one) gets its own wake.
+            if (dirty)
+                flush();
+            else if (!drained) {
+                retry = setTimeout(flush, 30_000);
+                retry.unref();
+            }
+        });
     }
     ctx.effect(() => {
         flush();
-        const timer = setInterval(flush, 30_000);
-        timer.unref();
         return async () => {
-            clearInterval(timer);
             controller.abort();
+            clearTimeout(retry);
             await pending;
             await delivery;
         };
@@ -136,7 +146,7 @@ export function installDreams(ctx, dir, env = process.env) {
         return scope;
     }
     ctx.on('session/event', (session, event) => {
-        if (!topLevel(session))
+        if (controller.signal.aborted || !topLevel(session))
             return;
         if (event.type === 'turn/start')
             scopes.delete(session);

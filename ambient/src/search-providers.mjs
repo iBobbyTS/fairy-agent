@@ -58,8 +58,10 @@ export function searchProviders(home, { url = process.env.AMBIENT_MODEL_MANAGEME
   // Keep even acknowledged marks until expiry: the local projection may lag the POST.
   const reported = {};
   const inFlight = new Map();
+  const retries = new Map();
+  const retryMs = 5000;
+  let closed = false;
   async function report(id, deadline) {
-    if (!url || !token) return;
     try {
       const response = await request(new URL('/v1/search-providers/unavailable', url), {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
@@ -71,13 +73,21 @@ export function searchProviders(home, { url = process.env.AMBIENT_MODEL_MANAGEME
       reported[id] = deadline;
     } catch {
       console.warn('[fairy-ambient] Could not report search cooldown for', id);
+      if (closed || marks[id] !== deadline || deadline <= now() + retryMs) return;
+      const timer = setTimeout(() => {
+        retries.delete(id);
+        void retry();
+      }, retryMs);
+      timer.unref?.();
+      retries.set(id, timer);
     }
   }
 
   function retry() {
+    if (closed || !url || !token) return Promise.resolve();
     for (const id of providerIds) {
       const deadline = marks[id];
-      if (!deadline || deadline <= now() || reported[id] === deadline || inFlight.has(id)) continue;
+      if (!deadline || deadline <= now() || reported[id] === deadline || inFlight.has(id) || retries.has(id)) continue;
       inFlight.set(id, report(id, deadline).finally(() => {
         inFlight.delete(id);
         if (marks[id] !== deadline) void retry();
@@ -88,9 +98,16 @@ export function searchProviders(home, { url = process.env.AMBIENT_MODEL_MANAGEME
 
   return {
     retry,
+    close() {
+      closed = true;
+      for (const timer of retries.values()) clearTimeout(timer);
+      retries.clear();
+    },
     select: policy => selectSearch(policy, marks, now()),
     failed(id, policy) {
       const time = now();
+      clearTimeout(retries.get(id));
+      retries.delete(id);
       marks[id] = Math.max(marks[id] ?? 0, time + policy.cooldownMs);
       if (path) {
         try {

@@ -135,8 +135,15 @@ export function openResumableUploads(directory: string, {
   const advance = db.prepare('UPDATE uploads SET offset = ?, expiresAt = ? WHERE id = ?');
   const finish = db.prepare("UPDATE uploads SET state = 'complete', sha256 = ?, expiresAt = ? WHERE id = ?");
   const released = db.prepare("UPDATE uploads SET released = 1 WHERE id = ?");
+  // 1 records the release intent before unlink. 2 confirms no staged bytes remain;
+  // keep the upload and retry key for one more retention period after expiry.
+  const cleaned = db.prepare('UPDATE uploads SET released = 2 WHERE id = ?');
   const retire = db.prepare('UPDATE uploads SET state = ? WHERE id = ?');
-  const cleanup = db.prepare("SELECT id FROM uploads WHERE expiresAt <= ? OR state = 'cancelled' OR released = 1");
+  const cleanupDue = `CASE WHEN released = 2 THEN expiresAt + ?
+    WHEN released = 1 OR state IN ('cancelled', 'expired') THEN 0 ELSE expiresAt END`;
+  const cleanup = db.prepare(`SELECT id FROM uploads WHERE ${cleanupDue} <= ?`);
+  const deadline = db.prepare(`SELECT min(${cleanupDue}) AS due FROM uploads
+    WHERE id NOT IN (SELECT value FROM json_each(?))`);
   const forget = db.prepare('DELETE FROM uploads WHERE id = ?');
 
   function transaction<T>(write: () => T) {
@@ -381,6 +388,7 @@ export function openResumableUploads(directory: string, {
         if (saved.state !== 'complete') throw conflict(saved.offset);
         released.run(id);
         await rm(path(id), { force: true });
+        cleaned.run(id);
       });
     },
     async cancel(scope: UploadScope, id: string) {
@@ -388,23 +396,30 @@ export function openResumableUploads(directory: string, {
       await exclusive(id, async () => {
         retire.run('cancelled', id);
         await rm(path(id), { force: true });
+        cleaned.run(id);
       });
+    },
+    nextCleanup() {
+      // An append can span expiry. Its completion wakes cleanup with the renewed deadline.
+      const due = deadline.get(ttlMs, JSON.stringify([...busy]))?.due;
+      if (typeof due === 'number') return due;
     },
     async reapExpired() {
       let removed = 0;
-      for (const { id } of cleanup.all(now()) as { id: string }[]) {
+      for (const { id } of cleanup.all(ttlMs, now()) as { id: string }[]) {
         if (busy.has(id)) continue;
         await exclusive(id, async () => {
           const saved = find.get(id) as UploadRow | undefined;
           if (!saved) return;
           const expire = saved.expiresAt <= now();
-          if (!expire && !saved.released && saved.state !== 'cancelled') return;
+          if (!expire && !saved.released && saved.state !== 'cancelled' && saved.state !== 'expired') return;
           if (expire && saved.state !== 'cancelled' && saved.state !== 'expired') {
             retire.run('expired', id);
             removed++;
           }
           await rm(path(id), { force: true });
           if (saved.expiresAt <= now() - ttlMs) forget.run(id);
+          else cleaned.run(id);
         });
       }
       return removed;

@@ -12,6 +12,7 @@
   import SettingsField from './settings/SettingsField.svelte';
   import SettingsNavigation from './settings/SettingsNavigation.svelte';
   import SettingsSection from './settings/SettingsSection.svelte';
+  import AmbientGeneral from './AmbientGeneral.svelte';
   import AmbientRules from './AmbientRules.svelte';
   import AmbientScheduleCard from './AmbientScheduleCard.svelte';
   import Icon from './Icon.svelte';
@@ -50,9 +51,6 @@
   const view = $derived(inSettings ? category?.id : 'conversation');
   const conversationHref = $derived('#ambient/' + routeId(assistantId));
   const settingsHref = $derived(conversationHref + '/settings');
-  let generalName = $state('');
-  let generalInstruction = $state('');
-  let saved = $state(false);
   let savedScroll = 0;
   let restoreScroll = false;
   let editing = $state(false);
@@ -158,15 +156,7 @@
   });
 
   $effect(() => {
-    if (view !== 'general' || !assistantId || !selected?.id) return;
-    const item = untrack(() => selected)!;
-    generalName = item.name;
-    generalInstruction = item.instruction ?? '';
-    saved = false;
-    error = '';
-  });
-
-  $effect(() => {
+    if (view === 'general') error = '';
     if (view !== 'triggers') ruleEditing = null;
   });
 
@@ -286,20 +276,18 @@
     }
   }
 
-  async function saveGeneral(event: SubmitEvent) {
-    event.preventDefault();
-    if (pending || !generalName.trim()) return;
+  async function saveGeneral(changes: Partial<Assistant>) {
+    if (pending) return false;
     const id = assistantId;
-    const path = assistantPath;
     pending = true;
     error = '';
-    saved = false;
     try {
-      await requestJson(path, 'PATCH', {name: generalName.trim(), instruction: generalInstruction.trim()});
+      await requestJson(assistantPath, 'PATCH', changes);
       await getAssistants();
-      if (assistantId === id) saved = true;
+      return true;
     } catch (failure) {
       if (assistantId === id) error = errorText(failure);
+      return false;
     } finally {
       pending = false;
     }
@@ -698,15 +686,9 @@
             <SettingsNavigation label={t('assistantSettings')} groups={settingsGroups} selected={category?.id} baseHref={settingsHref} />
           {/snippet}
           {#if view === 'general'}
-            <form class="setting-form" onsubmit={saveGeneral}>
-              <SettingsField label={t('name')}><input type="text" bind:value={generalName} required maxlength="120" /></SettingsField>
-              <SettingsField label={t('instructions')}><textarea rows="5" bind:value={generalInstruction} maxlength="8000"></textarea></SettingsField>
-              {#if error && !editing}<p class="setting-feedback" role="alert">{ambientErrorMessage($language, error)}</p>{/if}
-              <SettingsActions>
-                <button type="submit" class="setting-button" disabled={pending || !generalName.trim()}>{t('save')}</button>
-                {#if saved}<span class="setting-hint" role="status">{t('saved')}</span>{/if}
-              </SettingsActions>
-            </form>
+            {#key selected.id}
+              <AmbientGeneral assistant={selected} {pending} error={editing ? '' : ambientErrorMessage($language, error)} onSave={saveGeneral} />
+            {/key}
             <SettingsActions placement="separated">
               <button type="button" class="setting-button danger" disabled={pending} onclick={removeAssistant}>{t('removeAssistant')}</button>
             </SettingsActions>

@@ -1,6 +1,7 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
 import { chatData } from './chat-data.mjs';
+import { deadline } from './deadline.mjs';
 import { HttpError, type RequestBody } from './http.mjs';
 
 export const AMBIENT_REQUEST = 'fairy-ambient-request';
@@ -93,22 +94,24 @@ function href(value: unknown) {
 export function createDelegations(home: string, callbacks: {
   point(threadId: string, branchId?: string): ChatRef;
   deliver(input: Request & { target: ChatRef & { module: 'chat'; mode: 'notice' | 'request' } }, create: boolean, report: (state: 'running' | 'waiting_input') => void,
-    options?: DeliveryOptions): Promise<State>;
+    options: DeliveryOptions | undefined, signal: AbortSignal): Promise<State>;
   notice(where: ChatRef, requestId: string, text: string): Promise<void>;
 }, env = process.env, fetcher = fetch) {
   const token = env.FAIRY_INTEROP_TOKEN;
   const upstreams = { ambient: remoteUrl(env.FAIRY_AMBIENT_URL), code: remoteUrl(env.FAIRY_CODE_URL) };
   const data = chatData<Record<string, Entry>>(join(home, 'fairy-delegations'), true);
   let entries = data.read('items') ?? {};
-  let active = false;
-  const inboundJobs = new Set<string>();
+  let sending = false;
+  let lifetime: AbortController | undefined;
+  const arm = deadline(pump);
+  const inFlight = new Set<string>();
   // Index only work still owed. Terminal receipts stay in the durable map for replay.
   const pending = new Map<string, Entry>();
   function index(entry: Entry) {
+    // A follow-up (even a due-now notice) goes behind work already waiting to send.
+    pending.delete(entry.request.requestId);
     if (entry.direction === 'in' ? entry.receipt.state === 'queued' : !entry.notified) {
       pending.set(entry.request.requestId, entry);
-    } else {
-      pending.delete(entry.request.requestId);
     }
   }
   const commit = (entry: Entry) => {
@@ -124,7 +127,7 @@ export function createDelegations(home: string, callbacks: {
     }
   }
 
-  async function remote(module: Target['module'], path: string, payload?: RequestBody) {
+  async function remote(module: Target['module'], path: string, payload?: RequestBody, signal?: AbortSignal) {
     const base = upstreams[module];
     const auth = module === 'code' ? env.FAIRY_CODE_TOKEN || token : token;
     if (!base || !auth) throw new HttpError(503, 'The Fairy destination is not configured.');
@@ -135,7 +138,8 @@ export function createDelegations(home: string, callbacks: {
     }
     if (payload) headers.set('Content-Type', 'application/json');
     const response = await fetcher(new URL(path, base), { method: payload ? 'POST' : 'GET', headers,
-      body: payload && JSON.stringify(payload), redirect: 'error', signal: AbortSignal.timeout(8000) });
+      body: payload && JSON.stringify(payload), redirect: 'error',
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000) });
     if (!response.ok) throw new HttpError(response.status, 'Fairy destination returned HTTP ' + response.status + '.');
     return object(await response.json());
   }
@@ -171,6 +175,7 @@ export function createDelegations(home: string, callbacks: {
       target: { ...point, module: 'chat', mode }, instruction };
     const receipt: Receipt = { requestId, state: 'queued', href: '#chat/' + point.threadId + '/' + point.branchId };
     commit({ request, receipt, direction: 'in', nextAt: 0, attempts: 0, newThread: target.threadId === undefined, options });
+    schedule();
     return receipt;
   }
 
@@ -185,13 +190,14 @@ export function createDelegations(home: string, callbacks: {
     const receipt: Receipt = { requestId, state: 'queued' };
     commit({ request: { requestId, source: { module: 'chat', ...source }, target, instruction }, receipt,
       direction: 'out', nextAt: 0, attempts: 0 });
+    schedule();
     return receipt;
   }
 
-  async function deliverOutgoing(entry: Entry) {
+  async function deliverOutgoing(entry: Entry, signal: AbortSignal) {
     const { request } = entry;
     const target = request.target;
-    if (target.module === 'chat') return;
+    if (target.module === 'chat') throw new Error('Invalid outbound target.');
     if (terminal.has(entry.receipt.state)) {
       try {
         const { threadId, branchId } = request.source;
@@ -209,14 +215,15 @@ export function createDelegations(home: string, callbacks: {
     }
     const base = '/internal/v1/delegations';
     try {
-      const value = entry.attempts === 0 || entry.receipt.state === 'queued' ? await remote(target.module, base, request)
-        : await remote(target.module, base + '/' + request.requestId + (target.module === 'code' ? '?deviceId=' + encodeURIComponent(target.deviceId) : ''));
+      const value = entry.attempts === 0 || entry.receipt.state === 'queued' ? await remote(target.module, base, request, signal)
+        : await remote(target.module, base + '/' + request.requestId + (target.module === 'code' ? '?deviceId=' + encodeURIComponent(target.deviceId) : ''), undefined, signal);
       const state = value.state as State;
       if (value.requestId !== request.requestId || !states.has(state)) throw new Error('Invalid Fairy receipt.');
       commit({ ...entry, receipt: { requestId: request.requestId, state, href: href(value.href) ?? entry.receipt.href,
         detail: typeof (value.detail ?? value.error) === 'string' ? String(value.detail ?? value.error).slice(0, 500) : undefined },
         attempts: entry.attempts + 1, nextAt: Date.now() + (terminal.has(state) ? 0 : 4000) });
     } catch (error) {
+      if (signal.aborted) return;
       const status = error instanceof HttpError ? error.status : 503;
       const permanent = [400, 401, 403, 404, 409, 422].includes(status);
       commit({ ...entry, receipt: { ...entry.receipt, ...(permanent && { state: 'failed' }),
@@ -225,32 +232,58 @@ export function createDelegations(home: string, callbacks: {
     }
   }
 
-  async function pump() {
-    if (active) return;
-    active = true;
+  function schedule() {
+    if (!lifetime) return;
+    let next = Infinity;
+    for (const [id, entry] of pending) {
+      if (inFlight.has(id) || (sending && entry.direction === 'out')) continue;
+      next = Math.min(next, entry.nextAt);
+    }
+    arm(next);
+  }
+
+  async function deliverIncoming(entry: Entry, signal: AbortSignal) {
+    const { request } = entry;
+    const { requestId, target } = request;
+    const update = (state: State, detail?: string, nextAt = 0) => commit({ ...entry, nextAt, receipt: { ...entry.receipt, state, detail } });
+    let state: State;
     try {
-      const tasks = Array.from(pending.values()).filter(entry => entry.nextAt <= Date.now());
-      for (const entry of tasks) {
-        const { request } = entry;
-        if (entry.direction === 'out') { await deliverOutgoing(entry); continue; }
-        if (request.target.module !== 'chat' || inboundJobs.has(request.requestId)) continue;
-        inboundJobs.add(request.requestId);
-        const update = (state: State, detail?: string, nextAt = 0) => commit({ ...entry, nextAt, receipt: { ...entry.receipt, state, detail } });
-        void callbacks.deliver({ ...request, target: request.target }, Boolean(entry.newThread),
-          state => { if (entries[request.requestId]?.receipt.state !== state) update(state); }, entry.options)
-          .then(state => {
-            if (state === 'queued' && entries[request.requestId].receipt.state === 'queued') {
-              // A busy branch did not accept the job. Only the in-process wake-up changes;
-              // after restart the original queued request is safe to try immediately.
-              pending.set(request.requestId, { ...entry, nextAt: Date.now() + 2000 });
-            } else {
-              update(state, undefined, state === 'queued' ? Date.now() + 2000 : 0);
-            }
-          }, () => update('failed', 'Chat could not deliver the task.'))
-          .catch(() => console.error('[agent-chat] Could not checkpoint a delegation.'))
-          .finally(() => inboundJobs.delete(request.requestId));
-      }
-    } finally { active = false; }
+      if (target.module !== 'chat') throw new Error('Invalid inbound target.');
+      state = await callbacks.deliver({ ...request, target }, Boolean(entry.newThread),
+        value => { if (entries[requestId].receipt.state !== value) update(value); }, entry.options, signal);
+    } catch {
+      if (!signal.aborted || entries[requestId].receipt.state !== 'queued') update('failed', 'Chat could not deliver the task.');
+      return;
+    }
+    if (state === 'queued' && entries[requestId].receipt.state === 'queued') {
+      // A busy branch did not accept the job. After restart it is safe to try immediately.
+      pending.set(requestId, { ...entry, nextAt: Date.now() + 2000 });
+    } else {
+      update(state, undefined, state === 'queued' ? Date.now() + 2000 : 0);
+    }
+  }
+
+  function pump() {
+    if (!lifetime) return;
+    const { signal } = lifetime;
+    // Keep remote sends serial without blocking local delivery behind an offline peer.
+    for (const [id, entry] of pending) {
+      if (signal.aborted) break;
+      const outgoing = entry.direction === 'out';
+      if (inFlight.has(id) || (outgoing && sending) || entry.nextAt > Date.now()) continue;
+      inFlight.add(id);
+      if (outgoing) sending = true;
+      const job = outgoing ? deliverOutgoing(entry, signal) : deliverIncoming(entry, signal);
+      void job.catch(() => {
+        console.error('[agent-chat] Could not checkpoint a delegation.');
+        if (pending.has(id)) pending.set(id, { ...entry, nextAt: Date.now() + 2000 });
+      }).finally(() => {
+        inFlight.delete(id);
+        if (outgoing) sending = false;
+        schedule();
+      });
+    }
+    schedule();
   }
 
   return {
@@ -263,10 +296,14 @@ export function createDelegations(home: string, callbacks: {
     },
     remote,
     start() {
-      const run = () => { void pump().catch(() => console.error('[agent-chat] Could not process delegations.')); };
-      const timer = setInterval(run, 1500);
-      run();
-      return () => clearInterval(timer);
+      const controller = lifetime ??= new AbortController();
+      schedule();
+      return () => {
+        if (controller !== lifetime) return;
+        lifetime = undefined;
+        arm();
+        controller.abort();
+      };
     },
   };
 }

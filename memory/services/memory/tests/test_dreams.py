@@ -133,6 +133,7 @@ class DreamStoreTest(unittest.TestCase):
         self.assertEqual(self.spaces_called().count("ambient:other:x"), 1)
         self.ingest("peer=corrected", "ambient", "y")
         self.run_now()
+        self.assertIsNone(self.store.next_due_ms())  # Only an on-demand projection remains dirty.
         self.assertEqual(self.search("remote", "ambient", "x"), [])
         self.assertEqual(self.spaces_called().count("ambient:other:x"), 1)
         newer = self.context("ambient", "x")[1]
@@ -251,6 +252,21 @@ class DreamStoreTest(unittest.TestCase):
         self.update("forget", "ambient:other:x", key="name")
         self.assertFalse(self.context())
         self.assertFalse(self.context("ambient", "y"))
+
+    def test_pending_deadline_tracks_detach_without_duplicate_or_rollback_notifications(self):
+        self.ingest("future=later", at=5 * DAY)
+        self.ingest("earlier=first", thread="second", at=DAY + 1)
+        self.assertEqual(self.store.next_due_ms(), 2 * DAY)
+        self.store.schedule_changed.clear()
+        self.ingest("duplicate=ignored", eventId="1", at=1)
+        with self.assertRaises(KeyError):
+            self.update("forget", key="missing")
+        self.assertFalse(self.store.schedule_changed.is_set())
+        self.chat("detach", threadId="second")
+        self.assertTrue(self.store.schedule_changed.is_set())
+        self.assertEqual(self.store.next_due_ms(), 6 * DAY)
+        self.chat("detach", threadId="t")
+        self.assertIsNone(self.store.next_due_ms())
 
     def test_move_pending_and_multi_source_then_detach(self):
         self.ingest("brand=blue")

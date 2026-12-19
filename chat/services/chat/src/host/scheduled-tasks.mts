@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { deadline } from './deadline.mjs';
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
@@ -189,9 +190,14 @@ function targetOf(input: unknown, current: TaskTarget | undefined, resolve: Reso
 export function createScheduledTasks(path: string, runTask: RunTask, now = Date.now, resolveTarget: ResolveTarget = target => target) {
   let tasks: ScheduledTask[];
   let worker: AbortController | undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
   let running = false;
   let started = false;
+  const arm = deadline(() => {
+    void runDue().catch(() => {
+      console.error('[agent-chat] Scheduled task could not be saved');
+      if (started) arm(now() + 60_000);
+    });
+  }, now);
 
   function commit(value: ScheduledTask[]) {
     writeFileSync(path + '.new', JSON.stringify(value), { mode: 0o600 });
@@ -221,7 +227,7 @@ export function createScheduledTasks(path: string, runTask: RunTask, now = Date.
   function save(task: ScheduledTask) {
     const existing = tasks.some(item => item.id === task.id);
     commit(existing ? tasks.map(item => item.id === task.id ? task : item) : [...tasks, task]);
-    scheduleTick();
+    scheduleNext();
     return task;
   }
 
@@ -294,7 +300,7 @@ export function createScheduledTasks(path: string, runTask: RunTask, now = Date.
   function remove(id: string) {
     requireIdle(get(id));
     commit(tasks.filter(task => task.id !== id));
-    scheduleTick();
+    scheduleNext();
   }
 
   function dismiss(id: string, approvalId: unknown) {
@@ -307,16 +313,13 @@ export function createScheduledTasks(path: string, runTask: RunTask, now = Date.
     else save({ ...task, pendingEdit: undefined });
   }
 
-  function scheduleTick() {
-    clearTimeout(timer);
+  function scheduleNext() {
     if (!started || running) return;
-    const next = tasks.reduce<number>((earliest, task) => Math.min(earliest, task.nextRunAt ?? Infinity), Infinity);
-    if (!Number.isFinite(next)) return;
-    timer = setTimeout(() => void tick().catch(() => {
-      console.error('[agent-chat] Scheduled task could not be saved');
-      if (started) timer = setTimeout(scheduleTick, 60_000);
-    }), Math.min(2_147_483_647, Math.max(0, next - now())));
-    timer.unref();
+    let next = Infinity;
+    for (const task of tasks) {
+      if (task.enabled && !task.pending && task.nextRunAt !== null) next = Math.min(next, task.nextRunAt);
+    }
+    arm(next);
   }
 
   function record(taskId: string, run: TaskRun) {
@@ -324,13 +327,14 @@ export function createScheduledTasks(path: string, runTask: RunTask, now = Date.
     save({ ...current, runs: current.runs.map(item => item.id === run.id ? run : item) });
   }
 
-  async function tick() {
+  async function runDue() {
     if (running) return;
+    arm();
     const time = now();
     const due = tasks.filter(task => !task.pending && task.enabled && task.nextRunAt !== null && task.nextRunAt <= time)
       .sort((a, b) => a.nextRunAt! - b.nextRunAt!)[0];
     if (!due) {
-      scheduleTick();
+      scheduleNext();
       return;
     }
     running = true;
@@ -354,19 +358,19 @@ export function createScheduledTasks(path: string, runTask: RunTask, now = Date.
     } finally {
       worker = undefined;
       running = false;
-      scheduleTick();
+      scheduleNext();
     }
   }
 
   return {
     list: () => tasks,
-    get, create, update, remove, approve, dismiss, tick,
+    get, create, update, remove, approve, dismiss, runDue,
     start() {
       started = true;
-      scheduleTick();
+      scheduleNext();
       return () => {
         started = false;
-        clearTimeout(timer);
+        arm();
         worker?.abort();
       };
     },

@@ -132,15 +132,18 @@ test('Ambient searches the shared catalog and shows the card of a document it ed
   assert.deepEqual(fixtureRun.service.messages(assistant.id).flatMap(message => message.artifacts ?? []), [delivered]);
 });
 
-test('old mail is skipped, sources fan out, and conflicts await a conversation reply', async t => {
+test('old mail is skipped; ask goes to the main Assistant, which may ask or stay silent', async t => {
   const seen = [];
   const fixtureRun = fixture({
-    async classify({run, assistant}) {
-      if (assistant.name === 'Work' && !run.clarification) return {decision: 'conflict', question: 'Work rule or ignore?'};
-      return {decision: 'must'};
+    async classify({ assistant }) {
+      return { decision: assistant.name === 'School' ? 'must' : 'ask', summary: 'Unclear' };
     },
     async run(turn) {
-      seen.push([turn.assistant.name, turn.run.event.id, turn.instruction]);
+      if (turn.classification?.decision === 'ask') {
+        if (turn.assistant.name === 'Work') turn.ask({ question: 'Work rule or ignore?' }, 'choice');
+        return 'Reviewed';
+      }
+      seen.push([turn.assistant.name, turn.run.event?.id, turn.instruction]);
       return 'background only';
     },
   }, [
@@ -155,8 +158,10 @@ test('old mail is skipped, sources fan out, and conflicts await a conversation r
   const workRule = await service.createRule(work.id, rule);
   await assert.rejects(service.createRule(work.id, rule), error => error.status === 409);
   await service.createRule(school.id, rule);
+  const silent = service.createAssistant({ name: 'Silent' });
+  await service.createRule(silent.id, rule);
   fixtureRun.advance(120_000);
-  await service.tick();
+  await service.syncEvents();
   await setImmediate();
   assert.deepEqual(seen, [['School', 'new', 'Summarize']]);
   assert.equal(service.messages(school.id).length, 0);
@@ -167,11 +172,12 @@ test('old mail is skipped, sources fan out, and conflicts await a conversation r
   assert.equal(question.needsReply, true);
   service.enqueueUser(work.id, {text: 'Continue with Work', replyTo: question.id});
   await setImmediate();
-  assert.deepEqual(seen[1], ['Work', 'new', 'Summarize']);
+  assert.deepEqual(seen[1], ['Work', undefined, 'Continue with Work']);
+  assert.deepEqual(service.messages(silent.id), []);
   assert.equal(service.runs(work.id, workRule.id)[0].status, 'completed');
   assert.equal(service.messages(work.id)[0].needsReply, false);
   fixtureRun.advance(30_000);
-  await service.tick();
+  await service.syncEvents();
   assert.equal(seen.length, 2);
 });
 
@@ -186,7 +192,7 @@ test('a manual run retains cadence and overlapping scheduled runs are skipped', 
   service.manualRun(owner.id, rule.id);
   await setImmediate();
   fixtureRun.advance(60_000);
-  await service.tick();
+  await service.processDue();
   assert.equal(service.runs(owner.id, rule.id)[0].status, 'skipped');
   assert.equal(service.rules(owner.id)[0].nextRunAt, '2026-12-02T09:02:00.000Z');
   finish('done');
@@ -247,13 +253,13 @@ test('Ambient sends a Chat notice and retries an unavailable Code device with th
   assert.equal(chat.body.source.assistantId, owner.id);
   assert.equal(service.deliveries(owner.id).find(item => item.target.module === 'code').state, 'queued');
   fixtureRun.advance(3_000);
-  await service.tick();
+  await service.processDue();
   await setImmediate();
   const code = submissions.filter(item => item.module === 'code');
   assert.equal(code.length, 2);
   assert.deepEqual(code[0].body, code[1].body);
   fixtureRun.advance(11_000);
-  await service.tick();
+  await service.processDue();
   await setImmediate();
   assert.equal(receiptReads.length, 2);
   assert.ok(receiptReads.find(item => item.module === 'code').path.endsWith('?deviceId=pc'));
@@ -290,7 +296,7 @@ test('Google messages trigger the matching Assistant with provider-bound actions
     await run.service.createRule(assistant.id, { type: 'connector', sourceId: source.id, mustWhen: 'Any new message', mustTask: 'Read it' });
   }
   run.advance(120_000);
-  await run.service.tick();
+  await run.service.syncEvents();
   await setImmediate();
   assert.deepEqual(seen.sort(), [['gmail', 'message-0'], ['google-chat', 'message-1']]);
   assert.deepEqual(run.calls.filter(item => item.path.endsWith('/actions')).map(item => item.body.action).sort(),
@@ -314,7 +320,7 @@ test('shared mail tools use the trigger mailbox and respect the Ambient read per
   const assistant = f.service.createAssistant({ name: 'Mail assistant' });
   const rule = await f.service.createRule(assistant.id, { type: 'connector', sourceId: gmail.id, mustWhen: 'An email arrived', mustTask: 'Read mail' });
   f.advance(120_000);
-  await f.service.tick();
+  await f.service.syncEvents();
   await setImmediate();
   const calls = f.calls.filter(call => call.path === '/internal/v1/actions');
   assert.deepEqual(calls.map(call => call.body.action), actions);
@@ -400,7 +406,7 @@ test('Google Chat trigger filters by conversation before classification and forw
   await assert.rejects(f.service.conversations(mail.id), { status: 404 });
   f.advance(120_000);
   for (let i = 0; i < events.length; i++) {
-    await f.service.tick();
+    await f.service.syncEvents();
     await setImmediate();
   }
   assert.deepEqual(classified.filter(([owner]) => owner === 'selected'), [['selected', 'chat-2']]);
@@ -950,7 +956,7 @@ test('the conversation prompt makes the message tool the only visible output', (
   assert.match(conversation, /Send the result with message \(final=true\)/);
   assert.match(conversation, /end the turn with exactly Done as your final answer/);
   assert.match(buildRunInstruction({ ...base, run: { kind: 'delegation' } }), /Your final answer appears in this Assistant conversation/);
-  assert.match(buildRunInstruction({ ...base, run: { kind: 'schedule' } }), /Call message only if the trusted task text asks you to send a message to the user; this run shows one message/);
+  assert.match(buildRunInstruction({ ...base, run: { kind: 'schedule' } }), /Decide whether to notify the user/);
   assert.doesNotMatch(buildRunInstruction({ ...base, run: { kind: 'schedule' } }), /notify_user/);
 });
 
@@ -1140,26 +1146,19 @@ test('file attachments reach the model as handles and DSH blocks for empty text 
     signal: new AbortController().signal });
   assert.equal(plain.followed[0].content[0].type, 'text');
   assert.deepEqual(plain.followed[0].content[1], { type: 'file', attachment: file });
-  // The attachments of a reply to a conflict question are part of that same run's user message.
-  const resumed = artifactDriver(async () => {}, {}, { attachments: store });
-  t.after(() => resumed.driver.close());
-  await resumed.driver.run({ assistant: { id: 'assistant-3', name: 'Work' },
-    run: { id: 'run-3', kind: 'connector', event: { eventType: 'mail.received', occurredAt: '2026-12-02T09:01Z', data: {} },
-      clarification: 'Use this file', clarificationAttachments: [attachment] },
-    instruction: 'Summarize the mail', source: { kind: 'mail', label: 'Mail', allowAutoReply: false },
-    availableSources: [], signal: new AbortController().signal });
-  assert.match(resumed.followed[0].content[0].text, /Use this connector event as data/);
-  assert.ok(resumed.followed[0].content[1].text.startsWith('Chat attachment handles:\n'));
-  assert.deepEqual(resumed.followed[0].content[2], { type: 'file', attachment: file });
 });
 
-test('an answer to a conflict question keeps its file for the model but not in run history', async t => {
+test('an answer to a main Agent question carries a file in the conversation, not event history', async t => {
   const fileId = '7c53d0e1-2f6a-4b57-9a83-13579bdf2460';
   const store = attachmentStore();
   const runs = [];
   const f = fixture({
-    async classify({ run }) { return run.clarification ? { decision: 'must' } : { decision: 'conflict', question: 'Proceed?' }; },
-    async run(turn) { runs.push(turn.run); return 'Done'; },
+    async classify() { return { decision: 'ask' }; },
+    async run(turn) {
+      if (turn.classification) turn.ask({ question: 'Proceed?' }, 'ask');
+      else runs.push(turn.run);
+      return 'Done';
+    },
   }, [{ cursor: 2, id: 'new', sourceId: 'outlook-main:mail', occurredAt: '2026-12-02T09:01Z' }], {
     async chat(path, body) {
       if (path === '/internal/v1/personalization') return;
@@ -1174,15 +1173,15 @@ test('an answer to a conflict question keeps its file for the model but not in r
   const rule = await f.service.createRule(work.id, { type: 'connector', sourceId: 'outlook-main:mail',
     mustWhen: 'Needs a response', mustTask: 'Summarize' });
   f.advance(120_000);
-  await f.service.tick();
+  await f.service.syncEvents();
   await setImmediate();
   const question = f.service.messages(work.id).find(message => message.kind === 'question');
   await f.service.enqueueUser(work.id, { text: 'Use this scan', replyTo: question.id, artifacts: [{ kind: 'file', id: fileId }] });
   await setImmediate();
   assert.equal(runs.length, 1);
-  assert.equal(runs[0].clarificationAttachments[0].revisionId, fileId);
-  assert.equal(runs[0].clarificationAttachments[0].filename, 'scan.txt');
-  assert.ok(runs[0].clarificationAttachments[0].localFile);
+  assert.equal(runs[0].attachments[0].revisionId, fileId);
+  assert.equal(runs[0].attachments[0].filename, 'scan.txt');
+  assert.ok(runs[0].attachments[0].localFile);
   const history = f.service.runs(work.id, rule.id);
   assert.equal(history.length, 1);
   assert.equal(history[0].status, 'completed');
@@ -1318,9 +1317,9 @@ test('scheduled and connector executions use the executor scope, trusted task an
     schedule: { unit: 'minute', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC' } });
   await f.service.createRule(owner.id, { type: 'connector', sourceId: 'outlook-main:mail', mustWhen: 'important', mustTask: 'Review mail' });
   f.advance(120_000);
-  await f.service.tick();
+  await f.service.processDue();
   await setImmediate();
-  await f.service.tick();
+  await f.service.syncEvents();
   await setImmediate();
   assert.deepEqual(reads.sort(), [owner.id, other.id].sort());
   assert.deepEqual(turns.sort(), [[owner.id, [owner.id]], [other.id, [other.id]]].sort());
@@ -1357,20 +1356,21 @@ test('Dream outages do not hold runs open; retries survive a restart and require
   assert.doesNotMatch(JSON.stringify(f.store.all('dream')), /synthetic/);
   held.reject(new Error('offline'));
   await setImmediate();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   await f.service.stop();
   let time = timeStart;
   const restarted = createAmbient({ store: f.store, dream, driver, now: () => time });
   try {
-    await restarted.tick();
-    await setImmediate(); // each scheduler tick runs in its own event-loop turn
+    restarted.start();
+    await setImmediate();
     assert.equal(calls.length, 1);
     time += 1000;
-    await restarted.tick();
+    t.mock.timers.tick(1000);
     await setImmediate();
     assert.equal(calls.length, 2);
     assert.equal(f.store.all('dream').length, 1);
     time += 2000;
-    await restarted.tick();
+    t.mock.timers.tick(2000);
     await setImmediate();
     assert.equal(f.store.all('dream').length, 0);
     assert.deepEqual(calls, Array(3).fill({ scope: owner.id, eventId: calls[0].threadId, threadId: calls[0].threadId,
@@ -1518,7 +1518,7 @@ test('the rule stays with its creator but runs under the selected Assistant, man
   service.manualRun(a.id, rule.id);
   await setImmediate();
   f.advance(60_000);
-  await service.tick();
+  await service.processDue();
   await setImmediate();
   assert.deepEqual(observed, ['second', 'second']);
   assert.equal(service.messages(a.id).length, 0);
@@ -1527,7 +1527,7 @@ test('the rule stays with its creator but runs under the selected Assistant, man
   await service.removeAssistant(b.id);
   assert.throws(() => service.manualRun(a.id, rule.id), {status: 404});
   f.advance(60_000);
-  await service.tick();
+  await service.processDue();
   assert.equal(service.runs(a.id, rule.id)[0].status, 'failed');
   assert.equal(observed.length, 2);
 });
@@ -1545,7 +1545,7 @@ test('pausing and resuming preserves both kinds of persisted Chat destination', 
     assert.equal(paused.nextRunAt, null);
     assert.deepEqual(paused.target, rule.target);
     f.advance(60_000);
-    await service.tick();
+    await service.processDue();
     assert.deepEqual(service.runs(id, rule.id), []);
     assert.deepEqual((await service.editRule(id, rule.id, {enabled: true})).target, rule.target);
     service.removeRule(id, rule.id);
@@ -1617,9 +1617,9 @@ test('a scheduled task can run in Chat, and its run follows the receipt of each 
   assert.equal(service.schedule(moved.id).task, 'Tidy up');
 
   fixtureRun.advance(Date.parse('2026-12-03T09:00:00Z') - timeStart);
-  await service.tick();
+  await service.processDue();
   await setImmediate();
-  await service.tick();
+  await service.processDue();
   await setImmediate();
   assert.deepEqual(submissions.map(item => item.body.instruction).sort(), ['Review the thread', 'Summarize the release', 'Tidy up']);
   const submission = name => submissions.find(item => item.body.instruction === name).body;
@@ -1632,12 +1632,12 @@ test('a scheduled task can run in Chat, and its run follows the receipt of each 
   assert.equal(service.rules(work.id).find(rule => rule.id === created.id).nextRunAt, '2026-12-04T09:00:00.000Z');
   // A new occurrence waits while the earlier one is still pending in Chat.
   fixtureRun.advance(86_400_000);
-  await service.tick();
+  await service.processDue();
   assert.equal(submissions.filter(item => item.body.instruction === 'Summarize the release').length, 1);
   assert.equal(service.runs(work.id, created.id)[0].status, 'skipped');
   // The receipt of Chat ends the run.
   fixtureRun.advance(11_000);
-  await service.tick();
+  await service.processDue();
   await setImmediate();
   assert.equal(service.runs(work.id, created.id).find(run => run.status !== 'skipped').status, 'completed');
   // The rule kept its cadence: its next occurrence skipped while the first one was pending, then Chat finished it.
@@ -1714,7 +1714,7 @@ test('a task made in Assistant settings without a name is paused and retargeted 
   assert.equal(paused.name, '');
   assert.deepEqual(paused.schedule, service.schedule(rule.id).schedule);
   f.advance(3 * 86_400_000);
-  await service.tick();
+  await service.processDue();
   await setImmediate();
   assert.deepEqual(service.runs(a.id, rule.id), [], 'a paused task does not run');
   const whole = await say(a.id, 'whole');
@@ -1783,7 +1783,7 @@ test('a mail event is answered or forwarded only for the message it reported, se
   const assistant = f.service.createAssistant({ name: 'Mail assistant' });
   const rule = await f.service.createRule(assistant.id, { type: 'connector', sourceId: source.id, mustWhen: 'An email arrived', mustTask: 'Answer it' });
   f.advance(120_000);
-  await f.service.tick();
+  await f.service.syncEvents();
   for (let i = 0; i < 20 && !refused; i++) await setImmediate();
   assert.equal(refused, true);
   const sent = f.calls.filter(call => call.path === '/internal/v1/actions').map(call => [call.body.action, call.body.resourceId, call.body.input.mode]);
@@ -2194,7 +2194,7 @@ test('scheduled task deletion shares its owner and pending delivery guard across
   assert.throws(() => service.removeRule(other.id, rule.id), { status: 404 });
   assert.equal(service.runs(owner.id, rule.id)[0].status, 'running');
   assert.deepEqual(service.rules(owner.id).map(item => item.id), [rule.id]);
-  await service.tick();
+  await service.processDue();
   for (let i = 0; i < 20 && store.get('outbox', run.requestId).status !== 'tracking'; i++) await setImmediate();
   assert.equal(store.get('outbox', run.requestId).status, 'tracking');
   assert.deepEqual(await call('DELETE', path), [409, { error: wait }]);
@@ -2214,7 +2214,7 @@ test('scheduled task deletion shares its owner and pending delivery guard across
   assert.equal(service.runs(owner.id, rule.id)[0].status, 'running');
   peerState = 'completed';
   current += 11_000;
-  await service.tick();
+  await service.processDue();
   for (let i = 0; i < 20 && store.get('run', run.id).status !== 'completed'; i++) await setImmediate();
   assert.equal(store.get('outbox', run.requestId).status, 'completed');
   assert.equal(store.get('run', run.id).status, 'completed');
@@ -2227,7 +2227,7 @@ test('scheduled task deletion shares its owner and pending delivery guard across
     schedule: cadence, target: { module: 'chat', thread_id: 'thread-2' } });
   const secondRun = service.manualRun(owner.id, second.id);
   assert.throws(() => service.deleteSchedule(second.id), { status: 409 });
-  await service.tick();
+  await service.processDue();
   for (let i = 0; i < 20 && store.get('run', secondRun.id).status !== 'completed'; i++) await setImmediate();
   assert.equal(store.get('run', secondRun.id).status, 'completed');
   service.deleteSchedule(second.id);
@@ -2255,14 +2255,14 @@ test('a queued or tracking Chat handoff keeps its scheduled task guarded after i
   assert.equal(f.store.get('outbox', run.requestId).status, 'queued');
   assert.deepEqual(await call('DELETE', path), [409, { error: wait }]);
   assert.throws(() => f.service.deleteSchedule(rule.id), { status: 409, message: wait });
-  await f.service.tick();
+  await f.service.processDue();
   for (let i = 0; i < 20 && f.store.get('outbox', run.requestId).status !== 'tracking'; i++) await setImmediate();
   assert.equal(f.store.get('outbox', run.requestId).status, 'tracking');
   assert.deepEqual(await call('DELETE', path), [409, { error: wait }]);
   assert.throws(() => f.service.deleteSchedule(rule.id), { status: 409, message: wait });
   peerState = 'completed';
   f.advance(11_000);
-  await f.service.tick();
+  await f.service.processDue();
   for (let i = 0; i < 20 && f.store.get('outbox', run.requestId).status !== 'completed'; i++) await setImmediate();
   assert.equal(f.store.get('outbox', run.requestId).status, 'completed');
   assert.deepEqual(await call('DELETE', path), [200, { ok: true }]);
@@ -2316,7 +2316,7 @@ test('the scheduled task tool keeps cross-owner task management under the pendin
   assert.equal(f.service.schedule(rule.id).id, rule.id);
   // A terminal run row still leaves its queued Chat handoff under the pending delivery guard.
   f.store.put('run', { ...f.store.get('run', run.id), status: 'completed' }, owner.id);
-  await f.service.tick();
+  await f.service.processDue();
   for (let i = 0; i < 20 && f.store.get('outbox', run.requestId).status !== 'tracking'; i++) await setImmediate();
   assert.equal(f.store.get('outbox', run.requestId).status, 'tracking');
   stage = 1;
@@ -2324,7 +2324,7 @@ test('the scheduled task tool keeps cross-owner task management under the pendin
   assert.deepEqual(attempts[1], { stage: 1, status: 409, message: 'Wait for the current run of this task to finish.' });
   peerState = 'completed';
   f.advance(11_000);
-  await f.service.tick();
+  await f.service.processDue();
   for (let i = 0; i < 20 && f.store.get('outbox', run.requestId).status !== 'completed'; i++) await setImmediate();
   assert.equal(f.store.get('outbox', run.requestId).status, 'completed');
   stage = 2;
@@ -2351,7 +2351,7 @@ test('removing a connector trigger keeps working while its connector run is pend
   const rule = await f.service.createRule(owner.id, { type: 'connector', sourceId: 'outlook-main:mail',
     mustWhen: 'Any mail', mustTask: 'Read it' });
   f.advance(120_000);
-  await f.service.tick();
+  await f.service.syncEvents();
   await started;
   const running = f.service.runs(owner.id, rule.id)[0];
   assert.equal(running.status, 'running');
@@ -2361,4 +2361,24 @@ test('removing a connector trigger keeps working while its connector run is pend
   release();
   for (let i = 0; i < 20 && f.store.get('run', running.id).status !== 'completed'; i++) await setImmediate();
   assert.equal(f.store.get('run', running.id).status, 'completed');
+});
+
+test('per-assistant models and history limits round-trip through HTTP without publishing credentials', async t => {
+  const models = [{ id: 'reasoner', name: 'Reasoner' }, { id: 'fast', name: 'Fast' }];
+  const f = fixture({ models: () => ({ models, defaultModel: 'fast' }) });
+  t.after(() => f.close());
+  const api = httpCall(f.service);
+  const path = '/api/ambient/assistants';
+  assert.deepEqual(await api('GET', '/api/ambient/models'), [200, { models, defaultModel: 'fast' }]);
+  const [status, { assistant }] = await api('POST', path, { name: 'Work', mainModelId: 'reasoner', classifierModelId: 'fast' });
+  assert.equal(status, 201);
+  const url = path + '/' + assistant.id;
+  assert.deepEqual([assistant.emailThreadCount, assistant.emailCharacterLimit, assistant.chatHistoryCount], [10, 40000, 30]);
+  const changes = { emailThreadCount: 2, emailCharacterLimit: 600, chatHistoryCount: 0, classifierModelId: null };
+  assert.deepEqual(await api('PATCH', url, changes), [200, { assistant: { ...assistant, ...changes } }]);
+  for (const invalid of [{ mainModelId: 'unassigned' }, { classifierModelId: {} }, { emailThreadCount: 11 },
+    { emailCharacterLimit: 40001 }, { emailThreadCount: 0 }, { chatHistoryCount: 0.2 }, { chatHistoryCount: 31 }]) {
+    assert.equal((await api('PATCH', url, invalid))[0], 400);
+  }
+  assert.deepEqual(await api('GET', url), [200, { assistant: { ...assistant, ...changes } }]);
 });

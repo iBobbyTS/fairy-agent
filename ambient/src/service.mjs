@@ -4,9 +4,12 @@ import { artifactTimeout, attachmentCards, resolveAttachments } from './attachme
 import { createAmbientSearch } from './ambient-search.mjs';
 import { normalizeSchedule, occurrences } from './schedule.mjs';
 import { createDreamOutbox, dreamContext, searchDreams } from './dream.mjs';
+import { deadline, eventSubscription } from './deadlines.mjs';
+import { classificationContext } from './classification-context.mjs';
 
 const iso = value => new Date(value).toISOString();
 const hash = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+const notificationKey = run => hash('notification', run.id, run.phase ?? run.kind);
 const peerStates = new Set(['queued', 'accepted', 'running', 'waiting_input', 'completed', 'failed', 'cancelled']);
 const peerLink = /^\/?#(?:chat|code|ambient)\/[\w.:-]+(?:\/[\w.:-]+)?$/;
 // A conversation turn ends with a private acknowledgment once its reply went out through the message tool.
@@ -133,12 +136,12 @@ export function newRule(body, knownSources, previous, now) {
     const result = { ...common, sourceId, effectiveAt, ...(chatScope && { chatScope }),
       mustWhen: text(input.mustWhen ?? '', 'must condition', 4000, true),
       mustTask: text(input.mustTask ?? '', 'must task', 8000, true),
-      mayWhen: text(input.mayWhen ?? '', 'possible condition', 4000, true),
-      mayTask: text(input.mayTask ?? '', 'possible task', 8000, true),
+      askWhen: text(input.askWhen ?? '', 'ask condition', 4000, true),
+      askTask: text(input.askTask ?? '', 'ask task', 8000, true),
       ignoreWhen: text(input.ignoreWhen ?? '', 'ignore condition', 4000, true),
     };
-    if ((result.mustWhen && !result.mustTask) || (result.mayWhen && !result.mayTask)) {
-      throw new HttpError(400, 'A takeover condition needs its matching task.');
+    if (result.mustWhen && !result.mustTask) {
+      throw new HttpError(400, 'A must condition needs its matching task.');
     }
     return result;
   }
@@ -159,10 +162,41 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
   const active = new Map();
   const outgoing = new Set();
   const evidence = createDreamOutbox({ client: dream, store, now, logger });
-  let processing = false;
+  const children = new Map();
+  // The classifier has no access to the main DSH session. Its I/O must not block a user turn.
+  const classifying = new Map();
+  const decisions = new Map();
+  const working = () => [...active.values(), ...children.values(), ...classifying.values()];
+  const arm = deadline(now, processDue, logger);
+  const subscribe = eventSubscription(syncEvents, logger);
+  let started = false;
   let closed = false;
-  let timer;
-  let lastPoll = 0;
+
+  function models() {
+    return driver.models?.() ?? { models: [], defaultModel: null };
+  }
+  function preferences(value, previous = {}) {
+    const result = {};
+    let catalog;
+    for (const field of ['mainModelId', 'classifierModelId']) {
+      const selected = value[field] === undefined ? previous[field] ?? null : value[field];
+      if (selected === null || selected === previous[field]) {
+        result[field] = selected;
+        continue;
+      }
+      catalog ??= models();
+      if (!catalog.models.some(m => m.id === selected)) {
+        throw new HttpError(400, 'Choose a model available to Ambient.');
+      }
+      result[field] = selected;
+    }
+    for (const [field, min, max] of [['emailThreadCount', 1, 10], ['emailCharacterLimit', 1, 40_000], ['chatHistoryCount', 0, 30]]) {
+      const count = value[field] === undefined ? previous[field] ?? max : value[field];
+      if (!Number.isInteger(count) || count < min || count > max) throw new HttpError(400, 'Invalid ' + field + '.');
+      result[field] = count;
+    }
+    return result;
+  }
 
   function assistant(assistantId) {
     const record = store.get('assistant', assistantId);
@@ -176,7 +210,9 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
   const messageSearch = createAmbientSearch({ assistants: () => store.all('assistant'),
     messages: owner => store.list('message', owner, 1_000_000).reverse() });
   function assertAvailable(owner) {
-    if (active.has(owner) || [...active.values()].some(({run}) => run.ruleOwnerId === owner)) throw new HttpError(409, 'Wait for the current Assistant run to finish.');
+    if (working().some(({ run }) => run.assistantId === owner || run.ruleOwnerId === owner)) {
+      throw new HttpError(409, 'Wait for the current Assistant run to finish.');
+    }
   }
   function rule(owner, ruleId) {
     assistant(owner);
@@ -204,8 +240,8 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     return ['queued', 'running'].some(state => store.byStatus('run', state).some(run => run.ruleId === ruleId)) ||
       ['queued', 'tracking'].some(state => store.byStatus('outbox', state).some(entry => entry.schedule === ruleId));
   }
-  function listSources() {
-    return connector('/internal/v1/sources').then(result => result.sources);
+  function listSources(signal) {
+    return connector('/internal/v1/sources', undefined, signal).then(result => result.sources);
   }
   async function saveRule(owner, value, previous) {
     const pausing = previous?.type === 'connector' && (value.enabled ?? previous.enabled) === false &&
@@ -221,7 +257,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     if (next.type === 'connector' && store.list('rule', owner, 1000).some(item => item.id !== next.id && item.sourceId === next.sourceId)) {
       throw new HttpError(409, 'This connector source is already used by this Assistant.');
     }
-    return store.put('rule', next, owner);
+    return persistRule(next, owner);
   }
   // An attached artifact is read when the message is sent. Reading it comes first, so a document that cannot be
   // read fails the request and nothing is stored.
@@ -235,15 +271,11 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     const value = text(data.text, 'message', 8000, resolved.length > 0);
     if (data.replyTo !== undefined) id(data.replyTo, 'question');
     const origin = scheduledSource(data.source);
-    const conflicts = store.byStatus('run', 'needs_input').filter(run => run.assistantId === owner);
-    // A reply names a question of this conversation: one that waits for the answer, or one the model asked without waiting.
+    // Only the main Assistant asks questions. An answer is ordinary input, not a new classification.
     const history = store.list('message', owner);
     const asked = data.replyTo === undefined ? undefined : history.find(item => item.id === data.replyTo);
     if (data.replyTo !== undefined && asked?.kind !== 'question') throw new HttpError(409, 'This question is no longer available.');
-    const linked = data.replyTo
-      ? conflicts.find(run => run.questionId === data.replyTo)
-      : conflicts.length === 1 ? conflicts[0] : undefined;
-    if (asked && !linked && history.some(item => item.role === 'user' && item.replyTo === asked.id)) {
+    if (asked && history.some(item => item.role === 'user' && item.replyTo === asked.id)) {
       throw new HttpError(409, 'This question has already been answered.');
     }
     // The conversation shows the artifacts; their content travels with the run that answers the message.
@@ -251,7 +283,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     const content = resolved.length ? { text: value, attachments: resolved } : value;
     // An answer, or a scheduled task, that arrives while the run that asked is still working joins that run as a new
     // message. The model then decides what to do with it.
-    const note = origin ? scheduleNote(origin) : asked && !linked ? 'This is the answer of the user to your question '
+    const note = origin ? scheduleNote(origin) : asked ? 'This is the answer of the user to your question '
       + JSON.stringify(asked.text) + '. Use it now and do not ask the same question again.' : undefined;
     const inserted = note ? { ...(resolved.length ? content : { text: value }), note } : content;
     // A message that arrives while a conversation turn runs joins that turn instead of starting another.
@@ -259,12 +291,9 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     const message = store.atomic(() => {
       const sent = putMessage(owner, 'user', value, {
         ...(asked ? { replyTo: asked.id } : {}), ...(cards.length ? { artifacts: cards } : {}),
-        ...(origin && !linked ? { source: origin } : {}),
+        ...(origin ? { source: origin } : {}),
       });
-      if (linked) {
-        runState(linked, 'queued', { clarification: value, clarificationAttachments: resolved });
-        evidence?.record(linked, value, '', { eventId: sent.id });
-      } else if (running && (running.run.kind === 'message' || (asked && asked.runId === running.run.id)) && running.steer?.(inserted) === true) {
+      if (running && (!running.run.phase && running.run.kind === 'message' || (asked && asked.runId === running.run.id)) && running.steer?.(inserted) === true) {
         // A steered message has no run of its own. Correlate it with the same final result by threadId.
         evidence?.record(running.run, value, '', { eventId: sent.id });
       } else {
@@ -300,7 +329,9 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     if (saved.type !== 'schedule') throw new HttpError(400, 'Only a scheduled trigger can run now.');
     if (hasPending(ruleId)) throw new HttpError(409, 'This trigger already has a pending run.');
     if (saved.target?.module === 'chat') {
-      return store.atomic(() => sendToChat(saved, iso(now()), { manual: true }));
+      const run = store.atomic(() => sendToChat(saved, iso(now()), { manual: true }));
+      armNext();
+      return run;
     }
     const record = scheduledRun(saved, iso(now()));
     assistant(record.assistantId);
@@ -321,6 +352,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       throw new HttpError(409, 'Wait for the current run of this task to finish.');
     }
     store.remove('rule', saved.id);
+    armNext();
     return saved;
   }
   // What the model reads about one scheduled task. A rule made before targets existed runs in its Assistant.
@@ -346,9 +378,14 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       rule.target = { module: 'ambient', assistantId: previous ? assistant(speaker).id : owner };
     }
     if (rule.target.assistantId) assistant(rule.target.assistantId);
-    return store.put('rule', { ...rule, assistantId: owner }, owner);
+    return persistRule({ ...rule, assistantId: owner }, owner);
   }
-  function scheduledTick(currentTime) {
+  function persistRule(saved, owner) {
+    store.put('rule', saved, owner);
+    armNext();
+    return saved;
+  }
+  function enqueueDueSchedules(currentTime) {
     for (const saved of store.all('rule')) {
       if (saved.type !== 'schedule' || !saved.enabled || !saved.nextRunAt || Date.parse(saved.nextRunAt) > currentTime) continue;
       const next = occurrences(saved.schedule, currentTime)[0];
@@ -364,10 +401,11 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       });
     }
   }
-  async function syncEvents() {
+  async function syncEvents(signal) {
     const cursor = store.get('config', 'connector-cursor')?.cursor ?? 0;
-    const result = await connector('/internal/v1/events?after=' + encodeURIComponent(cursor));
-    if (closed) return;
+    const path = '/internal/v1/events?after=' + encodeURIComponent(cursor) + (signal ? '&wait=25' : '');
+    const result = await connector(path, undefined, signal);
+    if (closed || signal?.aborted) return false;
     if (!Array.isArray(result.events)) throw new Error('Invalid connector event response');
     const rules = store.all('rule').filter(item => item.type === 'connector' && item.enabled);
     const numericCursor = Number(cursor);
@@ -390,6 +428,8 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       if (Number.isSafeInteger(claimed) && claimed >= watermark) watermark = claimed;
       store.put('config', { id: 'connector-cursor', cursor: watermark });
     });
+    kick();
+    return store.get('config', 'connector-cursor').cursor > cursor;
   }
 
   function delegated(owner, value) {
@@ -419,7 +459,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     const metadata = store.get('receipt', requestId);
     if (!metadata) throw new HttpError(404, 'Delegation not found.');
     const run = store.get('run', metadata.runId);
-    const state = ({ needs_input: 'waiting_input', skipped: 'completed' })[run?.status] ?? run?.status ?? 'cancelled';
+    const state = (run?.status === 'skipped' ? 'completed' : run?.status) ?? 'cancelled';
     return { requestId, runId: metadata.runId, state, href: metadata.href, ...(run?.error ? { error: run.error } : {}) };
   }
 
@@ -483,6 +523,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       store.put('outbox', next, entry.body.source.runId);
       settleDelivery(next);
     });
+    armNext();
   }
   function settleDelivery(entry) {
     if (!entry.schedule || !['completed', 'failed', 'cancelled'].includes(entry.status)) return;
@@ -499,10 +540,17 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       href: record.receipt?.href ?? record.href, ...(record.receipt?.error ? { error: record.receipt.error } : {}) };
   }
 
-  async function runWork(run, control) {
+  async function runWork(run, control, prepared) {
     const artifacts = new Map();
-    const notificationId = hash('notification', run.id);
-    const conversation = run.kind === 'message';
+    const phase = run.phase ?? run.kind;
+    const child = phase === 'subagent';
+    const returning = phase === 'subagent_result';
+    const notificationId = notificationKey(run);
+    const conversation = phase === 'message';
+    const replyRequired = returning && run.kind === 'message';
+    let asked = false;
+    let assignment;
+    const { classification, context } = prepared ?? {};
     // A run message carries the notification text and the final answer. A conversation turn opens a new in-progress
     // message for each message-tool reply, so replies stay in order. Opened artifacts are messages of their own.
     let live = notificationId;
@@ -510,7 +558,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     let sent = 0;
     let cards = 0;
     let answered = false;
-    let instruction = run.instruction;
+    let instruction = child ? run.assignment : run.instruction;
     let reply;
     const excluded = [];
     const post = (fields = {}) => !live || closed ? undefined : store.put('message', { ...(store.get('message', live) ?? {
@@ -535,7 +583,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       // An opened artifact is a message of its own. Opening it again in this run updates that message.
       if (cards === cardLimit) logger.warn('Ambient run ' + run.id + ' opened more artifacts than it can show.');
       if (cards >= cardLimit) return;
-      const id = hash('artifact', run.id, key);
+      const id = hash('artifact', run.id, phase, key);
       artifacts.set(key, id);
       cards++;
       putMessage(run.assistantId, 'assistant', '', { runId: run.id, artifacts: [card] }, id);
@@ -555,7 +603,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     // The card of a scheduled task is a message of its own, as an opened artifact is.
     const showSchedule = (saved, action) => {
       const view = scheduleView(saved);
-      if (!closed && ['message', 'delegation'].includes(run.kind)) {
+      if (!closed && ['message', 'delegation'].includes(phase)) {
         putMessage(run.assistantId, 'assistant', '', { runId: run.id, schedule: { ...view, action } },
           hash('schedule', run.id, view.id, action));
         const waiting = conversation && live && store.get('message', live);
@@ -569,46 +617,49 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     try {
       if (conversation) open();
       const owner = assistant(run.assistantId);
-      const runType = run.kind;
       let source;
       let sources;
       if (run.ruleId && !run.manual && !store.get('rule', run.ruleId)?.enabled) {
         runState(run, 'skipped', { result: 'The trigger was paused or removed before this run started.' });
         return;
       }
-      if (runType === 'connector') {
+      if (run.event) {
         const current = store.get('rule', run.ruleId);
         if (!current || !matchesConnectorRule(current, run.event) || Date.parse(run.event.occurredAt) <= Date.parse(current.effectiveAt)) {
           runState(run, 'skipped', { result: 'The connector event no longer matches this trigger.' });
           return;
         }
-        sources = await listSources();
+        sources = await listSources(control.signal);
         source = sources.find(item => item.id === run.event.sourceId);
         if (!source) throw new Error('This connector source is disconnected.');
         if (source.readEnabled === false) {
           runState(run, 'skipped', { result: 'Reading is disabled for this connector source.' });
           return;
         }
-        const outcome = await driver.classify({ assistant: owner, run, source, signal: control.signal });
-        if (outcome.decision === 'conflict') {
-          if (closed) return;
-          store.atomic(() => {
-            const question = putMessage(owner.id, 'assistant',
-              text(outcome.question, 'conflict question', 4000), { runId: run.id, kind: 'question' });
-            runState(run, 'needs_input', { questionId: question.id });
-          });
+        if (!run.phase && !prepared) {
+          const signal = control.signal;
+          const context = await classificationContext({ assistant: owner, run, source, messages: store.list('message', owner.id, 200), connector, signal });
+          signal.throwIfAborted();
+          const classification = await driver.classify({ assistant: owner, run, source, context, signal });
+          signal.throwIfAborted();
+          if (classification.decision === 'ignore') {
+            runState(run, 'skipped', { result: 'The connector event did not require action.' });
+          } else {
+            // Store only the pending run in SQLite. Reclassify after restart instead of persisting mail bodies.
+            runState(run, 'queued', { classifying: undefined });
+            decisions.set(owner.id, { id: run.id, classification, context });
+          }
           return;
         }
-        if (outcome.decision === 'ignore') {
-          runState(run, 'skipped', { result: 'The connector event did not require action.' });
-          return;
+        if (prepared) {
+          if (classification.decision === 'must' && run.conditions.mustTask) instruction = run.conditions.mustTask;
+          else if (classification.decision === 'ask') instruction = run.conditions.askTask || '';
+          else throw new Error('Invalid classification for this rule.');
         }
-        instruction = outcome.decision === 'must' ? run.conditions.mustTask : run.conditions.mayTask;
-        if (!instruction) throw new Error('The matching rule has no task text.');
       }
       const availableSources = source ? sources.filter(item => item.id === source.id ||
         (source.accountId && item.accountId === source.accountId && item.kind === 'calendar'))
-        : await listSources().catch(() => []);
+        : await listSources(control.signal).catch(() => []);
       // Personalization remains in Chat. Only the executing Assistant scopes the independent Dream view.
       const [personalization, dreams] = await Promise.all([
         Promise.resolve().then(() => peers.chat('/internal/v1/personalization', undefined, control.signal))
@@ -621,15 +672,29 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       };
       excluded.push(personalization, owner.instruction, ...dreams.map(item => item.text));
       excludeAttachments(run.attachments);
-      excludeAttachments(run.clarificationAttachments);
       const searchRefs = new Map();
       const artifactSource = { assistantId: owner.id, assistantName: owner.name };
-      const activity = active.get(run.assistantId);
+      const activity = child ? children.get(run.id) : active.get(run.assistantId);
+      control.signal.throwIfAborted();
+      // A rule can be paused, retargeted or removed while fetching context or asking the classifier.
+      if (run.event && JSON.stringify(store.get('rule', run.ruleId)) !== JSON.stringify(run.conditions)) {
+        runState(run, 'skipped', { result: 'The event rule changed while this event was being processed.' });
+        return;
+      }
+      const turnRun = run.phase ? { ...run, originKind: run.kind, kind: phase, instruction, attachments: undefined } : run;
       const result = await driver.run({
-        assistant: owner, run, instruction, source, availableSources, personalization, dreams, signal: control.signal,
+        assistant: owner, run: turnRun, instruction, source, availableSources, personalization, dreams, signal: control.signal,
+        classification, context,
+        spawnSubagent(task) {
+          control.signal.throwIfAborted();
+          if (run.phase || assignment) throw new HttpError(409, 'Only one subagent may be assigned per main turn.');
+          assignment = text(task, 'subagent task', 8000);
+          return { id: run.id, status: 'queued' };
+        },
         // Only the driver knows the running agent, so it supplies the steering handle once its turn has started.
         // A run that asked a question takes the answer as an inserted message while it is still working.
         attachSteer(steer) {
+          if (child) return;
           activity.steer = input => {
             if (steer(input) !== true) return false;
             excludeAttachments(input.attachments);
@@ -637,7 +702,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
           };
         },
         notify(value, final) {
-          if (closed) return { delivered: false };
+          if (closed || child) return { delivered: false };
           const body = text(value, 'message', 8000);
           if (!conversation) {
             // A background run shows one message. The final answer goes to the run record instead.
@@ -656,6 +721,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
           return { delivered: true };
         },
         async artifactAction(action, fields, signal) {
+          if (child && !['search', 'read'].includes(action)) throw new HttpError(403, 'Subagents are read-only.');
           const value = await peers.chat('/internal/v1/artifacts', { ...fields, action,
           }, signal, artifactTimeout);
           if (action === 'search') confirmSearchType(fields?.search_type, value);
@@ -672,6 +738,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
         // shown as the card of that file, as a document a run created is shown.
         delivered(fileIds) {
           if (closed) return;
+          if (child) return;
           for (const id of fileIds) {
             if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) continue;
             add({ kind: 'file', id, revisionId: id, open: true });
@@ -687,6 +754,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
           const usableMail = item => item.kind === 'mail' && (sending ? item.allowAutoReply === true
             : draft ? item.draftEnabled === true : mailReadAllowed(item));
           const calendarWrite = action === 'create_calendar_event' || action === 'update_calendar_event';
+          if (child && (sending || draft || readDraft || calendarWrite)) throw new HttpError(403, 'Subagents are read-only.');
           const selected = calendarWrite && source
             ? availableSources.find(item => item.kind === 'calendar' && item.calendarWrite)
             : source ?? (requestedSourceId ? availableSources.find(item => item.id === requestedSourceId)
@@ -746,7 +814,8 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
         },
         // The model asks and keeps working. The answer arrives later as a new user message, in this run or in a new one.
         ask({ question, choices }, callId) {
-          if (closed) return { accepted: false };
+          if (closed || child) return { accepted: false };
+          asked = true;
           const id = hash('question', run.id, callId ?? question);
           store.atomic(() => {
             if (store.get('message', id)) return;
@@ -784,17 +853,21 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
         },
         searchMemory: dream && ((args, signal) => searchDreams(dream, owner.id, args, signal)),
         searchAmbientMessages: args => messageSearch.search(args),
-        delegate: (args, callId, signal) => delegate(run, args, callId, signal),
+        delegate: child || returning ? undefined : (args, callId, signal) => delegate(run, args, callId, signal),
         delivery: key => deliveryStatus(run, key),
         codeTargets: (key, signal) => peers.code('/internal/v1/code-targets'
           + (key ? '/' + encodeURIComponent(id(key, 'Code device')) : ''), undefined, signal),
       }).finally(() => { activity.steer = undefined; });
       if (closed) return;
       store.atomic(() => {
+        if (child) {
+          returnChild(run, { result });
+          return;
+        }
         if (conversation) {
           // The final answer is private. A model that skipped the message tool still reaches the user.
           if (!answered) {
-            if (!sent && !cards && completionOnly(result)) {
+            if (!sent && !cards && !assignment && completionOnly(result)) {
               settle({ text: missingReply, error: true });
               logger.warn('Ambient conversation run ended without a message tool reply for ' + run.id);
             } else if (completionOnly(result)) close();
@@ -804,22 +877,30 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
             }
           }
           live = null;
-        } else if (run.kind === 'delegation') {
+        } else if (replyRequired && !reply && !asked && !cards) {
+          // A child result is private. Never expose it as a fallback when the main model omits its reply.
+          settle({ text: missingReply, error: true });
+        } else if (phase === 'delegation' && !assignment) {
           if (result) settle({ text: result });
         } else if (store.get('message', notificationId)) {
           settle();
         }
-        runState(run, 'completed', { result });
+        if (assignment) {
+          runState(run, 'queued', { phase: 'subagent', assignment, instruction });
+          return;
+        }
+        runState(run, 'completed', { result, phase: undefined, assignment: undefined, childResult: undefined });
         // Conversational final text is normally private. For automation the settled run result is the answer.
-        const answer = conversation || (reply && completionOnly(result)) ? reply : result;
+        const answer = conversation || replyRequired || (reply && completionOnly(result)) ? reply : result;
         evidence?.record(run, instruction, answer, { excluded });
       });
     } catch (error) {
       if (!closed) {
         const reason = error instanceof HttpError || error?.expected === true ? error.message : 'The Ambient task failed. Review the rule or model configuration before retrying.';
+        if (child) return returnChild(run, { error: reason });
         runState(run, 'failed', { error: reason });
         evidence?.record(run, instruction, reply, { excluded });
-        if (conversation) {
+        if (conversation || (replyRequired && !reply)) {
           if (live) settle({ text: reason, error: true });
           else putMessage(run.assistantId, 'assistant', reason, { runId: run.id, error: true });
           live = null;
@@ -832,69 +913,104 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     }
   }
 
+  // A run keeps its original rule, owner and receipt across handoffs. Commit the next phase
+  // before releasing the worker: an interrupted child can report failure without replaying writes.
+  function returnChild(run, outcome) {
+    runState(run, 'queued', { phase: 'subagent_result', childResult: { task: run.assignment, ...outcome } });
+  }
+
   function kick() {
     if (closed) return;
-    for (const run of store.byStatus('run', 'queued')) {
-      if (active.size >= 2) break;
-      if (active.has(run.assistantId)) continue;
+    const queued = store.byStatus('run', 'queued');
+    const priority = run => !run.phase && run.kind === 'message' ? 0 : 1;
+    for (const run of queued.sort((a, b) => priority(a) - priority(b))) {
+      const child = run.phase === 'subagent';
+      const pending = decisions.get(run.assistantId);
+      const prepared = pending?.id === run.id ? pending : undefined;
+      const classify = run.kind === 'connector' && !run.phase && !prepared;
+      // Limit held context to one event per Assistant and keep event order intact.
+      if (classify && (pending || active.has(run.assistantId))) continue;
+      const pool = child ? children : classify ? classifying : active;
+      const key = child ? run.id : run.assistantId;
+      if (pool.size >= 2 || pool.has(key)) continue;
+      if (prepared) decisions.delete(key);
       const control = new AbortController();
-      const running = runState(run, 'running');
-      const job = Promise.resolve().then(() => runWork(running, control)).finally(() => {
-        active.delete(run.assistantId);
+      const running = runState(run, 'running', { classifying: classify || undefined });
+      const job = Promise.resolve().then(() => runWork(running, control, prepared)).finally(() => {
+        pool.delete(key);
         kick();
       });
-      active.set(run.assistantId, { control, job, run });
+      pool.set(key, { control, job, run });
     }
   }
-  async function tick() {
-    if (processing || closed) return;
-    processing = true;
-    try {
-      const current = now();
-      scheduledTick(current);
-      kick();
-      evidence?.flush();
-      for (const entry of [...store.byStatus('outbox', 'queued'), ...store.byStatus('outbox', 'tracking')]) void deliver(entry);
-      if (current - lastPoll >= 10_000 && store.all('rule').some(item => item.type === 'connector' && item.enabled)) {
-        lastPoll = current;
-        try { await syncEvents(); }
-        catch (error) { logger.warn('Ambient connector polling failed (' + error?.name + ')'); }
-        kick();
-      }
-    } finally { processing = false; }
+
+  const pendingDeliveries = () => [...store.byStatus('outbox', 'queued'), ...store.byStatus('outbox', 'tracking')];
+  function armNext() {
+    if (!started || closed) return;
+    let earliest = Infinity;
+    let listen = false;
+    for (const rule of store.all('rule')) {
+      if (!rule.enabled) continue;
+      if (rule.type === 'connector') listen = true;
+      else if (rule.nextRunAt) earliest = Math.min(earliest, Date.parse(rule.nextRunAt));
+    }
+    for (const entry of pendingDeliveries()) {
+      if (!outgoing.has(entry.id)) earliest = Math.min(earliest, entry.next);
+    }
+    arm(earliest);
+    subscribe(listen);
+  }
+  function processDue() {
+    if (closed) return;
+    enqueueDueSchedules(now());
+    kick();
+    for (const entry of pendingDeliveries()) void deliver(entry);
+    armNext();
   }
   function start() {
+    if (started || closed) return;
+    started = true;
     // A run that waits for the receipt of Chat keeps waiting: its task was handed over before the restart.
     for (const run of store.byStatus('run', 'running')) {
       const entry = run.delivery === 'chat' && store.get('outbox', run.requestId);
       // Repair older databases where a receipt was committed just before the run update.
       if (entry) settleDelivery(entry);
-      else runState(run, 'failed', {
-        error: 'Interrupted by a service restart. Check any actions already taken before retrying.',
+      else if (run.classifying) runState(run, 'queued', { classifying: undefined });
+      else if (run.phase === 'subagent') returnChild(run, { error: 'Subagent interrupted by restart.' });
+      else store.atomic(() => {
+        const error = 'Interrupted by a service restart. Check any actions already taken before retrying.';
+        runState(run, 'failed', { error });
+        if (run.phase !== 'subagent_result' || run.kind !== 'message') return;
+        const key = notificationKey(run);
+        const sent = store.get('message', key);
+        if (!sent) putMessage(run.assistantId, 'assistant', error, { runId: run.id, error: true }, key);
+        else if (sent.pending) store.put('message', { ...sent, pending: undefined }, run.assistantId);
       });
     }
     const startup = now();
     for (const saved of store.all('rule')) {
-      if (saved.type !== 'schedule' || !saved.enabled || (saved.nextRunAt && Date.parse(saved.nextRunAt) > startup)) continue;
+      if (saved.type !== 'schedule' || !saved.enabled || (saved.nextRunAt && Date.parse(saved.nextRunAt) >= startup)) continue;
       const next = occurrences(saved.schedule, startup)[0];
       store.put('rule', { ...saved, nextRunAt: next ? iso(next) : null }, saved.assistantId);
     }
-    timer = setInterval(() => void tick().catch(error => logger.warn('Ambient tick failed (' + error?.name + ')')), 1000);
-    void tick();
+    evidence?.flush();
+    processDue();
   }
   async function stop() {
     closed = true;
-    if (timer) clearInterval(timer);
-    for (const {control} of active.values()) control.abort();
-    await evidence?.stop();
-    await Promise.allSettled([...active.values()].map(({job}) => job));
+    arm();
+    decisions.clear();
+    const jobs = working();
+    for (const { control } of jobs) control.abort();
+    await Promise.allSettled([subscribe(false), evidence?.stop(), ...jobs.map(({ job }) => job)]);
   }
 
   return {
-    start, stop, tick,
+    start, stop, processDue, syncEvents, models,
     assistants: listAssistants,
-    createAssistant({ name, instruction = '' }) {
-      return store.put('assistant', { id: randomUUID(), name: text(name, 'assistant name', 120),
+    createAssistant(value) {
+      const { name, instruction = '' } = value;
+      return store.put('assistant', { id: randomUUID(), ...preferences(value), name: text(name, 'assistant name', 120),
         instruction: text(instruction, 'assistant instruction', 8000, true),
         createdAt: iso(now()) });
     },
@@ -902,7 +1018,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     editAssistant(owner, value) {
       const previous = assistant(owner);
       const { name = previous.name, instruction = previous.instruction ?? '' } = value;
-      return store.put('assistant', { ...previous, name: text(name, 'assistant name', 120),
+      return store.put('assistant', { ...previous, ...preferences(value, previous), name: text(name, 'assistant name', 120),
         instruction: text(instruction, 'assistant instruction', 8000, true) });
     },
     async removeAssistant(owner) {
@@ -918,6 +1034,8 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
         store.removeOwned('dream', owner);
         store.remove('assistant', owner);
       });
+      armNext();
+      decisions.delete(owner);
       await driver.closeAssistant?.(owner);
     },
     sources: listSources,
@@ -932,11 +1050,8 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       assistant(owner);
       const history = store.list('message', owner).reverse();
       const answered = new Set(history.flatMap(message => message.role === 'user' && message.replyTo ? [message.replyTo] : []));
-      // A question takes an answer while the run that asked still waits, or while nobody has answered it yet.
       return history.map(message => message.kind === 'question'
-        ? { ...message, needsReply: !answered.has(message.id) && (Boolean(message.asked)
-          || store.get('run', message.runId)?.questionId === message.id && store.get('run', message.runId)?.status === 'needs_input') }
-        : message);
+        ? { ...message, needsReply: !answered.has(message.id) } : message);
     },
     enqueueUser,
     rules(owner) { assistant(owner); return store.list('rule', owner, 1000).reverse(); },
@@ -945,9 +1060,9 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     removeRule(owner, ruleId) { removeTrigger(owner, ruleId); },
     runs(owner, ruleId) {
       rule(owner, ruleId);
-      // The local attachment references and previews of an answer belong to the model run, not to this history.
+      // Neither source data, internal child results nor local attachments are public run history.
       return store.list('run', owner, 1000).filter(run => run.ruleId === ruleId)
-        .map(({ event, conditions, attachments, clarificationAttachments, ...run }) => run);
+        .map(({ event, conditions, attachments, assignment, childResult, phase, classifying, ...run }) => run);
     },
     manualRun, delegated, receipt,
     schedules: () => store.all('rule').filter(item => item.type === 'schedule').map(scheduleView),

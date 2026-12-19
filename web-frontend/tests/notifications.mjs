@@ -88,7 +88,9 @@ class Storage{
  async delete(k){for(const x of Array.isArray(k)?k:[k])this.data.delete(x)}
  async list({prefix='',limit=Infinity}={}){return new Map([...this.data].filter(([k])=>k.startsWith(prefix)).slice(0,limit).map(([k,v])=>[k,structuredClone(v)]))}
  async transaction(fn){return fn(this)}
+ async getAlarm(){return this.alarm}
  async setAlarm(t){this.alarm=t}
+ async deleteAlarm(){this.alarm=null}
 }
 const dh=createECDH('prime256v1');dh.generateKeys();const auth=randomBytes(16);
 const subscription={endpoint:'https://web.push.apple.com/test-fixture',keys:{p256dh:dh.getPublicKey().toString('base64url'),auth:auth.toString('base64url')}};
@@ -148,6 +150,51 @@ await restored.alarm();
 assert.deepEqual([sends[9].title,sends[9].body],['Mac 1 · Task completed','旁路任务 · Task completed']);
 await call('unsubscribe');await box.alarm();assert.equal((await store.list({prefix:'sub:'})).size,0);
 assert.equal((await call('language','en')).status,404);
+// Exercise the actual alarm across object eviction, with a deterministic clock and no external push.
+const realNow=Date.now;
+let clock=realNow();
+Date.now=()=>clock;
+try{
+  const mailbox=new Storage();
+  let reachable=true, pushStatus=201, events=[];
+  const bridge={async fetch(){return reachable?Response.json({ok:true,events}):new Response(null,{status:503});}};
+  const bindings={...env,MAC1:bridge,PC1:{async fetch(){return new Response(null,{status:503});}},BRIDGE_KEY_PC1:'other'};
+  const create=()=>new Notifications({storage:mailbox},bindings);
+  const change=path=>create().fetch(new Request('https://box/'+path,{method:'POST',body:JSON.stringify({subscription})}));
+  const poll=async delay=>{
+    assert.ok(mailbox.alarm>clock);
+    clock=mailbox.alarm;
+    const next=create();
+    next.send=async()=>new Response(null,{status:pushStatus});
+    await next.alarm();
+    assert.equal(mailbox.alarm,delay===null?null:clock+delay);
+  };
+  await change('subscribe');
+  assert.equal(mailbox.alarm,clock+1000);
+  events=[{id:'mail',sessionId:'main',time:clock,kind:'completed'}];
+  for(const delay of [3000,6000,12000,15000,15000])await poll(delay);
+  reachable=false;
+  for(const delay of [15000,30000,60000,120000,120000])await poll(delay);
+  await change('subscribe');
+  assert.equal(mailbox.alarm,clock+120000,'re-registering the same endpoint does not reset backoff');
+  reachable=true;
+  events.push({id:'after-outage',sessionId:'main',time:clock,kind:'question'});
+  await poll(3000);
+  pushStatus=503;
+  events.push({id:'retry-me',sessionId:'main',time:clock,kind:'question'});
+  await poll(15000);
+  await poll(30000);
+  pushStatus=201;
+  await poll(3000);
+  await change('unsubscribe');
+  assert.equal(mailbox.alarm,null);
+  assert.equal(await mailbox.get('poll'),undefined);
+  await change('subscribe');
+  pushStatus=410;
+  events.push({id:'expired',sessionId:'main',time:clock,kind:'question'});
+  await poll(null);
+}finally{Date.now=realNow;}
+console.log('PASS: adaptive device alarm / persisted bounded backoff / recovery / cancellation and expiration');
 const requests=[];const namespace={idFromName:name=>name,get:()=>({fetch:(...args)=>{requests.push(args);return Response.json({ok:true})}})};
 const apiEnv={NOTIFICATIONS:namespace,APP_HOST:'agent.example.com'};
 assert.equal((await worker.fetch(new Request('https://agent.example.com/api/notifications/key'),apiEnv,{})).status,403);
