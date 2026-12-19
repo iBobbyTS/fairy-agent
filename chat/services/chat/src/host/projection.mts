@@ -27,43 +27,47 @@ declare module '@deepseek-ai/dsh-llm' {
     [STEER_SOURCE]: { kind: typeof STEER_SOURCE };
   }
 }
-const toolDescriptions = new Map([
-  [QUESTION_TOOL, 'Ask a question'],
-  [PYTHON_TOOL, 'Run Python'],
-  [NATIVE_TOOL, 'Run in native workspace'],
-  [SEARCH_TOOL, 'Search the web'],
-  ['web_run', 'Search the web with Codex'],
-  ['imagegen', 'Generate an image'],
-  ['web_fetch', 'Read a web page'],
-  ['read', 'Read a workspace file'],
-  [MEMORY_TOOL, 'Search memory'],
-  [HISTORY_TOOL, 'Search past conversations'],
-  ['chat_list_project', 'List Chat projects and chats'],
-  ['search_chats', 'Search past chats'],
-  ['read_chat_excerpt', 'Read original chat messages'],
-  ['search_project', 'Search the project'],
-  ['ambient', 'List Ambient assistants'],
-  ['code_targets', 'Find Code devices'],
-  ['list_ambient_assistants', 'List Ambient assistants'],
-  ['list_code_computers', 'Find Code computers'],
-  ['search_ambient_message', 'Search Ambient messages'],
-  ['delegate_task', 'Delegate a task'],
-  ['delegation_status', 'Check a delegated task'],
-  ['read_document', 'Read the document'],
-  ['resource_list', 'List available files'],
-  ['resource_search', 'Search files'],
-  ['resource_read', 'Read a file revision'],
-  ['github_research', 'Research a GitHub repository'],
-  ['git_inspect', 'Inspect repository history or source'],
-  ['http_request', 'Read an API response'],
-  [UPDATE_MEMORY_TOOL, 'Update memory'],
-  ['list_project_sources', 'Find project sources'],
-  ['artifact_edit', 'Edit a document'],
-  ['list_scheduled_tasks', 'List scheduled tasks'],
-  ['view_scheduled_task', 'View a scheduled task'],
-  ['create_scheduled_task', 'Create a scheduled task'],
-  ['edit_scheduled_task', 'Edit a scheduled task'],
-  ['delete_scheduled_task', 'Delete a scheduled task'],
+export type ToolActivity =
+  | 'ask' | 'calculate' | 'terminal' | 'lookup' | 'picture' | 'browse' | 'reading'
+  | 'recall' | 'fileSearch' | 'handoff' | 'repository' | 'writing' | 'scheduled';
+
+const toolDescriptions = new Map<string, [ToolActivity, string]>([
+  [QUESTION_TOOL, ['ask', 'Ask a question']],
+  [PYTHON_TOOL, ['calculate', 'Run Python']],
+  [NATIVE_TOOL, ['terminal', 'Run in native workspace']],
+  [SEARCH_TOOL, ['lookup', 'Search the web']],
+  ['web_run', ['lookup', 'Search the web with Codex']],
+  ['imagegen', ['picture', 'Generate an image']],
+  ['web_fetch', ['browse', 'Read a web page']],
+  ['read', ['reading', 'Read a workspace file']],
+  [MEMORY_TOOL, ['recall', 'Search memory']],
+  [HISTORY_TOOL, ['recall', 'Search past conversations']],
+  ['chat_list_project', ['fileSearch', 'List Chat projects and chats']],
+  ['search_chats', ['recall', 'Search past chats']],
+  ['read_chat_excerpt', ['recall', 'Read original chat messages']],
+  ['search_project', ['fileSearch', 'Search the project']],
+  ['ambient', ['handoff', 'List Ambient assistants']],
+  ['code_targets', ['handoff', 'Find Code devices']],
+  ['list_ambient_assistants', ['handoff', 'List Ambient assistants']],
+  ['list_code_computers', ['handoff', 'Find Code computers']],
+  ['search_ambient_message', ['handoff', 'Search Ambient messages']],
+  ['delegate_task', ['handoff', 'Delegate a task']],
+  ['delegation_status', ['handoff', 'Check a delegated task']],
+  ['read_document', ['reading', 'Read the document']],
+  ['resource_list', ['fileSearch', 'List available files']],
+  ['resource_search', ['fileSearch', 'Search files']],
+  ['resource_read', ['reading', 'Read a file revision']],
+  ['github_research', ['repository', 'Research a GitHub repository']],
+  ['git_inspect', ['repository', 'Inspect repository history or source']],
+  ['http_request', ['browse', 'Read an API response']],
+  [UPDATE_MEMORY_TOOL, ['recall', 'Update memory']],
+  ['list_project_sources', ['fileSearch', 'Find project sources']],
+  ['artifact_edit', ['writing', 'Edit a document']],
+  ['list_scheduled_tasks', ['scheduled', 'List scheduled tasks']],
+  ['view_scheduled_task', ['scheduled', 'View a scheduled task']],
+  ['create_scheduled_task', ['scheduled', 'Create a scheduled task']],
+  ['edit_scheduled_task', ['scheduled', 'Edit a scheduled task']],
+  ['delete_scheduled_task', ['scheduled', 'Delete a scheduled task']],
 ]);
 
 type ToolResult = SessionEvent<'tool/result'>['data']['message'];
@@ -172,6 +176,7 @@ const turnStates = {
 interface ToolRow {
   id: number;
   role: 'tool';
+  activity: ToolActivity;
   description: string;
   status: 'running' | 'failed' | 'completed';
 }
@@ -196,9 +201,7 @@ function answerStartedAt(stream: SessionEvent<'assistant/message'>['data']['stre
   }
 }
 
-function toolDescription(name: string, rawArgs: string): string | undefined {
-  const fallback = toolDescriptions.get(name);
-  if (!fallback) return;
+function toolDescription(rawArgs: string, fallback: string): string {
   try {
     const description: unknown = JSON.parse(rawArgs)?.description;
     if (typeof description === 'string' && description.trim()) {
@@ -277,10 +280,11 @@ function artifactCard(meta: unknown): ArtifactCard | undefined {
 }
 
 type Row = WorkRow | { id: number; role: 'delivery'; fileIds: string[] } | { id: number; role: 'tables'; tableId: string }
-  | { id: number; role: 'artifact'; artifact: ArtifactCard }
+  | { id: number; role: 'artifact'; artifact: ArtifactCard; settledFor?: number }
+  | { id: number; role: 'save-error'; title: string; settledFor?: number }
   | { id: number; role: 'scheduled'; task: ScheduleCard }
   | { id: number; role: 'user'; text: string; time: number; fileIds?: string[]; artifacts?: ArtifactCard[]; boundary?: number; canEdit: boolean; steering?: true; chatReferences?: HistorySource[] }
-  | { id: number; role: 'assistant'; text: string; time: number; boundary?: number; publishedParts?: number[]; partial?: true; canRegenerate: boolean; canFork?: true; savedMemory?: string; historySources?: HistorySource[] };
+  | { id: number; role: 'assistant'; text: string; time: number; boundary?: number; continuationOf?: number; publishedParts?: number[]; partial?: true; canRegenerate: boolean; canFork?: true; savedMemory?: string; historySources?: HistorySource[] };
 
 interface ProjectionOptions {
   busy: boolean;
@@ -314,10 +318,21 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
   let hasWorkInTurn = false;
   let turnStart: { id: number; time: number; userId?: string; hasInput?: boolean; sources?: Map<string, HistorySource>; answer?: Extract<Row, { role: 'assistant' }> } | undefined;
   let boundary = 0;
+  // Keep physical message IDs for history, forks and widget state. Only a hidden
+  // Continue can extend the preceding reply; adjacency is not ownership.
+  let answerId: number | undefined;
+  let previousAnswer: number | undefined;
+  let continuationOf: number | undefined;
+  function addAnswer(row: Extract<Row, { role: 'assistant' }>) {
+    if (continuationOf !== undefined) row.continuationOf = continuationOf;
+    continuationOf = undefined;
+    answerId = row.id;
+    rows.push(row);
+  }
   let published = new PublishedAnswer();
   function flushPartial() {
     if (published.first) {
-      rows.push({ ...published.first, role: 'assistant', ...published.merge(), partial: true, canRegenerate: false,
+      addAnswer({ ...published.first, role: 'assistant', ...published.merge(), partial: true, canRegenerate: false,
         boundary: turnStart && boundary });
     }
     published = new PublishedAnswer();
@@ -339,8 +354,13 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
     const { seq, time, type, data } = event;
     if (type === 'turn/end' || type === 'turn/start' || (type === 'user/message' && data.source.kind === STEER_SOURCE)) flushPartial();
     if (turnStart) published.observe(event);
-    if (type === DELEGATION_NOTICE) rows.push({ id: seq, role: 'assistant', text: data.text, time, canRegenerate: false });
+    if (type === DELEGATION_NOTICE) {
+      answerId = undefined;
+      rows.push({ id: seq, role: 'assistant', text: data.text, time, canRegenerate: false });
+    }
     if (type === 'turn/start') {
+      previousAnswer = answerId;
+      answerId = continuationOf = undefined;
       outcome = null;
       limitedTurn = null;
       continueTurn = null;
@@ -366,19 +386,21 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
     }
     if (type === 'user/message' && turnStart && (data.source.kind === 'user' || data.source.kind === CONTINUE_SOURCE)) {
       turnStart.hasInput = true;
+      if (data.source.kind === CONTINUE_SOURCE) answerId = continuationOf = previousAnswer;
     }
     // A version saved when a turn ended shows the card of its document; changes that could not be saved say so.
     if (type === ARTIFACT_SAVED) {
       const { id, title, revisionId } = data.artifact;
       if (fileIdPattern.test(id) && fileIdPattern.test(revisionId)) {
-        rows.push({ id: seq, role: 'artifact', artifact: { kind: 'document', id, revisionId, title: title.slice(0, 240) } });
+        rows.push({ id: seq, role: 'artifact', ...(answerId !== undefined && { settledFor: answerId }),
+          artifact: { kind: 'document', id, revisionId, title: title.slice(0, 240) } });
       }
     }
     if (type === ARTIFACT_UNSAVED) {
-      rows.push({ id: seq, role: 'assistant', canRegenerate: false, time,
-        text: 'Changes to “' + data.title.slice(0, 240) + '” were not saved because the document changed while the answer was being written. Ask again to redo them.' });
+      rows.push({ id: seq, role: 'save-error', title: data.title.slice(0, 240), settledFor: answerId });
     }
     if (type === 'user/message' && (data.source.kind === 'user' || data.source.kind === STEER_SOURCE || data.source.kind === AMBIENT_REQUEST)) {
+      answerId = continuationOf = undefined;
       const fileIds = data.content.some(block => block.type === 'file' || block.type === 'image') ? filesForMessage?.(data.id) : undefined;
       const text = textOf(data);
       const steering = data.source.kind === STEER_SOURCE;
@@ -408,7 +430,7 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
             if (turnStart.answer) delete turnStart.answer.boundary;
             turnStart.answer = answer;
           }
-          rows.push(answer);
+          addAnswer(answer);
           if (work) work.durationMs = durationUntil(answerStartedAt(data.stream) ?? time);
           work = undefined;
         }
@@ -420,9 +442,10 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
       if ([HISTORY_TOOL, 'search_chats', 'read_chat_excerpt', 'search_project'].includes(data.name)) history.add(data.callId);
       if (artifactTools.has(data.name)) artifactCalls.add(data.callId);
       if (scheduleTools.has(data.name)) scheduleCalls.add(data.callId);
-      const description = toolDescription(data.name, data.arguments);
-      if (description) {
-        const row: ToolRow = { id: seq, role: 'tool', description, status: 'running' };
+      const display = toolDescriptions.get(data.name);
+      if (display) {
+        const [activity, fallback] = display;
+        const row: ToolRow = { id: seq, role: 'tool', activity, description: toolDescription(data.arguments, fallback), status: 'running' };
         tools.set(data.callId, row);
         workFor(seq).items.push(row);
       }
@@ -460,6 +483,7 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
       }
     }
   }
+  const draftOwner = published.first?.id;
   flushPartial();
   const version = events.length;
   return {
@@ -479,7 +503,7 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
         visible = [...window, { id: hasWorkInTurn ? version : turnStart?.id ?? version, role: 'work',
           items: [], draft, active: busy, durationMs: null }];
       }
-      return { version, rows: visible, busy, canStop, outcome, limitedTurn, continueTurn: busy ? null : continueTurn, retryTurn, draft: answerDraft, interactions };
+      return { version, answerId, draftOwner, rows: visible, busy, canStop, outcome, limitedTurn, continueTurn: busy ? null : continueTurn, retryTurn, draft: answerDraft, interactions };
     },
   };
 }

@@ -43,6 +43,8 @@ test('publication is durable through tool work and joins the final reply exactly
   t.call('lookup', 'web_search');
   const partial = t.snapshot().rows.at(-1);
   assert.equal(partial.text, 'First');
+  assert.equal(t.snapshot().answerId, partial.id);
+  assert.equal(t.snapshot().draftOwner, partial.id);
   assert.ok(partial.partial && !partial.canRegenerate);
   assert.deepEqual(t.snapshot().rows.at(-1), partial);
   t.result('lookup', 'untrusted');

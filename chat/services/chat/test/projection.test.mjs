@@ -78,10 +78,39 @@ test('a version saved at the end of a turn shows the card of its document, and u
   { busy: false, canStop: false, interactions: [], draft: null });
   assert.deepEqual(view.rows.filter(row => row.role === 'artifact'),
     [{ id: 3, role: 'artifact', artifact: { kind: 'document', id, revisionId, title: 'Weekly plan' } }]);
-  const notice = view.rows.find(row => row.role === 'assistant');
-  assert.match(notice.text, /Changes to “Quarterly plan” were not saved/);
-  assert.equal(notice.canRegenerate, false);
+  const notice = view.rows.find(row => row.role === 'save-error');
+  assert.equal(notice.title, 'Quarterly plan');
+  assert.equal(notice.settledFor, undefined);
+  assert.ok(!view.rows.some(row => row.role === 'assistant'));
   assert.doesNotMatch(JSON.stringify(view), /Dropped/);
+});
+
+test('settlement and outcome stay with the same answer until a new request', () => {
+  const id = 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5';
+  const events = [start(0), prompt(1, 'edit'), answer(2, 'Updated'), finish(3),
+    event(4, 'fairy/artifact-saved', { artifact: { id, title: 'Saved', revisionId: id } }),
+    event(5, 'fairy/artifact-unsaved', { title: 'Conflict' })];
+  const view = project(events, { busy: false });
+  assert.equal(view.answerId, 2);
+  assert.deepEqual(view.rows.slice(-2).map(r => [r.role, r.settledFor]), [['artifact', 2], ['save-error', 2]]);
+  assert.equal(view.rows.filter(r => r.role === 'assistant').length, 1);
+  const next = project([...events, start(6), prompt(7, 'new')], { busy: true });
+  assert.equal(next.answerId, undefined);
+  assert.equal(next.rows.at(-2).settledFor, 2);
+});
+
+test('explicit continuations link only their own prior reply; independent prompts stay separate', () => {
+  const limit = seq => event(seq, 'turn/end', { reason: { kind: 'max-tokens' } });
+  const events = [start(0), prompt(1, 'write'), answer(2, 'First'), limit(3),
+    start(4), prompt(5, 'resume', CONTINUE_SOURCE)];
+  const pending = project(events, { busy: true, draft: 'running' });
+  assert.equal(pending.answerId, 2);
+  assert.equal(pending.draftOwner, undefined);
+  const done = project([...events, answer(6, 'Second'), limit(7), start(8), prompt(9, 'resume', CONTINUE_SOURCE),
+    answer(10, 'Third'), finish(11), start(12), prompt(13, 'resume'), answer(14, 'Other'), finish(15)], { busy: false });
+  assert.deepEqual(done.rows.filter(r => r.role === 'assistant').map(r => [r.id, r.continuationOf]),
+    [[2, undefined], [6, 2], [10, 6], [14, undefined]]);
+  assert.equal(done.answerId, 14);
 });
 
 test('branch points cut before the target was added to the inbox', () => {
@@ -217,13 +246,13 @@ test('projection hides legacy approval and raw tool data, and displays question 
   const items = snapshot.rows.at(-1).items;
   assert.equal(items.some(row => row.id === 10), false);
   assert.deepEqual(items.find(row => row.id === 11), {
-    id: 11, role: 'tool', description: 'Ask which colour to use', status: 'completed',
+    id: 11, role: 'tool', activity: 'ask', description: 'Ask which colour to use', status: 'completed',
   });
   assert.deepEqual(items.find(row => row.id === 13), {
-    id: 13, role: 'tool', description: 'Run Python', status: 'failed',
+    id: 13, role: 'tool', activity: 'calculate', description: 'Run Python', status: 'failed',
   });
   assert.deepEqual(items.find(row => row.id === 15), {
-    id: 15, role: 'tool', description: 'Search the web', status: 'completed',
+    id: 15, role: 'tool', activity: 'lookup', description: 'Search the web', status: 'completed',
   });
 });
 
@@ -251,7 +280,7 @@ test('work stays open while tools run and collapses when the answer starts strea
   assert.deepEqual(running.rows.at(-1), {
     id: 0, role: 'work', draft: null, active: true, durationMs: null, items: [
       { id: 2, role: 'progress', text: 'I will look up the docs.' },
-      { id: 3, role: 'tool', description: 'Find the official docs', status: 'running' },
+      { id: 3, role: 'tool', activity: 'lookup', description: 'Find the official docs', status: 'running' },
     ],
   });
   assert.equal(project([...initial, intro, call, result], live).rows.at(-1).active, true);

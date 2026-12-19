@@ -101,12 +101,13 @@ export type Outcome = 'completed' | 'failed' | 'stopped' | 'interrupted' | 'limi
 
 export type MessageRow = { id: number; text: string; time?: number; boundary?: number } & (
   | { role: 'user'; canEdit: boolean; files?: ChatFile[]; artifacts?: RowArtifact[]; steering?: true; chatReferences?: import('../host/history-sources.mjs').HistorySource[] }
-  | { role: 'assistant'; publishedParts?: number[]; partial?: true; canRegenerate: boolean; canFork?: true; savedMemory?: string; historySources?: import('../host/history-sources.mjs').HistorySource[] }
+  | { role: 'assistant'; continuationOf?: number; publishedParts?: number[]; partial?: true; canRegenerate: boolean; canFork?: true; savedMemory?: string; historySources?: import('../host/history-sources.mjs').HistorySource[] }
 );
 
 interface ToolRow {
   id: number;
   role: 'tool';
+  activity: import('../host/projection.mjs').ToolActivity;
   description: string;
   status: 'running' | 'failed' | 'completed';
 }
@@ -153,9 +154,12 @@ export type DraftArtifact = ({ kind: 'document' | 'file'; id: string } |
 
 export interface Snapshot {
   version: number;
+  answerId?: number;
+  draftOwner?: number;
   title: string;
   rows: (MessageRow | WorkRow | { id: number; role: 'delivery'; files: ChatFile[] } |
-    { id: number; role: 'tables' } | { id: number; role: 'artifact'; artifact: ArtifactCard }
+    { id: number; role: 'tables' } | { id: number; role: 'artifact'; artifact: ArtifactCard; settledFor?: number }
+    | { id: number; role: 'save-error'; title: string; settledFor?: number }
   | { id: number; role: 'scheduled'; task: ScheduleCard })[];
   before: number | null;
   replaceFrom?: number;

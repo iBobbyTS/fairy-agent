@@ -10,6 +10,7 @@
   } from './api';
   import IconButton from './IconButton.svelte';
   import Icon from './Icon.svelte';
+  import type { IconName } from './icons';
   import Composer from './Composer.svelte';
   import AssistantContent from './AssistantContent.svelte';
   import { saveBranchWidgets } from './widget-state';
@@ -442,9 +443,9 @@
     }
   }
 
-  async function copy(row: MessageRow) {
+  async function copy(row: MessageRow, text = row.text) {
     try {
-      await navigator.clipboard.writeText(row.text);
+      await navigator.clipboard.writeText(text);
       error = null;
       copied = row.id;
     } catch {
@@ -488,9 +489,11 @@
     onVersion(id, { boundary: row.boundary, role: row.role, offset, direction });
   }
 
+  type DocumentResult = Extract<Snapshot['rows'][number], { role: 'artifact' | 'save-error' }>;
   type DisplayedRow = {
     row: Exclude<Snapshot['rows'][number], { role: 'delivery' }>;
     key: string; streaming?: boolean; placeholder?: boolean; pager?: MessageVersions; files?: ChatFile[];
+    documents?: DocumentResult[]; continued?: boolean; copyText?: string; pagerRow?: MessageRow;
   };
   const transcriptRows = $derived.by(() => {
     let userId: number | undefined;
@@ -499,6 +502,7 @@
     const answerKey = () => 'answer:' + userId + ':' + answerIndex++;
     const versions = new Map<number, ReturnType<typeof versionsAt>>();
     const items: DisplayedRow[] = [];
+    const answers = new Map<number, DisplayedRow>();
     let deliveries: ChatFile[] = [];
     function takeDeliveries() {
       const files = deliveries;
@@ -535,17 +539,36 @@
         deliveries.push(...row.files);
         continue;
       }
+      if ((row.role === 'artifact' || row.role === 'save-error') && row.settledFor !== undefined) {
+        const owner = answers.get(row.settledFor);
+        if (owner) {
+          (owner.documents ??= []).push(row);
+          continue;
+        }
+      }
       if (row.role === 'assistant' && row.boundary === unanswered) unanswered = undefined;
       const key = row.role === 'assistant' && userId !== undefined ? answerKey() : 'message:' + row.id;
-      items.push({ row, key, pager: row.role === 'user' || row.role === 'assistant' ? pagerFor(row) : undefined,
-        files: row.role === 'assistant' ? takeDeliveries() : undefined });
+      const item: DisplayedRow = { row, key, pager: row.role === 'user' || row.role === 'assistant' ? pagerFor(row) : undefined };
+      if (row.role === 'assistant') {
+        item.files = takeDeliveries();
+        const prior = row.continuationOf === undefined ? undefined : answers.get(row.continuationOf);
+        if (prior?.row.role === 'assistant') {
+          // Keep each section's anchor and widget storage; only the last has controls.
+          prior.continued = true;
+          item.copyText = (prior.copyText ?? prior.row.text) + '\n\n' + row.text;
+          item.pagerRow = prior.pagerRow ?? prior.row;
+          item.pager = prior.pager;
+        }
+        answers.set(row.id, item);
+      }
+      items.push(item);
     }
     return { items, pendingAnswer };
   });
   const displayedRows = $derived.by(() => {
     const draft = detached ? '' : snapshot?.draft ?? '';
     const last = transcriptRows.items.at(-1);
-    if (draft && last?.row.role === 'assistant' && last.row.partial && snapshot?.busy) {
+    if (draft && last?.row.role === 'assistant' && snapshot?.busy && last.row.id === snapshot.draftOwner) {
       const row = { ...last.row, text: last.row.text + '\n\n' + draft };
       return [...transcriptRows.items.slice(0, -1), { ...last, row, streaming: true }];
     }
@@ -554,6 +577,7 @@
     return pending ? [...transcriptRows.items, pending] : transcriptRows.items;
   });
 
+  const currentAnswer = $derived(detached ? undefined : snapshot?.answerId);
   const busy = $derived(snapshot?.busy ?? Boolean(optimisticRow));
   const showActivity = $derived(!detached && busy && !snapshot?.interactions.length);
   const activityLabel = $derived(showActivity && snapshot?.reasoning ? $t(chatText.thinking) : $t(chatText.working));
@@ -639,6 +663,38 @@
   });
 </script>
 
+{#snippet documentResult(row: DocumentResult)}
+  {#if row.role === 'save-error'}
+    <AssistantNotice alert text={$language === 'zh-CN' ? `未能保存对“${row.title}”的修改，请重新尝试。` : `Changes to “${row.title}” were not saved. Please try again.`} />
+  {:else}
+    {@const label = row.artifact.kind === 'email_draft' ? ($language === 'zh-CN' ? '邮件草稿' : 'Email draft') : ($language === 'zh-CN' ? '文档' : 'Document')}
+    <button type="button" class="ac-file ac-artifact-card"
+      onclick={() => document.dispatchEvent(new CustomEvent('fairy:open-artifact', { detail: row.artifact }))}
+      ondblclick={() => document.dispatchEvent(new CustomEvent('fairy:pin-artifact', { detail: row.artifact }))}>
+      <span class="ac-file-symbol"><Icon name="file" /></span>
+      <span class="ac-file-info"><strong>{row.artifact.title || label}</strong>
+        {#if row.artifact.title}<small>{label}</small>{/if}
+      </span>
+      <Icon name="next" />
+    </button>
+  {/if}
+{/snippet}
+
+{#snippet activity(icon?: IconName, label?: string)}
+  <span class="ac-activity" class:ac-work={!icon} role="status">
+    <Icon name={icon ?? (snapshot?.reasoning ? 'thinking' : 'terminal')} />
+    <span class:ac-work-active={showActivity}>{label ?? activityLabel}</span>
+  </span>
+{/snippet}
+
+{#snippet replyNotice()}
+  {#if showStandaloneActivity}
+    {@render activity()}
+  {:else if !detached && turnStatus && (continueTurn === null || continueTurn !== continuedTurn)}
+    <AssistantNotice text={turnStatus} disabled={disabled || Boolean(edit)} actions={turnActions} />
+  {/if}
+{/snippet}
+
 {#snippet versionPager(row: MessageRow, pager: MessageVersions)}
   <div class="ac-versions" role="group" aria-label={row.role === 'user' ? $t(chatText.messageVersions) : $t(chatText.answerVersions)}>
     <button type="button" class="ac-icon" aria-label={$t(chatText.previousVersion)} data-direction="previous"
@@ -678,31 +734,37 @@
       </div>
     {/if}
     <ol class="ac-rows" aria-label={$t(chatText.messages)}>
-      {#each displayedRows as { row, key, streaming = false, placeholder, pager, files } (key)}
+      {#each displayedRows as { row, key, streaming = false, placeholder, pager, files, documents, continued, copyText, pagerRow } (key)}
         {#if row.role === 'work'}
           <li class="ac-work">
-            <details open={row.active}>
-              <summary>
-                {#if row.active}
-                  <span class:ac-work-active={showActivity} role="status">{activityLabel}</span>
-                {:else}
-                  {workLabel(row.durationMs)}
-                {/if}
-                <Icon name="down" />
-              </summary>
-              <ol class="ac-work-items">
-                {#each row.items as item (item.id)}
-                  {#if item.role === 'tool'}
-                    <li class="ac-tool">
-                      {item.description}{#if item.status === 'failed'}{' '}<span>· {$t(chatText.failed)}</span>{/if}
-                    </li>
+            {#if row.active && showActivity && !row.draft && row.items.length === 1 && row.items[0].role === 'tool' && row.items[0].status === 'running'}
+              {@render activity(row.items[0].activity, row.items[0].description)}
+            {:else}
+              <details open={row.active}>
+                <summary>
+                  {#if row.active}
+                    {@const running = row.items.findLast(item => item.role === 'tool' && item.status === 'running')}
+                    {@render activity(running?.role === 'tool' ? running.activity : undefined)}
                   {:else}
-                    <li><Markdown text={item.text} /></li>
+                    {workLabel(row.durationMs)}
                   {/if}
-                {/each}
-                {#if row.draft}<li><Markdown text={row.draft} /></li>{/if}
-              </ol>
-            </details>
+                  <Icon name="down" />
+                </summary>
+                <ol class="ac-work-items">
+                  {#each row.items as item (item.id)}
+                    {#if item.role === 'tool'}
+                      <li class="ac-tool">
+                        <Icon name={item.activity ?? 'terminal'} />
+                        <div>{item.description}{#if item.status === 'failed'}{' '}<span>· {$t(chatText.failed)}</span>{/if}</div>
+                      </li>
+                    {:else}
+                      <li><Markdown text={item.text} /></li>
+                    {/if}
+                  {/each}
+                  {#if row.draft}<li><Markdown text={row.draft} /></li>{/if}
+                </ol>
+              </details>
+            {/if}
           </li>
         {:else if row.role === 'tables'}
           <li class="ac-message ac-assistant ac-python-tables">
@@ -710,26 +772,16 @@
               if (atBottom && log) log.scrollTop = log.scrollHeight;
             }} />
           </li>
-        {:else if row.role === 'artifact'}
-          {@const label = row.artifact.kind === 'email_draft' ? ($language === 'zh-CN' ? '邮件草稿' : 'Email draft') : ($language === 'zh-CN' ? '文档' : 'Document')}
-          <li class="ac-message ac-assistant" data-message={row.id}>
-            <button type="button" class="ac-file ac-artifact-card"
-              onclick={() => document.dispatchEvent(new CustomEvent('fairy:open-artifact', { detail: row.artifact }))}
-              ondblclick={() => document.dispatchEvent(new CustomEvent('fairy:pin-artifact', { detail: row.artifact }))}>
-              <span class="ac-file-symbol"><Icon name="file" /></span>
-              <span class="ac-file-info"><strong>{row.artifact.title || label}</strong>
-                {#if row.artifact.title}<small>{label}</small>{/if}
-              </span>
-              <Icon name="next" />
-            </button>
-          </li>
+        {:else if row.role === 'artifact' || row.role === 'save-error'}
+          <li class="ac-message ac-assistant" data-message={row.id}>{@render documentResult(row)}</li>
         {:else if row.role === 'scheduled'}
           <li class="ac-message ac-assistant" data-message={row.id}>
             <ScheduleCard task={row.task} apiBase={apiBase} />
           </li>
         {:else}
           {@const editing = row.role === 'user' && edit?.id === row.id ? edit : null}
-          <li class={'ac-message ac-' + row.role} data-turn={row.boundary} data-message={row.id >= 0 ? row.id : undefined} data-role={row.role}>
+          {@const ownsTurn = row.role === 'assistant' && row.id === currentAnswer}
+          <li class={'ac-message ac-' + row.role} data-turn={pagerRow?.boundary ?? row.boundary} data-message={row.id >= 0 ? row.id : undefined} data-role={row.role}>
             <span class="ac-sr-only">{row.role === 'user' ? $t(chatText.you) : $t(chatText.assistant)}</span>
               {#if row.role === 'user'}
                 {#if row.files?.length}<FileCards {apiBase} files={row.files} onPreview={openPreview} />{/if}
@@ -788,11 +840,15 @@
                   </div>
                 </div>
               {/if}
-              {#if (!streaming && !placeholder) || pager}
+              {#each documents ?? [] as doc (doc.id)}
+                <div class="ac-deliveries" data-message={doc.id}>{@render documentResult(doc)}</div>
+              {/each}
+              {#if ownsTurn}{@render replyNotice()}{/if}
+              {#if !continued && !(ownsTurn && busy) && ((!streaming && !placeholder) || pager)}
               <div class="ac-message-actions" class:ac-message-actions-editing={editing}>
                 {#if !streaming && !placeholder}
                 <IconButton icon={copied === row.id ? 'check' : 'copy'}
-                  label={copied === row.id ? $t(chatText.copied) : $t(chatText.copy)} onclick={() => copy(row)} />
+                  label={copied === row.id ? $t(chatText.copied) : $t(chatText.copy)} onclick={() => copy(row, copyText)} />
                 {#if row.role === 'user' && row.canEdit}
                   <IconButton icon="edit" label={$t(chatText.edit)} disabled={disabled || busy} onclick={() => startEdit(row)} />
                 {/if}
@@ -807,7 +863,7 @@
                 {#if row.role === 'user' && row.steering}<span class="ac-queue-status" role="img" aria-label={$t(chatText.insertedIntoReply)} title={$t(chatText.insertedIntoReply)}><Icon name="send" /></span>{/if}
                 <TimeText value={row.time} locale={$language} class="ac-message-time" />
                 {/if}
-                {#if pager}{@render versionPager(row, pager)}{/if}
+                {#if pager}{@render versionPager(pagerRow ?? row, pager)}{/if}
                 {#if editing}
                   <form id={editFormId} class="ac-edit-actions" onsubmit={event => saveEdit(event, row.id)}>
                     <button class="ac-text-button" type="button" onclick={() => cancelEdit(row.id)}>{$t(chatText.cancel)}</button>
@@ -819,8 +875,8 @@
           </li>
         {/if}
       {/each}
-      {#if showStandaloneActivity}
-        <li class="ac-work"><span class="ac-work-active" role="status">{activityLabel}</span></li>
+      {#if showStandaloneActivity && currentAnswer === undefined}
+        <li>{@render activity()}</li>
       {/if}
     </ol>
     {#if after !== null}
@@ -834,9 +890,7 @@
         <Question {disabled} questions={item.questions} answer={body => perform('interactions/' + item.id, body)} />
       {/if}
     {/each}
-    {#if !detached && turnStatus && (continueTurn === null || continueTurn !== continuedTurn)}
-      <AssistantNotice text={turnStatus} disabled={disabled || Boolean(edit)} actions={turnActions} />
-    {/if}
+    {#if currentAnswer === undefined && !showStandaloneActivity}{@render replyNotice()}{/if}
     {#if !connected && snapshot}<AssistantNotice text={$t(chatText.reconnecting)} />{/if}
     {#if error}
       <AssistantNotice text={error.text} alert {disabled}

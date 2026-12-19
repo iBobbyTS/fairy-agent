@@ -417,18 +417,21 @@ body.ac-standalone { margin: 0; background: var(--agent-page); color: var(--agen
 }
 .ac-work summary::-webkit-details-marker { display: none; }
 .ac-work summary:hover { color: var(--agent-text); }
-.ac-work-active { color: var(--agent-text-muted); }
+.ac-assistant > .ac-activity { margin-block-start: 1rem; }
+.ac-activity { display: flex; align-items: center; gap: .5rem; color: var(--agent-text-muted); }
+.ac-activity > svg { width: 1.15rem; height: 1.15rem; flex: none; }
+.ac-work-active { color: var(--agent-text-muted); min-width: 0; overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
   .ac-work-active {
-    background: linear-gradient(100deg, currentColor 42%, var(--agent-text) 50%, currentColor 58%) 100% 0 / 250% 100%;
+    background: linear-gradient(105deg, currentColor 37%, light-dark(#000, #fff) 50%, currentColor 63%) 100% 0 / 300% 100%;
     background-clip: text;
     -webkit-text-fill-color: transparent;
-    animation: ac-work-shimmer 1.8s linear infinite;
+    animation: ac-work-shimmer 2s linear infinite;
   }
-  @keyframes ac-work-shimmer { to { background-position: 0 0; } }
+  @keyframes ac-work-shimmer { 80%, 100% { background-position: 0 0; } }
 }
-.ac-work summary svg { width: 1rem; height: 1rem; transform: rotate(-90deg); }
-.ac-work details[open] summary svg { transform: none; }
+.ac-work summary > svg { width: 1rem; height: 1rem; transform: rotate(-90deg); }
+.ac-work details[open] summary > svg { transform: none; }
 .ac-work-items {
   display: grid;
   gap: .6rem;
@@ -439,7 +442,8 @@ body.ac-standalone { margin: 0; background: var(--agent-page); color: var(--agen
   overflow-wrap: anywhere;
 }
 .ac-work-items .ac-prose { font-size: .92rem; }
-.ac-tool { color: var(--agent-text-muted); font-size: .86rem; }
+.ac-tool { display: flex; align-items: flex-start; gap: .45rem; color: var(--agent-text-muted); font-size: .86rem; }
+.ac-tool > svg { width: 1rem; height: 1rem; flex: none; margin-block-start: calc((1lh - 1rem) / 2); }
 .ac-work-items .ac-tool span { white-space: nowrap; }
 .ac-tool-line { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
 .ac-tool-line > small { font-size: .74rem; border: 1px solid var(--agent-border); border-radius: 5px; padding-inline: .3rem; }
