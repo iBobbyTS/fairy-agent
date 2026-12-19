@@ -6,6 +6,7 @@ import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session';
 import { historySources, type HistorySource } from './history-sources.mjs';
 import type { InteractionView } from './interactions.mjs';
 import { PYTHON_TOOL } from './sandbox.mjs';
+import { PublishedAnswer } from './published-answer.mjs';
 import { NATIVE_DELIVERY, NATIVE_TOOL } from './native-execution.mjs';
 import { AMBIENT_REQUEST, DELEGATION_NOTICE } from './delegations.mjs';
 import { ARTIFACT_SAVED, ARTIFACT_UNSAVED } from './artifact-edits.mjs';
@@ -279,7 +280,7 @@ type Row = WorkRow | { id: number; role: 'delivery'; fileIds: string[] } | { id:
   | { id: number; role: 'artifact'; artifact: ArtifactCard }
   | { id: number; role: 'scheduled'; task: ScheduleCard }
   | { id: number; role: 'user'; text: string; time: number; fileIds?: string[]; artifacts?: ArtifactCard[]; boundary?: number; canEdit: boolean; steering?: true; chatReferences?: HistorySource[] }
-  | { id: number; role: 'assistant'; text: string; time: number; boundary?: number; canRegenerate: boolean; canFork?: true; savedMemory?: string; historySources?: HistorySource[] };
+  | { id: number; role: 'assistant'; text: string; time: number; boundary?: number; publishedParts?: number[]; partial?: true; canRegenerate: boolean; canFork?: true; savedMemory?: string; historySources?: HistorySource[] };
 
 interface ProjectionOptions {
   busy: boolean;
@@ -313,6 +314,14 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
   let hasWorkInTurn = false;
   let turnStart: { id: number; time: number; userId?: string; hasInput?: boolean; sources?: Map<string, HistorySource>; answer?: Extract<Row, { role: 'assistant' }> } | undefined;
   let boundary = 0;
+  let published = new PublishedAnswer();
+  function flushPartial() {
+    if (published.first) {
+      rows.push({ ...published.first, role: 'assistant', ...published.merge(), partial: true, canRegenerate: false,
+        boundary: turnStart && boundary });
+    }
+    published = new PublishedAnswer();
+  }
   const starts: number[] = [];
   function durationUntil(time: number | undefined) {
     return turnStart && time !== undefined && Number.isFinite(time) && Number.isFinite(turnStart.time)
@@ -326,7 +335,10 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
     }
     return work;
   }
-  for (const { seq, time, type, data } of events) {
+  for (const event of events) {
+    const { seq, time, type, data } = event;
+    if (type === 'turn/end' || type === 'turn/start' || (type === 'user/message' && data.source.kind === STEER_SOURCE)) flushPartial();
+    if (turnStart) published.observe(event);
     if (type === DELEGATION_NOTICE) rows.push({ id: seq, role: 'assistant', text: data.text, time, canRegenerate: false });
     if (type === 'turn/start') {
       outcome = null;
@@ -387,8 +399,10 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
         if (callsTools(data.message)) workFor(seq).items.push({ id: seq, role: 'progress', text });
         else {
           const mode = points?.get(seq)?.mode;
-          const sources = turnStart?.sources && [...turnStart.sources.values()].filter(source => text.includes('[' + source.id + ']'));
-          const answer = { id: seq, role: 'assistant' as const, text, time, boundary: turnStart && boundary,
+          const merged = published.merge(text);
+          published = new PublishedAnswer();
+          const sources = turnStart?.sources && [...turnStart.sources.values()].filter(source => merged.text.includes('[' + source.id + ']'));
+          const answer = { id: seq, role: 'assistant' as const, ...merged, time, boundary: turnStart && boundary,
             canRegenerate: mode === 'regenerate', ...(sources?.length && { historySources: sources }), ...(mode === 'fork' && { canFork: true as const }) };
           if (turnStart) {
             if (turnStart.answer) delete turnStart.answer.boundary;
@@ -446,6 +460,7 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
       }
     }
   }
+  flushPartial();
   const version = events.length;
   return {
     rows, starts, continueTurn,

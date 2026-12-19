@@ -101,7 +101,7 @@ export type Outcome = 'completed' | 'failed' | 'stopped' | 'interrupted' | 'limi
 
 export type MessageRow = { id: number; text: string; time?: number; boundary?: number } & (
   | { role: 'user'; canEdit: boolean; files?: ChatFile[]; artifacts?: RowArtifact[]; steering?: true; chatReferences?: import('../host/history-sources.mjs').HistorySource[] }
-  | { role: 'assistant'; canRegenerate: boolean; canFork?: true; savedMemory?: string; historySources?: import('../host/history-sources.mjs').HistorySource[] }
+  | { role: 'assistant'; publishedParts?: number[]; partial?: true; canRegenerate: boolean; canFork?: true; savedMemory?: string; historySources?: import('../host/history-sources.mjs').HistorySource[] }
 );
 
 interface ToolRow {

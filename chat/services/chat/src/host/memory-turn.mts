@@ -2,6 +2,7 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import type { DreamEvent, DreamUpdate } from './dream-client.mjs';
 import type { DreamJournal } from './dream-journal.mjs';
 import { callsTools, CONTINUE_SOURCE, STEER_SOURCE, textOf } from './projection.mjs';
+import { PublishedAnswer } from './published-answer.mjs';
 
 // Exclude whole sensitive messages rather than keeping fragments around a credential.
 const credential = /(?:\bBearer\s+\S|(?:password|passwd|secret|api[_ -]?key|token|authorization|cookie|密码|密钥|令牌)["']?\s*(?:[:：=]|is\b|是)|-----BEGIN [^\n]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA)[\w-]{8,}|\b[a-z][\w+.-]{0,20}:\/\/[^\s/]+@|\beyJ[\w-]+\.[\w-]+\.[\w-]+)/i;
@@ -20,8 +21,10 @@ export function captureTurn(journal: Pick<DreamJournal, 'user' | 'ingest'>, thre
   message: string, scheduled: boolean) {
   const events: DreamEvent[] = [];
   let answer = '';
+  let published = new PublishedAnswer();
   return (event: SessionEvent) => {
     const { type, data, seq, time } = event;
+    if (events.length) published.observe(event);
     if (type === 'user/message') {
       const source = data.source.kind;
       if (source !== STEER_SOURCE && (data.id !== message || (source !== 'user' && source !== CONTINUE_SOURCE))) return;
@@ -29,9 +32,10 @@ export function captureTurn(journal: Pick<DreamJournal, 'user' | 'ingest'>, thre
       const input = { threadId, branchId, eventId: data.id, messageId: Number(seq), at: time, user, assistant: '' };
       events.push(input);
       answer = '';
+      published = new PublishedAnswer();
       if (!scheduled && user) journal.user(input);
     } else if (type === 'assistant/message' && events.length) {
-      answer = data.interrupted || callsTools(data.message) ? '' : memoryText(textOf(data.message));
+      answer = data.interrupted || callsTools(data.message) ? '' : memoryText(published.merge(textOf(data.message)).text);
     } else if (type === 'turn/end' && events.length) {
       if (data.reason.kind === 'completed') events.at(-1)!.assistant = answer;
       for (const input of events.splice(0)) if (input.user || input.assistant) journal.ingest(input);

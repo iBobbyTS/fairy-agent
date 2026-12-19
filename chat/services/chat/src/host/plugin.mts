@@ -31,6 +31,7 @@ import { historySourceId } from './history-sources.mjs';
 import { dreamClient, memoryAdmin, registerMemoryPrompt, updateMemory, type Dream, type Retract } from './dream-client.mjs';
 import { dreamJournal } from './dream-journal.mjs';
 import { captureTurn, memoryChange, memorySkill, memoryText } from './memory-turn.mjs';
+import { PUBLISH_PART, publishAnswerPart } from './published-answer.mjs';
 import { executionPublisher, type Output } from './execution-files.mjs';
 import { PYTHON_TOOL, maxSandboxFileBytes, pythonStep, pythonTool } from './sandbox.mjs';
 import { createNativeExecution, NATIVE_CONTEXT, NATIVE_TOOL } from './native-execution.mjs';
@@ -489,7 +490,8 @@ export function apply(ctx: Context) {
     },
   }) : undefined;
   if (nativeExecution) ctx.effect(() => () => nativeExecution.close());
-  const allowedTools = [QUESTION_TOOL, ...providerTools];
+  ctx.tools.register(publishAnswerPart);
+  const allowedTools = [QUESTION_TOOL, PUBLISH_PART, ...providerTools];
   if (nativeExecution) allowedTools.push(NATIVE_TOOL);
   const documentSocket = process.env.CHAT_DOCUMENT_SOCKET;
   const documents = documentSocket && createDocuments(documentSocket, ctx);
@@ -889,7 +891,7 @@ export function apply(ctx: Context) {
       const scoped = name === 'artifact_search' && Boolean(currentProject(threadForSession(agent.id)));
       const tool = name === 'artifact_search' ? (scoped ? artifactToolkit.projectSearch : artifactToolkit.search) : ctx.tools.get(name);
       if (!tool) continue;
-      const dispose = agentCtx.tools.register(withToolDescription(tool));
+      const dispose = agentCtx.tools.register(name === PUBLISH_PART ? tool : withToolDescription(tool));
       if (name === 'artifact_search') searchVariants.set(agent.id, { ctx: agentCtx, scoped, dispose });
     }
     agentCtx.tools.guard(execution =>
@@ -1002,7 +1004,7 @@ export function apply(ctx: Context) {
   });
   ctx.on('session/event', (session, event) => {
     if (event.type === 'turn/end') answerTimes.delete(session.id);
-    if (event.type === 'user/message' || event.type === 'assistant/message') {
+    if (event.type === 'user/message' || event.type === 'assistant/message' || event.type === 'turn/end') {
       searchCache.delete(session.id);
       chatSearch.markSessionDirty(session.id);
     }
@@ -1975,8 +1977,11 @@ export function apply(ctx: Context) {
           }
           using cut = await observe(state);
           const event = cut.events[message];
-          if (event?.type !== 'assistant/message' || callsTools(event.data.message) ||
-              answerParts(textOf(event.data.message), false)[part]?.kind !== 'openui') {
+          if (event?.type !== 'assistant/message' || callsTools(event.data.message)) {
+            throw new HttpError(404, 'Interactive answer not found.');
+          }
+          const row = buildTranscript(cut.events, { busy: true }).rows.find(item => item.id === message);
+          if (row?.role !== 'assistant' || row.partial || answerParts(row.text, false)[part]?.kind !== 'openui') {
             throw new HttpError(404, 'Interactive answer not found.');
           }
           getThread(threadId);

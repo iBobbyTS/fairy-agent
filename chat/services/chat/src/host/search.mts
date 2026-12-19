@@ -1,6 +1,7 @@
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import { answerParts } from './answer-parts.mjs';
-import { callsTools, STEER_SOURCE, textOf } from './projection.mjs';
+import { buildTranscript, callsTools, STEER_SOURCE, textOf } from './projection.mjs';
+import { PUBLISH_PART } from './published-answer.mjs';
 
 export type Highlight = { text: string; match?: true };
 export interface SearchHit {
@@ -39,13 +40,22 @@ export function windowAround(text: string, pattern: RegExp, context: number, bef
 }
 
 export function searchableMessages(events: readonly SessionEvent[]): { id: number; time: number; role: 'user' | 'assistant'; text: string }[] {
+  // Use the visible answer, including any committed prefix on stopped turns.
+  const published = new Map<number, string>();
+  if (events.some(event => event.type === 'tool/call' && event.data.name === PUBLISH_PART)) {
+    for (const row of buildTranscript(events, { busy: true }).rows) {
+      if (row.role === 'assistant' && row.publishedParts) published.set(row.id, row.text);
+    }
+  }
   return events.flatMap<{ id: number; time: number; role: 'user' | 'assistant'; text: string }>(event => {
     if (event.type === 'user/message' && (event.data.source.kind === 'user' || event.data.source.kind === STEER_SOURCE)) {
       return [{ id: event.seq, time: event.time, role: 'user' as const, text: textOf(event.data) }];
     }
-    if (event.type === 'assistant/message' && !callsTools(event.data.message)) {
+    const answer = published.get(event.seq) ?? (event.type === 'assistant/message' && !callsTools(event.data.message)
+      ? textOf(event.data.message) : undefined);
+    if (answer !== undefined) {
       // Remove the structured widget program from user-visible prose search.
-      const prose = answerParts(textOf(event.data.message), false).filter(part => part.kind === 'markdown');
+      const prose = answerParts(answer, false).filter(part => part.kind === 'markdown');
       return [{ id: event.seq, time: event.time, role: 'assistant' as const, text: prose.map(part => part.text).join('') }];
     }
     return [];

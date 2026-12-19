@@ -15,6 +15,18 @@ test('the Chat runtime prompt asks for clickable citations beside external-sourc
   const config = rows.find(row => row.id === 'system-prompt')?.config;
   const persona = config?.personaPrefix;
   assert.equal(typeof persona, 'string');
+  assert.match(persona, /publish_answer_part BEFORE/);
+  assert.match(persona, /comparative advantages as hypotheses/);
+  assert.match(persona, /one screen/);
+  assert.match(persona, /Plan the whole answer silently/);
+  assert.match(persona, /never restart the same sequence/);
+  assert.match(persona, /bullets for parallel facts/);
+  assert.match(persona, /definition, calculation/);
+  assert.doesNotMatch(persona, /ONE useful recommendation|2–4 practical steps/);
+  assert.match(persona, /Start the continuation directly/);
+  assert.doesNotMatch(persona, /Keep progress updates brief/);
+  assert.match(persona, /never repeat or summarize it/);
+  assert.doesNotMatch(persona, /put the conclusion in the final reply/);
   assert.match(persona, /a clickable Markdown link immediately after each key claim that relies on an external source, not only in a closing list/);
   assert.match(persona, /Cite only sources you actually retrieved that support the claim; never invent a source or search when the user forbids it/);
 

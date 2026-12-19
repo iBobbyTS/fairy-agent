@@ -307,8 +307,22 @@
     };
   });
 
+  let seenPublication: number | undefined;
   $effect(() => {
-    if (snapshot && log && atBottom && !detached) log.scrollTop = log.scrollHeight;
+    if (!snapshot || !log || detached) return;
+    const last = snapshot.rows.at(-1);
+    if (snapshot.busy && last?.role === 'assistant' && last.partial && last.id !== seenPublication) {
+      seenPublication = last.id;
+      // A publication appears all at once. Do not skip its opening screen.
+      const answer = transcript?.querySelector<HTMLElement>(`[data-message="${last.id}"]`);
+      if (atBottom && answer && answer.offsetHeight > log.clientHeight) {
+        atBottom = false;
+        showJump = true;
+        log.scrollTop += answer.getBoundingClientRect().top - log.getBoundingClientRect().top - 12;
+        return;
+      }
+    }
+    if (atBottom) log.scrollTop = log.scrollHeight;
   });
 
   function atTarget(items: Snapshot['rows'], target: SearchTarget | VersionAnchor) {
@@ -529,7 +543,13 @@
     return { items, pendingAnswer };
   });
   const displayedRows = $derived.by(() => {
-    const pending = transcriptRows.pendingAnswer(detached ? '' : snapshot?.draft ?? '');
+    const draft = detached ? '' : snapshot?.draft ?? '';
+    const last = transcriptRows.items.at(-1);
+    if (draft && last?.row.role === 'assistant' && last.row.partial && snapshot?.busy) {
+      const row = { ...last.row, text: last.row.text + '\n\n' + draft };
+      return [...transcriptRows.items.slice(0, -1), { ...last, row, streaming: true }];
+    }
+    const pending = transcriptRows.pendingAnswer(draft);
     if (optimisticRow) return [{ row: optimisticRow, key: 'first-message' }, ...transcriptRows.items];
     return pending ? [...transcriptRows.items, pending] : transcriptRows.items;
   });
