@@ -23,6 +23,7 @@ const mediaTypes: Record<string, string> = {
   txt: 'text/plain', md: 'text/markdown', markdown: 'text/markdown', pdf: 'application/pdf',
 };
 interface StoredFile {
+  displayName?: string;
   ref: FileAttachmentRef;
   mediaType: string;
 }
@@ -72,7 +73,7 @@ export function createFiles(directory: string, store: AttachmentStore, catalog?:
 
   function info(id: string): ChatFile {
     const file = lookup(id);
-    const metadata = { id, name: file.ref.name, bytes: file.ref.bytes, mediaType: storedType(file) };
+    const metadata = { id, name: file.displayName ?? file.ref.name, bytes: file.ref.bytes, mediaType: storedType(file) };
     const revision = catalog?.lookup(id) ?? catalog?.register(metadata);
     return revision ? { ...metadata, resourceId: revision.resourceId, revisionId: revision.revisionId } : metadata;
   }
@@ -84,16 +85,17 @@ export function createFiles(directory: string, store: AttachmentStore, catalog?:
   }
 
   function storedType(file: StoredFile) {
-    return file.mediaType === 'application/octet-stream' ? typeOf(file.ref.name) : file.mediaType;
+    return file.mediaType === 'application/octet-stream' ? typeOf(file.displayName ?? file.ref.name) : file.mediaType;
   }
 
   // Every version of a file records who made it, so the history of a file reads as one timeline across the
   // user, Chat and Ambient. A file linked from an older message, or read before it was recorded, states no maker.
-  function save(ref: FileAttachmentRef, id: string = randomUUID(), replaces?: string, createdBy?: RevisionActor, producer?: Producer) {
-    const mediaType = typeOf(ref.name);
-    const metadata = { id, name: ref.name, bytes: ref.bytes, mediaType };
+  function save(ref: FileAttachmentRef, id: string = randomUUID(), replaces?: string, createdBy?: RevisionActor, producer?: Producer, displayName = ref.name) {
+    const mediaType = typeOf(displayName);
+    const metadata = { id, name: displayName, bytes: ref.bytes, mediaType };
     if (replaces || createdBy) catalog?.register(metadata, { replaces, createdBy, producer });
-    files.write(id, { ref, mediaType });
+    // The underlying attachment path includes ref.name. A presentation title is not a storage rename.
+    files.write(id, { ref, mediaType, ...(displayName !== ref.name && { displayName }) });
     const file = info(id);
     if (createdBy === 'user') onUpload?.(file);
     return file;
@@ -142,7 +144,8 @@ export function createFiles(directory: string, store: AttachmentStore, catalog?:
 
   async function serve(req: IncomingMessage, res: ServerResponse, id: string, preview: boolean, authorize?: () => void) {
     const file = lookup(id);
-    const { name, bytes } = file.ref;
+    const { bytes } = file.ref;
+    const name = file.displayName ?? file.ref.name;
     const mediaType = storedType(file);
     const path = pathFor(file);
     const entry = await stat(path).catch((error: NodeJS.ErrnoException) => {
@@ -196,7 +199,7 @@ export function createFiles(directory: string, store: AttachmentStore, catalog?:
     if (saved) return saved;
     if (file.ref.bytes > store.imageLimits.maxImageBytes) return;
     try {
-      const ref = await store.saveImage({ name: file.ref.name,
+      const ref = await store.saveImage({ name: file.displayName ?? file.ref.name,
         mediaType: file.mediaType as SaveImageAttachment['mediaType'], data: await readFile(pathFor(file)) });
       images.write(id, ref);
       return ref;

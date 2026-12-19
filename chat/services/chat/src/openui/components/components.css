@@ -28,6 +28,14 @@
   opacity: .65;
 }
 
+/* In a Row that explicitly bottom-aligns (align="end"), an unlabeled Button or
+   SegmentedControl follows that alignment instead of its own flex-start/center
+   self alignment. Other rows and their controls keep their existing rules. */
+.ac-openui .openui-intelligent-row[style*="align-items: flex-end"] > .openui-intelligent-button.openui-button,
+.ac-openui .openui-intelligent-row[style*="align-items: flex-end"] > .openui-intelligent-segmented-control {
+  align-self: auto;
+}
+
 /* Share the row width when several full-width buttons are placed side by side. */
 .ac-openui .openui-intelligent-row:has(> .openui-intelligent-button):not(:has(> :not(.openui-intelligent-button))) {
   flex-wrap: wrap;

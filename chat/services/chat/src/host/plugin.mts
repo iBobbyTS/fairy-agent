@@ -643,8 +643,9 @@ export function apply(ctx: Context) {
           if (!entry) throw new Error('Choose accessible file revisions.');
           return entry;
         });
-        if (selected.reduce((total, { file }) => total + file.bytes, 0) > maxSandboxFileBytes) {
-          throw new Error('Python inputs can total up to 2 MiB.');
+        const bytes = selected.reduce((total, { file }) => total + file.bytes, 0);
+        if (bytes > maxSandboxFileBytes) {
+          throw new Error(`run_python received ${bytes} bytes; the combined input limit is ${maxSandboxFileBytes} bytes. Use run_container with the same revision IDs if available, or select fewer files.`);
         }
         const inputs = await Promise.all(selected.map(async ({ file, open }) => {
           const chunks: Buffer[] = [];

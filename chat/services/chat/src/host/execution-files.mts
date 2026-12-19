@@ -56,7 +56,7 @@ export function executionPublisher(files: ReturnType<typeof createFiles>, librar
   return {
     title,
     publish(ref: Parameters<typeof files.saveOutput>[0], output: Output, actor: 'chat' | 'ambient', producer: Producer, id?: string) {
-      const file = files.saveOutput({ ...ref, name: title(output) }, id, output.base_revision_id, actor, producer);
+      const file = files.saveOutput(ref, id, output.base_revision_id, actor, producer, title(output));
       return { ...file, version: library.revisions(file.resourceId!).files.length };
     },
   };

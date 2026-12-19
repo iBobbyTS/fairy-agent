@@ -167,6 +167,7 @@ export function createNativeExecution(options: {
     name: NATIVE_TOOL,
     description: [
       'Run a shell command in this chat’s isolated native Linux workspace for document, image, media or large-file processing.',
+      'Prefer this tool over run_python for image processing, native plotting, spreadsheets, or files beyond the Python sandbox limit. Reuse /work files rather than restarting successful steps.',
       'Use python3 with python-docx (docx), python-pptx (pptx), openpyxl (xlsx), Pillow (PIL), Poppler for PDF and ffmpeg/ffprobe for media. Read and write text, Markdown and source code regardless of extension. Preserve the original encoding, line endings, formatting, formulas and unrelated content.',
       'For revisions, open the original under /input, modify it, save and reopen the result under /out, and set outputs[].base_revision_id to the input revision. Omit it for a separate file.',
       'In public IPv4 mode, install missing dependencies as needed with python -m pip install into the workspace virtual environment, or use git to obtain a trusted tool and install or build it under /work. Reuse installed dependencies in later calls. If installation is unavailable, use an available alternative before writing a custom implementation.',

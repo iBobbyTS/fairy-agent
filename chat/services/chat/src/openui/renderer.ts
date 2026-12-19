@@ -5,6 +5,7 @@ import { ThemeProvider } from '@openuidev/intelligent-ui-library';
 import { OpenUiApi } from './api';
 import { runLibraryAction } from './actions';
 import { library } from './library';
+import { normalizeTwoArgMinMax } from './min-max';
 import '@agent/ui/colors.css';
 import './components/theme.css';
 import './components/components.css';
@@ -99,7 +100,7 @@ export function mountOpenUi(
       root.render(createElement(OpenUiApi.Provider, { value: apiBase },
         createElement(ThemeProvider, { mode: dark ? 'dark' : 'light', lightTheme: theme },
           createElement(Renderer, {
-            library, response: program, isStreaming: streaming,
+            library, response: normalizeTwoArgMinMax(program), isStreaming: streaming,
             initialState: state, onStateUpdate, onAction,
             onError(errors) {
               if (!streaming && errors.some(error => error.code === 'no-root') && !target.textContent?.trim()) {
