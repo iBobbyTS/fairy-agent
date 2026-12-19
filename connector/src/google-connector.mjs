@@ -3,6 +3,7 @@ import { createMailReader, mailReadActions } from './mail-read.mjs';
 import { gmailMailReader } from './gmail-mail.mjs';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { ConnectorError, ProviderError } from './graph.mjs';
+import { createPoller } from './poller.mjs';
 import { googleKind, googleScopes, googleServices, hasGoogleWrite } from './google.mjs';
 import { consumer, permissionsFor, permissionsPatch, setChatPermissions } from './permissions.mjs';
 import { chatMessage, gmailMessage } from './google-content.mjs';
@@ -33,12 +34,15 @@ function credentials(response, previous, now) {
   return { scopes, refreshToken, accessToken: response.access_token, expiresAt: now + Number(response.expires_in || 3600) * 1000 };
 }
 
-export function createGoogleConnector({ store, google, now, recordAction, parseAttachment, drafts }) {
+export function createGoogleConnector({ store, google, now, recordAction, parseAttachment, drafts, eventLog }) {
   const { db } = store;
   const get = db.prepare("SELECT * FROM accounts WHERE id = ? AND provider IN ('gmail', 'google-chat')");
   const rows = db.prepare("SELECT * FROM accounts WHERE provider IN ('gmail', 'google-chat') ORDER BY connected_at, id");
   const syncRow = db.prepare('SELECT * FROM google_sync WHERE account_id = ?');
   const refreshing = new Map();
+  const earliest = db.prepare(`SELECT MIN(s.next_poll) AS due FROM google_sync s JOIN accounts a ON a.id = s.account_id
+    WHERE a.provider IN ('gmail', 'google-chat') AND a.status = 'connected' AND a.allow_mail_read`);
+  const poller = createPoller({ name: 'Google', now, nextDue: () => earliest.get().due, run: pollDue });
 
   function account(id, provider) {
     const value = get.get(id);
@@ -96,7 +100,7 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
     if (profile.email_verified !== true) throw new ConnectorError(403, 'Google email is not verified');
     const sub = required(profile.sub, 'Google account ID', 1024);
     const email = required(profile.email, 'Google email', 320);
-    return store.atomic(() => {
+    const result = store.atomic(() => {
       if (attempt.anchor_id) {
         const anchor = get.get(attempt.anchor_id);
         if (!anchor || subject(anchor) !== sub) throw new ConnectorError(409, 'Authorize using the same Google account');
@@ -120,7 +124,7 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
           }
           db.prepare('UPDATE google_sync SET error = NULL, next_poll = ? WHERE account_id = ?').run(now(), id);
         } else {
-          db.prepare('INSERT INTO accounts (id, provider, graph_id, email, label, credential, connected_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          db.prepare('INSERT INTO accounts (id, provider, graph_id, email, label, credential, connected_at, poll_minutes) VALUES (?, ?, ?, ?, ?, ?, ?, 1)')
             .run(id, service, service + ':' + sub, email, email, encrypted, now());
           db.prepare('INSERT INTO google_sync (account_id, next_poll) VALUES (?, ?)').run(id, now());
         }
@@ -128,6 +132,8 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
       });
       return { ...accounts[0], reauthorized: Boolean(attempt.account_id) };
     });
+    poller.wake();
+    return result;
   }
 
   function finishConnect(callback, { state, code, error }) {
@@ -153,6 +159,7 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
         } catch (error) {
           if (error.code === 'invalid_grant' || error instanceof ConnectorError && error.status === 403) {
             db.prepare("UPDATE accounts SET status = 'reauthorize' WHERE id = ? AND generation = ?").run(value.id, value.generation);
+            poller.wake();
           }
           throw error;
         }
@@ -229,7 +236,7 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
   function patchAccount(id, input) {
     const value = account(id);
     const label = input.label === undefined ? value.label : required(input.label, 'label', 128).trim();
-    const interval = input.pollIntervalMinutes ?? value.poll_minutes;
+    const { pollIntervalMinutes: interval = value.poll_minutes } = input;
     const { client, flags, patch } = permissionsPatch(value, input);
     if (!Number.isInteger(interval) || interval < 1 || interval > 1440) {
       throw new ConnectorError(400, 'Invalid Google connector settings');
@@ -245,23 +252,23 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
       if (client === 'ambient' && !readEnabled(value) && (flags.mailRead ?? flags.chatRead)) {
         db.prepare('UPDATE google_sync SET next_poll = ?, error = NULL WHERE account_id = ?').run(now(), id);
       } else if (interval !== value.poll_minutes) {
-        db.prepare('UPDATE google_sync SET next_poll = MIN(next_poll, ?) WHERE account_id = ?').run(now() + interval * minute, id);
+        db.prepare(`UPDATE google_sync SET next_poll = last_sync + ? WHERE account_id = ?
+          AND last_sync IS NOT NULL AND error IS NULL AND next_poll > ?`).run(interval * minute, id, now());
       }
     });
+    poller.wake();
     return publicAccount(account(id));
   }
 
-  const storeEvent = db.prepare(`INSERT INTO events (id, account_id, kind, occurred_at, event_type, resource_id, data)
-    VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`);
   function emit(value, kind, eventType, items) {
     for (const [data, time] of items) {
       if (!data.id || !Number.isFinite(time) || time < value.connected_at) continue;
-      storeEvent.run(hash([value.id, eventType, data.id]), value.id, kind, time, eventType, data.id, JSON.stringify(data));
+      eventLog.append(hash([value.id, eventType, data.id]), value.id, kind, time, eventType, data);
     }
   }
 
   function commit(value, checkpoint, { items = [], final = false, space } = {}) {
-    return store.atomic(() => {
+    return eventLog.commit(() => {
       const current = get.get(value.id);
       if (!current || current.status !== 'connected' || current.generation !== value.generation || !readEnabled(current)) return false;
       const kind = googleKind(value.provider);
@@ -315,12 +322,14 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
     }
     const items = [];
     for (const id of new Set(messages.map(item => item.id))) {
+      if (poller.stopped) return;
       const item = await getMail(value, id).catch(error => {
         if (error.status !== 404) throw error;
       });
       if (item?.labelIds?.includes('INBOX')) items.push([gmailMessage(item), Number(item.internalDate)]);
     }
     const page = result.nextPageToken;
+    if (page && page === state.page) throw new Error('Repeated Gmail continuation');
     const next = page ? { ...state, page, until } :
       { historyId: state.backfill ? state.historyId : result.historyId || state.historyId, since: state.backfill ? state.since : until };
     commit(value, next, { items, final: !page && !state.backfill });
@@ -337,6 +346,7 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
         if (error.status === 400 && state.page) return commit(value, { until });
         throw error;
       }
+      if (page.nextPageToken && page.nextPageToken === state.page) throw new Error('Repeated spaces continuation');
       store.atomic(() => {
         const current = get.get(value.id);
         if (!current || current.generation !== value.generation || current.status !== 'connected' || !readEnabled(current)) return;
@@ -365,6 +375,7 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
       // A space can disappear after listing. Continue the sweep without exposing its contents.
       return commit(value, { ...state, messagePage: undefined }, { space: space.name });
     }
+    if (page.nextPageToken && page.nextPageToken === state.messagePage) throw new Error('Repeated messages continuation');
     const info = { name: space.name, displayName: space.label, spaceType: space.type };
     const items = (page.messages ?? []).filter(item => messagePattern.test(item.name))
       .map(item => [chatMessage(item, info), Date.parse(item.createTime)]);
@@ -372,28 +383,32 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
     commit(value, next, { items, space: page.nextPageToken ? undefined : space.name });
   }
 
-  async function poll() {
+  async function pollDue({ automatic }) {
     // Round-robin pages so one large account does not starve the others.
+    // Automatic polling yields after each round. A standalone poll can drain a short page chain.
     const deadline = Date.now() + 3500;
-    do {
+    for (let round = 0; round < 8; round++) {
       let advanced = false;
-      for (const value of rows.all()) {
-        const sync = syncRow.get(value.id);
-        if (value.status !== 'connected' || !readEnabled(value) || sync.next_poll > now()) continue;
+      for (const { id } of rows.all()) {
+        if (poller.stopped) return;
+        const value = get.get(id);
+        const sync = syncRow.get(id);
+        if (value?.status !== 'connected' || !readEnabled(value) || !sync || sync.next_poll > now()) continue;
         advanced = true;
         try {
           if (value.provider === 'gmail') await pollGmail(value, sync);
           else await pollChat(value, sync);
         } catch (error) {
-          db.prepare(`UPDATE google_sync SET next_poll = ?, error = ?
-            WHERE account_id = ? AND EXISTS (SELECT 1 FROM accounts WHERE id = ? AND generation = ?)`)
-            .run(now() + Math.max(value.poll_minutes * minute, error.retryMs ?? 0),
+          const current = get.get(id);
+          if (current?.generation !== value.generation || !readEnabled(current)) continue;
+          db.prepare('UPDATE google_sync SET next_poll = ?, error = ? WHERE account_id = ?')
+            .run(now() + Math.max(current.poll_minutes * minute, error.retryMs ?? 0),
               error instanceof ProviderError ? 'Google API returned ' + error.status : 'Google synchronization failed',
-              value.id, value.id, value.generation);
+              id);
         }
       }
-      if (!advanced) return;
-    } while (Date.now() < deadline);
+      if (automatic || !advanced || Date.now() >= deadline) return;
+    }
   }
 
   async function runAction(value, kind, input, client) {
@@ -464,5 +479,5 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
   }
 
   return { account, publicAccount, listAccounts: () => rows.all().map(publicAccount), startConnect, finishConnect, saveAuthorization,
-    patchAccount, poll, runAction, sources, ownerDraft };
+    patchAccount, poller, poll: poller.poll, runAction, sources, ownerDraft };
 }

@@ -28,7 +28,7 @@ Run `npm start` with private, writable directories. For local use, bind to `127.
 | `MODEL_DEFAULT_MEMORY_MODEL` | Set to the previous Memory `DREAM_MODEL` for migration. Until the first save, new or legacy assignments without Memory select the first compatible catalogue entry with that upstream model ID. Missing or unmatched means empty. Saved Memory choices, including empty, take precedence. |
 | `MODEL_CHAT_OUTPUT_DIR`, `MODEL_AMBIENT_OUTPUT_DIR`, `MODEL_MEMORY_OUTPUT_DIR` | Three distinct directories; defaults `/projections/chat`, `/projections/ambient`, `/projections/memory`. |
 | `MODEL_BIND`, `MODEL_PORT` | HTTP listener, defaults `0.0.0.0:8782`. |
-| `MODEL_CATALOG_RETRY_MS`, `MODEL_PANEL` | Retry interval (30000 ms) and optional panel path (default `web/dist/panel.js`). |
+| `MODEL_CATALOG_RETRY_MS`, `MODEL_PANEL` | Initial publication/catalogue retry delay (30000 ms, doubled on further failures to at most five minutes) and optional panel path (default `web/dist/panel.js`). |
 
 ## HTTP contracts
 
@@ -57,7 +57,7 @@ Codex Search requires a signed-in, unexpired credential without a reauthorizatio
 
 Consumers choose the first available provider outside cooldown each turn. After a failed provider request they can switch on the next step, report the one-hour deadline, and merge local failures after an MM outage. Zero results are not failures. Expired marks are ignored on read/publication; consumers resume directly at expiry without probing. No available provider means no search or fetch tools.
 
-MM checks local OAuth status at startup and every minute. It refreshes below 20 minutes remaining, checks usage for reauthorization on a new access token and at most every five minutes otherwise, and republishes on changes. Network failures alone do not revoke a still-valid credential. No consumer can refresh; if MM stops, the last published files remain usable until their credentials expire.
+MM checks local OAuth status at startup and on in-process account changes, and schedules the next check from the earliest of the credential expiry, the 20-minute refresh window, the five-minute usage probe and a bounded failure retry. It refreshes below 20 minutes remaining, checks usage for reauthorization on a new access token and at most every five minutes otherwise, and republishes on changes. Refresh, read and probe failures back off from 15 seconds up to the normal cadence; transport failures never revoke a still-valid credential. The deployment login writes the credential file from another process, which has no in-process change notification, so a one-minute local authentication safety check remains to notice new logins and revocations as quickly as before. No consumer can refresh; if MM stops, the last published files remain usable until their credentials expire.
 
 ## Read-only projections
 
@@ -75,7 +75,7 @@ Chat and Ambient `models.json` contain `{revision,catalog:{defaultModel,models},
 
 Memory uses the resolved pi-ai `openai-completions` route: configured `baseURL` or the model catalogue `baseUrl`, trimmed of trailing slashes, plus `/chat/completions`. For the configured OpenCode Go models this is `https://opencode.ai/inference/go/openai/v1/chat/completions`. DeepSeek Official uses its OpenAI-compatible `https://api.deepseek.com/v1/chat/completions`, not the DSH Anthropic route.
 
-An enumeration failure retains previously published selected models while other providers continue to update. A reachable provider removing a model removes it from the projection. Pending writes and enumeration failures retry automatically. When publication fails after settings were saved, `applied` is false until the files catch up.
+An enumeration failure retains previously published selected models while other providers continue to update. A reachable provider removing a model removes it from the projection. Pending writes and enumeration failures retry automatically with bounded exponential backoff and stop once a complete publication succeeds. When publication fails after settings were saved, `applied` is false until the files catch up.
 
 ## Deployment
 

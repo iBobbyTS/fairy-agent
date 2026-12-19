@@ -5,38 +5,108 @@ export function externalCredential({ access, expires, accountId }) {
   return { version: 1, credential: { type: 'oauth', access, expires, accountId } };
 }
 
-export function codexMonitor(service, refresh = refreshOpenAICodexCredential) {
+const minute = 60_000;
+export const codexMonitorDefaults = {
+  refreshWindowMs: 20 * minute,
+  probeMs: 5 * minute,
+  // Deployment login writes the credential file from another process, which has no in-process
+  // notification. Keep the local authentication safety check at the previous one-minute cadence.
+  authCheckMs: minute,
+  retryBaseMs: 15_000,
+  retryMaxMs: minute,
+};
+
+const retryDelay = (failures, base, max) => Math.min(max, base * 2 ** Math.min(Math.max(failures - 1, 0), 20));
+
+export function codexMonitor(service, options = {}) {
+  const config = typeof options === 'function' ? { refresh: options } : options;
+  const {
+    refresh = refreshOpenAICodexCredential,
+    now = Date.now,
+    refreshWindowMs = codexMonitorDefaults.refreshWindowMs,
+    probeMs = codexMonitorDefaults.probeMs,
+    authCheckMs = codexMonitorDefaults.authCheckMs,
+    retryBaseMs = codexMonitorDefaults.retryBaseMs,
+    retryMaxMs = codexMonitorDefaults.retryMaxMs,
+  } = config;
   let rejectedAccess;
   let lastAccess;
   let nextProbe = 0;
-  return async function check() {
+  let failures = 0;
+  let refreshFailures = 0;
+  let probeFailures = 0;
+  const resetProbe = () => {
+    lastAccess = undefined;
+    nextProbe = 0;
+    probeFailures = 0;
+  };
+  async function check() {
+    const startedAt = now();
+    // The safety check notices logins written directly to the credential file by the deployment
+    // CLI or another process, so it remains the worst-case wake bound for a local credential change.
+    let nextCheckAt = startedAt + authCheckMs;
     try {
       const { authenticated, expiresAt } = await service.authStatus();
-      if (!authenticated) return;
-      if (expiresAt.getTime() - Date.now() < 20 * 60_000) {
+      if (!authenticated) {
+        failures = 0;
+        refreshFailures = 0;
+        resetProbe();
+        check.nextCheckAt = nextCheckAt;
+        return;
+      }
+      const expiry = expiresAt.getTime();
+      if (expiry - now() < refreshWindowMs) {
         try {
           await refresh(service.credentials);
+          refreshFailures = 0;
         } catch {
           console.error('Could not refresh Codex credentials.');
+          refreshFailures++;
+          nextCheckAt = Math.min(nextCheckAt, now() + retryDelay(refreshFailures, retryBaseMs, retryMaxMs));
         }
+      } else {
+        refreshFailures = 0;
+        nextCheckAt = Math.min(nextCheckAt, expiry - refreshWindowMs);
       }
       const credential = await service.credentials.read('openai-codex');
-      if (!credential || credential.expires <= Date.now()) return;
+      if (!credential || credential.expires <= now()) {
+        failures = 0;
+        resetProbe();
+        check.nextCheckAt = nextCheckAt;
+        return;
+      }
+      nextCheckAt = Math.min(nextCheckAt, credential.expires);
       // authStatus reports local presence only. Match the fork's signed-in/reauth distinction:
       // transport and quota failures are not evidence of revocation.
-      if (credential.access !== lastAccess || Date.now() >= nextProbe) {
+      const at = now();
+      if (credential.access !== lastAccess || at >= nextProbe) {
         lastAccess = credential.access;
-        nextProbe = Date.now() + 5 * 60_000;
         try {
           await service.usage();
           rejectedAccess = undefined;
+          probeFailures = 0;
+          nextProbe = at + probeMs;
         } catch (error) {
-          if (isOpenAICodexReauthRequiredError(error)) rejectedAccess = credential.access;
+          if (isOpenAICodexReauthRequiredError(error)) {
+            rejectedAccess = credential.access;
+            probeFailures = 0;
+            nextProbe = at + probeMs;
+          } else {
+            // A transport or quota failure is not revocation. Retry sooner, then back off.
+            probeFailures++;
+            nextProbe = at + retryDelay(probeFailures, retryBaseMs, probeMs);
+          }
         }
       }
+      nextCheckAt = Math.min(nextCheckAt, nextProbe);
+      check.nextCheckAt = nextCheckAt;
+      failures = 0;
       if (rejectedAccess !== credential.access) return externalCredential(credential);
     } catch {
       console.error('Could not read Codex credentials.');
+      failures++;
+      check.nextCheckAt = Math.min(nextCheckAt, startedAt + retryDelay(failures, retryBaseMs, retryMaxMs));
     }
-  };
+  }
+  return check;
 }

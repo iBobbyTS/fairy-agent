@@ -123,9 +123,10 @@ test('DSH admits only changed Dreams, invalidates missing ones and restores all 
   assert.match(restored.at(-1), /literal {{value}}/);
   assert.deepEqual(await run([global]), restored);
   assert.match((await run([])).at(-1), /Earlier runtime-context snapshots no longer apply/);
-  assert.match((await run([global])).at(-1), /literal {{value}}/);
+  const resumed = await run([global]);
+  assert.match(resumed.at(-1), /literal {{value}}/);
   assert.equal((await run([global], 'b')).length, 1);
   await run([global], 'b', 'delegation');
   assert.ok(!offered().includes('message'), 'a delegation on the same agent cannot send a conversation message');
-  assert.match((await run([global], 'a', 'schedule'))[0], /literal {{value}}/);
+  assert.deepEqual(await run([global], 'a', 'schedule'), resumed, 'schedule uses the same post-compaction main session');
 });

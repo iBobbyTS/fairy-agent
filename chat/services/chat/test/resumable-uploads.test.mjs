@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { appendFile, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -107,10 +107,32 @@ test('enforces caller and target scope, retry keys, expiry and cancellation', as
   await assert.rejects(stat(files.path(id)), { code: 'ENOENT' });
   const expiring = files.store.create({ ...upload, idempotencyKey: 'expiring' });
   await files.store.append(scope, expiring.id, part(0, data));
+  assert.equal(files.store.nextCleanup(), 200);
   now += 101;
   assert.throws(() => files.store.status(scope, expiring.id), uploadError(410, 'upload_expired'));
   assert.equal(await files.store.reapExpired(), 3);
   await assert.rejects(stat(files.path(expiring.id)), { code: 'ENOENT' });
+  assert.equal(files.store.nextCleanup(), 300);
+  now = 300;
+  await files.store.reapExpired();
+  assert.equal(files.store.nextCleanup(), undefined);
+  assert.throws(() => files.store.status(scope, expiring.id), uploadError(404, 'upload_not_found'));
+});
+
+test('an interrupted expiry still clears its staging bytes after a clock correction', async t => {
+  let now = 100;
+  const files = await fixture(t, { now: () => now, ttlMs: 100 });
+  const { id } = files.store.create(metadata());
+  // Simulate failing to unlink after the durable expired state was written.
+  await mkdir(files.path(id));
+  now = 200;
+  await assert.rejects(files.store.reapExpired());
+  await rm(files.path(id), { recursive: true });
+  files.reopen();
+  now = 150;
+  assert.equal(files.store.nextCleanup(), 0);
+  await files.store.reapExpired();
+  assert.equal(files.store.nextCleanup(), 300);
 });
 
 test('enforces byte bounds and available space without allocating outstanding bytes', async t => {
@@ -146,11 +168,13 @@ test('serializes writes and leaves an aborted part resumable', async t => {
   })();
   const writing = files.store.append(scope, id, { offset: 0, digest: digest(data), data: dataStream, signal: controller.signal });
   await paused;
+  assert.equal(files.store.nextCleanup(), undefined);
   await assert.rejects(files.store.append(scope, id, part(0, data)), uploadError(409, 'upload_busy'));
   assert.equal(files.store.status(scope, id).offset, 0);
   controller.abort();
   resume();
   await assert.rejects(writing, { name: 'AbortError' });
+  assert.equal(files.store.nextCleanup(), files.store.status(scope, id).expiresAt);
   assert.equal(files.store.status(scope, id).offset, 0);
   assert.equal((await files.store.append(scope, id, part(0, data))).offset, data.length);
   assert.equal((await files.store.complete(scope, id)).sha256, digest(data));

@@ -135,27 +135,29 @@ window.__ModuleLoader__.load({
       function visible() {
         try { return document.visibilityState === 'visible'; } catch (e) { return true; }
       }
-      function onScreen() { return visible() ? viewedSessionId() : null; }
+      let pageHidden = false;
+      let heartbeat: ReturnType<typeof setTimeout> | undefined;
       function push(force: boolean) {
-        const id = onScreen();
+        const id = !pageHidden && visible() ? viewedSessionId() : null;
         if (!force && id === lastSent) return;
         lastSent = id;
+        clearTimeout(heartbeat);
+        if (id != null) heartbeat = setTimeout(() => push(true), HEARTBEAT_MS);
         report(id);
       }
       const stopList = list.subscribe(() => push(false));
       push(false); // report the initial state as soon as the list answers
-      const heartbeat = setInterval(() => {
-        const id = onScreen();
-        if (id != null) report(id); // refresh the TTL while still watching
-      }, HEARTBEAT_MS);
       const onVisibility = () => push(true);
-      const onLeave = () => report(null);
+      const onLeave = () => { pageHidden = true; push(false); };
+      const onShow = () => { pageHidden = false; push(false); };
       document.addEventListener('visibilitychange', onVisibility);
       window.addEventListener('pagehide', onLeave);
+      window.addEventListener('pageshow', onShow);
       ctx.effect(() => () => {
-        clearInterval(heartbeat);
+        clearTimeout(heartbeat);
         document.removeEventListener('visibilitychange', onVisibility);
         window.removeEventListener('pagehide', onLeave);
+        window.removeEventListener('pageshow', onShow);
         try { if (typeof stopList === 'function') stopList(); } catch (e) { /* already released */ }
       }, 'dsh-cf-notifications: view reports');
     }

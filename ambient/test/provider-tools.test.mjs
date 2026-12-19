@@ -181,6 +181,12 @@ test('DSH switches providers within one turn, keeps imagegen independent and del
   assert.deepEqual(visible(agent), codex);
   const parameters = ctx.tools.get('imagegen', agent).parameters;
   assert.deepEqual(Object.keys(parameters.properties).sort(), ['prompt']);
+  await providers.begin(other, { readOnly: true });
+  assert.deepEqual(visible(other), ['web_run']);
+  await assert.rejects(ctx.tools.get('imagegen', agent).execute({ prompt: 'blocked' },
+    { agent: other, signal: new AbortController().signal }), /unavailable/);
+  assert.deepEqual(executions, []);
+  providers.clear(other);
   agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Prompt' }] }));
   await agent.whenIdle();
   const events = agent.session.snapshotEvents();

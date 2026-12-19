@@ -128,6 +128,19 @@ def validate(operation, data):
         raise ValueError("Missing evidence")
 
 
+RETRY_SECONDS = 5 * 60
+
+
+class _RefreshStop(threading.Event):
+    def __init__(self, changed):
+        super().__init__()
+        self.changed = changed
+
+    def set(self):
+        super().set()
+        self.changed.set()
+
+
 class DreamAPI:
     def __init__(self, store, tokens, legacy_token):
         self.store = store
@@ -148,17 +161,33 @@ class DreamAPI:
         return None
 
     def start(self):
-        stop = threading.Event()
+        changed = self.store.schedule_changed
+        stop = _RefreshStop(changed)
 
         def schedule():
-            while not stop.is_set():
+            while True:
+                # Clear before checking stop and reading SQLite. A commit (or stop)
+                # during that snapshot then stays signalled through the wait.
+                changed.clear()
+                if stop.is_set():
+                    return
                 try:
-                    failures = self.store.run_due(int(time.time() * 1000))
+                    due = self.store.next_due_ms()
+                    now = int(time.time() * 1000)
+                    if due is None or due > now:
+                        timeout = None if due is None else min((due - now) / 1000, threading.TIMEOUT_MAX)
+                        changed.wait(timeout)
+                        continue
+                    if stop.is_set():
+                        return
+                    if not self.store.run_due(now):
+                        continue
                 except Exception:
-                    failures = 1
-                if failures:
-                    print("Dream update pending; retrying later", file=sys.stderr, flush=True)
-                stop.wait(300 if failures else 60)
+                    pass  # Do not log private input, model output or configuration.
+                print("Dream update pending; retrying later", file=sys.stderr, flush=True)
+                # Re-read all committed work after backoff; writes must not bypass it.
+                if stop.wait(RETRY_SECONDS):
+                    return
 
         threading.Thread(target=schedule, name="dream-refresh", daemon=True).start()
         return stop

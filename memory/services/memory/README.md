@@ -12,7 +12,7 @@ Use HTTPS to the model (or loopback for an isolated fixture). For OpenCode Go an
 
 Use `compose.interop.yaml` after the server image overlay to join the existing private `fairy-services` network as `fairy-memory:8782`. Restrict the ingress to `/v1/dream/` with HTTPS for remote clients, never expose `/admin/`, the legacy API or the internal listener to the internet. Clients use an origin in `FAIRY_DREAM_URL` and their own role token in `FAIRY_DREAM_TOKEN`. They require no model key.
 
-Dream uses a separate SQLite file next to `MEMORY_DB_PATH` (suffix `.dreams`). Run one scheduler per file. A pass checks closed UTC days, merges eligible units before parents, and retries incomplete passes after five minutes. Other-Assistant projections are refreshed only when read on wake. A successful pass discards raw pending inputs; deletion here is logical, not secure erasure of backups or database pages. No legacy fact migration or history backfill. Manage Dreams in Chat settings.
+Dream uses a separate SQLite file next to `MEMORY_DB_PATH` (suffix `.dreams`). Run one service and scheduler per file: wake notifications are local to the store instance. At startup and after writes or a forced refresh, the scheduler reads the next deadline from SQLite. With no pending work it waits indefinitely. A pass checks closed UTC days, merges eligible units before parents, and retries incomplete passes after five minutes. Other-Assistant projections are refreshed only when read on wake. A successful pass discards raw pending inputs; deletion here is logical, not secure erasure of backups or database pages. No legacy fact migration or history backfill. Manage Dreams in Chat settings.
 
 ## Legacy store and local development
 

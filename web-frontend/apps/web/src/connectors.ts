@@ -46,11 +46,13 @@ export interface Account {
   calendarWriteGranted?: boolean;
   mailWriteGranted?: boolean;
   pollIntervalMinutes: number;
+  calendarPollIntervalMinutes?: number;
   status: string;
   sources?: {kind: SourceKind; lastSyncAt?: string | null; status?: string; error?: string}[];
 }
 
-export type AccountPatch = Partial<Pick<Account, 'label' | 'pollIntervalMinutes'>> & {
+export type PollInterval = 'pollIntervalMinutes' | 'calendarPollIntervalMinutes';
+export type AccountPatch = Partial<Pick<Account, 'label' | PollInterval>> & {
   consumer?: ConnectorConsumer;
   permissions?: Partial<Record<Permission, boolean>>;
 };

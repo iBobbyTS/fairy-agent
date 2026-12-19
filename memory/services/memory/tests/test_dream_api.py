@@ -6,11 +6,12 @@ import unittest
 from contextlib import closing, redirect_stderr
 from http.client import HTTPConnection
 from pathlib import Path
-from threading import Thread
+from queue import Queue
+from threading import Event, Thread, current_thread
 from unittest.mock import Mock, patch
 
 from dream_api import DreamAPI, DreamModel, ModelUnavailable, configured_api
-from dreams import DAY
+from dreams import DAY, DreamStore
 from memory import MemoryServer, MemoryStore, DEFAULT_ADMIN_ORIGIN
 
 
@@ -74,6 +75,121 @@ class DreamBoundaryTest(unittest.TestCase):
             DreamAPI(self.engine, self.tokens | {"code": self.tokens["ambient"]}, "other")
         with self.assertRaises(ValueError):
             DreamModel("http://example.com/api", "model", "key")
+
+
+class DreamScheduleTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.model = Mock(return_value={"items": []})
+        self.store = DreamStore(Path(folder.name) / "dreams", self.model)
+        self.clock = self.enterContext(patch("dream_api.time"))
+        self.clock.time.return_value = DAY / 1000
+        self.waits = Queue()
+
+    def ingest(self, event, at, scope="a"):
+        self.store.request("chat", "ingest", dict(scope=scope, user="sample", assistant="",
+                                                  threadId="t", eventId=event, at=at))
+
+    def start(self, *, advance=False):
+        # Observe actual worker waits without sleeping for a day or polling for results.
+        wait = self.store.schedule_changed.wait
+
+        def observe(timeout):
+            self.worker = current_thread()
+            self.waits.put(timeout)
+            if advance and timeout:
+                self.clock.time.return_value += timeout
+                return False
+            return wait(timeout)
+
+        self.store.schedule_changed.wait = observe
+        stop = DreamAPI(self.store, {}, "legacy").start()
+
+        def shutdown():
+            stop.set()
+            if hasattr(self, "worker"):
+                self.worker.join(5)
+                self.assertFalse(self.worker.is_alive())
+
+        self.addCleanup(shutdown)
+
+    def test_idle_until_commit_and_force_cancels_future_deadline(self):
+        self.store.run_due = Mock(wraps=self.store.run_due)
+        self.start()
+        self.assertIsNone(self.waits.get(timeout=5))
+        self.ingest("today", DAY)
+        self.assertEqual(self.waits.get(timeout=5), DAY / 1000)
+        self.store.run_due.assert_not_called()
+        self.assertEqual(self.store.run_due(DAY, force=True), 0)
+        self.assertIsNone(self.waits.get(timeout=5))
+        self.model.assert_called_once()
+        self.ingest("late", 1)
+        self.assertEqual(self.waits.get(timeout=5), DAY / 1000)
+        self.store.request("chat", "move", dict(threadId="t", scope="b"))
+        self.assertIsNone(self.waits.get(timeout=5))
+        self.assertEqual(self.model.call_args.args[1]["space"], "chat:unit:b")
+
+    def test_restart_runs_overdue_then_waits_until_utc_boundary(self):
+        self.ingest("yesterday", DAY - 1)
+        self.ingest("today", DAY)
+        self.store = DreamStore(self.store.path, self.model)
+        self.start(advance=True)
+        self.assertEqual(self.waits.get(timeout=5), DAY / 1000)
+        self.assertIsNone(self.waits.get(timeout=5))
+        self.assertEqual([[r["at"] for r in c.args[1]["changes"]]
+                          for c in self.model.call_args_list], [[DAY - 1], [DAY]])
+
+    def test_commit_between_read_and_wait_is_not_lost(self):
+        original = self.store.next_due_ms
+
+        def snapshot():
+            due = original()
+            self.store.next_due_ms = original
+            self.store.request("chat", "update", dict(space="chat:unit:a", action="save",
+                                                      key="brand", text="blue"))
+            return due
+
+        self.store.next_due_ms = snapshot
+        self.start()
+        self.assertIsNone(self.waits.get(timeout=5))
+        self.assertIsNone(self.waits.get(timeout=5))
+        self.model.assert_called_once()
+        self.assertEqual(self.model.call_args.args[1]["space"], "chat:global")
+        self.store.request("chat", "update", dict(space="chat:unit:a", action="save",
+                                                  key="brand", text="green"))
+        self.assertEqual(self.waits.get(timeout=5), DAY / 1000)
+
+    def test_incomplete_pass_backs_off_despite_concurrent_ingest_then_retries(self):
+        self.ingest("before", 1)
+
+        def fail_once(system, payload):
+            self.model.side_effect = None
+            self.ingest("during", 2)
+            raise RuntimeError("private failure")
+
+        self.model.side_effect = fail_once
+        log = self.enterContext(redirect_stderr(io.StringIO()))
+        backoff = self.enterContext(patch("dream_api._RefreshStop.wait", return_value=False))
+        self.start()
+        self.assertIsNone(self.waits.get(timeout=5))
+        backoff.assert_called_once_with(300)
+        self.assertNotIn("private", log.getvalue())
+        self.assertEqual(self.model.call_count, 2)
+        self.assertEqual([r["at"] for r in self.model.call_args.args[1]["changes"]], [1, 2])
+
+    def test_shutdown_interrupts_backoff_after_deadline_read_error(self):
+        def backoff(stop, timeout):
+            self.worker = current_thread()
+            self.waits.put(timeout)
+            return Event.wait(stop, timeout)
+
+        self.store.next_due_ms = Mock(side_effect=OSError("database unavailable"))
+        self.enterContext(redirect_stderr(io.StringIO()))
+        self.enterContext(patch("dream_api._RefreshStop.wait", backoff))
+        self.start()
+        self.assertEqual(self.waits.get(timeout=5), 300)
+        self.model.assert_not_called()
 
 
 class DreamResponse:

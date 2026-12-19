@@ -64,7 +64,8 @@ export function registerProviderTools(ctx, cooldowns, deliver, projected) {
       description: 'Generate or edit an image with GPT Image. Use num_last_images_to_include for conversation images. The result is automatically delivered as a downloadable shared library file.',
       parameters: { ...tool.parameters, properties: options, additionalProperties: false },
       async execute(args, exec) {
-        if (!exec.agent || !isJsonSchemaRecord(args) || 'output_path' in args || 'referenced_image_paths' in args) {
+        if (!exec.agent || !registry.get('imagegen', exec.agent)) throw new Error('This tool is unavailable.');
+        if (!isJsonSchemaRecord(args) || 'output_path' in args || 'referenced_image_paths' in args) {
           throw new Error('Use conversation images, not workspace paths.');
         }
         const value = await tool.execute(args, exec);
@@ -81,11 +82,12 @@ export function registerProviderTools(ctx, cooldowns, deliver, projected) {
   }
 
   function refresh(agent) {
-    const expiry = turns.get(agent)?.expiry ?? 0;
+    const turn = turns.get(agent);
+    const expiry = turn?.expiry ?? 0;
     const current = policy(agent, expiry);
     const selected = current && cooldowns.select(current);
     const names = selected ? [...searchTools[selected]] : [];
-    if (expiry > Date.now()) names.push('imagegen');
+    if (!turn?.readOnly && expiry > Date.now()) names.push('imagegen');
     registry.set(agent, names.filter(name => registry.get(name)));
   }
 
@@ -126,7 +128,7 @@ export function registerProviderTools(ctx, cooldowns, deliver, projected) {
         agentCtx.systemPrompt.section({ name: 'tool:web_fetch', order: agentCtx.systemPrompt.getSectionOrder('TOOL_WEB_FETCH'), text: '' });
       }
     },
-    async begin(agent) {
+    async begin(agent, { readOnly = false } = {}) {
       const expiry = await codexExpiry(ctx);
       // A standalone deployment without a model projection has no user search order.
       // Keep the historical Ambient behaviour of its configured DeepSeek search.
@@ -137,7 +139,7 @@ export function registerProviderTools(ctx, cooldowns, deliver, projected) {
           deepseek: { available: true, unavailableUntil: null },
         },
       };
-      turns.set(agent, { expiry, standalone });
+      turns.set(agent, { expiry, standalone, readOnly });
       refresh(agent);
     },
     clear(agent) {

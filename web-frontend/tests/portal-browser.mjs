@@ -1,4 +1,5 @@
 import {modelPanelContract, organizerPanelContract} from './fixtures/settings-panels.mjs';
+import {checkAmbientSettings} from './ambient-settings-browser.mjs';
 import assert from 'node:assert/strict';
 import {timeText} from '../packages/ui/time-format.ts';
 import {spawn} from 'node:child_process';
@@ -539,6 +540,7 @@ try {
   assert.ok(origin, 'isolated Wrangler preview did not start');
 
   browser = await chromium.launch({headless: true, ...(process.env.PLAYWRIGHT_CHANNEL ? {channel: process.env.PLAYWRIGHT_CHANNEL} : {})});
+  await checkAmbientSettings(browser, origin);
   const page = await browser.newPage({viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true, locale: 'en-US'});
   await installChatPanel(page);
   page.setDefaultTimeout(5000);
@@ -2312,7 +2314,7 @@ try {
     const preview = await browser.newPage({viewport: {width, height}, locale: 'en-US'});
     try {
       const email = 'work@example.test';
-      const account = {id: 'work', label: 'Work', email, pollIntervalMinutes: 5, allowAutoReply: false, status: 'connected',
+      const account = {id: 'work', label: 'Work', email, pollIntervalMinutes: 5, calendarPollIntervalMinutes: 1, allowAutoReply: false, status: 'connected',
         chatPermissions: {}, permissions: {mailRead: true, mailDraft: true, mailSend: false, calendarRead: true, calendarWrite: false},
         sources: [{kind: 'mail', lastSyncAt: '2026-12-04T10:14:00Z'}, {kind: 'calendar', lastSyncAt: '2026-12-04T10:16:00Z'}]};
       const personal = {...account, id: 'personal', label: 'Personal', email: 'personal@example.test', status: 'reauthorize'};
@@ -2400,7 +2402,10 @@ try {
       const name = preview.getByRole('textbox', {name: 'Account name'});
       await name.fill('Work inbox');
       await name.press('Tab');
-      const interval = preview.getByRole('spinbutton', {name: 'Poll interval (minutes)'});
+      const interval = preview.getByRole('spinbutton', {name: 'Email poll interval (minutes)'});
+      const calendar = preview.getByRole('spinbutton', {name: 'Calendar poll interval (minutes)'});
+      assert.equal(await interval.inputValue(), '5');
+      assert.equal(await calendar.inputValue(), '1');
       await interval.fill('15');
       await interval.press('Tab');
       const operationTable = preview.getByRole('table', {name: 'Allowed Operations'});
@@ -2456,6 +2461,20 @@ try {
       await alerts.getByRole('button', {name: 'Dismiss', exact: true}).click();
       await alerts.first().waitFor({state: 'hidden'});
       assert.equal(await operationTable.getByRole('checkbox', {name: 'Chat · Read email'}).isChecked(), true);
+      // Calendar failures must not roll back mail, or disappear when another interval is saved.
+      refuseNext = true;
+      await calendar.fill('9');
+      await calendar.press('Tab');
+      await interval.fill('2');
+      await interval.press('Tab');
+      await sent(10);
+      assert.equal(await calendar.inputValue(), '1');
+      assert.equal(await interval.inputValue(), '2');
+      await alerts.getByText(/“Calendar poll interval \(minutes\)” was not saved/).waitFor();
+      await alerts.getByRole('button', {name: 'Retry'}).click();
+      await sent(11);
+      assert.equal(await calendar.inputValue(), '9');
+      assert.deepEqual(patches.slice(-3), [{calendarPollIntervalMinutes: 9}, {pollIntervalMinutes: 2}, {calendarPollIntervalMinutes: 9}]);
       if (process.env.CONNECTOR_SCREENSHOTS) {
         await preview.screenshot({path: join(process.env.CONNECTOR_SCREENSHOTS, 'outlook-account-' + width + '.png')});
       }
@@ -2490,6 +2509,8 @@ try {
         await preview.getByRole('link', {name: service + ' Authorized', exact: true}).click();
         await preview.getByRole('heading', {name: service, exact: true}).waitFor();
         assert.equal(await preview.getByRole('checkbox').count(), permissions.length * 2);
+        assert.equal(await preview.getByRole('spinbutton').count(), 1);
+        assert.equal(await preview.getByRole('spinbutton', {name: 'Poll interval (minutes)', exact: true}).inputValue(), '5');
         for (const permission of permissions) await preview.getByRole('checkbox', {name: 'Chat · ' + permission, exact: true}).waitFor();
         assert.equal(await preview.locator('.sync-time time').count(), 1);
         assert.equal(await preview.locator('[data-view="connectors"]').evaluate(view => view.scrollWidth - view.clientWidth), 0);

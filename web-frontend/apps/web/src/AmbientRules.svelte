@@ -29,13 +29,13 @@
   let runs = $state<RuleRun[]>([]);
   let runLoading = $state(false);
   let mustOpen = $state(true);
-  let mayOpen = $state(false);
+  let askOpen = $state(false);
   let ignoreOpen = $state(false);
   let kind = $state<RuleInput['type']>('schedule');
   let enabled = $state(true);
   let task = $state('');
   let triggerType = $state<HTMLSelectElement>();
-  const emptySourceRule = {sourceId: '', mustWhen: '', mustTask: '', mayWhen: '', mayTask: '', ignoreWhen: ''};
+  const emptySourceRule = {sourceId: '', mustWhen: '', mustTask: '', askWhen: '', askTask: '', ignoreWhen: ''};
   let connectorRule = $state({...emptySourceRule});
   let schedule = $state<Schedule>(newSchedule());
   // Where a scheduled task runs. It is absent for a rule made before targets existed, which runs in its Assistant.
@@ -170,13 +170,13 @@
 
   function edit(rule?: Rule) {
     mustOpen = true;
-    mayOpen = false;
+    askOpen = false;
     ignoreOpen = false;
     kind = rule?.type ?? 'schedule';
     enabled = rule?.enabled ?? true;
     connectorRule = rule?.type === 'connector' ? {
       sourceId: rule.sourceId, mustWhen: rule.mustWhen, mustTask: rule.mustTask,
-      mayWhen: rule.mayWhen, mayTask: rule.mayTask, ignoreWhen: rule.ignoreWhen,
+      askWhen: rule.askWhen, askTask: rule.askTask, ignoreWhen: rule.ignoreWhen,
     } : {...emptySourceRule};
     const scope = rule?.type === 'connector' ? rule.chatScope : undefined;
     scopeMode = scope?.mode ?? 'all';
@@ -388,15 +388,16 @@
               <SettingsField label={t('whatToDo')}><textarea bind:value={connectorRule.mustTask} rows="3" maxlength="8000"></textarea></SettingsField>
             </div>
           </details>
-          <details bind:open={mayOpen}>
+          <details bind:open={askOpen}>
             <summary>
-              <span class="branch-title">{t('mayTakeOver')}</span>
-              {#if !mayOpen}<span class="branch-preview">{connectorRule.mayWhen || (connectorRule.mayTask ? t('taskConfigured') : t('noTaskConfigured'))}</span>{/if}
+              <span class="branch-title">{t('ask')}</span>
+              {#if !askOpen}<span class="branch-preview">{connectorRule.askWhen || (connectorRule.askTask ? t('taskConfigured') : t('noTaskConfigured'))}</span>{/if}
               <Icon name="chevron" />
             </summary>
             <div class="branch-fields">
-              <SettingsField label={t('whenThisHappens')}><textarea bind:value={connectorRule.mayWhen} rows="2" maxlength="4000"></textarea></SettingsField>
-              <SettingsField label={t('whatToDo')}><textarea bind:value={connectorRule.mayTask} rows="3" maxlength="8000"></textarea></SettingsField>
+              <p class="setting-hint">{t('askHint')}</p>
+              <SettingsField label={t('whenThisHappens')}><textarea bind:value={connectorRule.askWhen} rows="2" maxlength="4000"></textarea></SettingsField>
+              <SettingsField label={t('askTask')}><textarea bind:value={connectorRule.askTask} rows="3" maxlength="8000"></textarea></SettingsField>
             </div>
           </details>
           <details bind:open={ignoreOpen}>

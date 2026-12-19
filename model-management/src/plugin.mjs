@@ -29,6 +29,9 @@ export async function apply(ctx) {
   } });
   const { server, initialize } = modelServer({
     providers, assignments, searchState, publish, checkCodex,
+    // In-process account changes wake the monitor immediately. External deployment login writes
+    // the file from another process, so the monitor also keeps its one-minute local auth check.
+    watchCodex: listener => ctx.openAICodex.watchUsage?.(listener) ?? (() => {}),
     adminToken: process.env.MODEL_ADMIN_TOKEN,
     serviceToken: process.env.MODEL_SERVICE_TOKEN,
     panelPath: process.env.MODEL_PANEL || fileURLToPath(new URL('../web/dist/panel.js', import.meta.url)),

@@ -8,11 +8,14 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { ConnectorError, ProviderError } from './graph.mjs';
 import { createGoogleConnector } from './google-connector.mjs';
 import { createGoogleClient } from './google.mjs';
+import { createPoller } from './poller.mjs';
+import { createEventLog } from './event-log.mjs';
 import { consumer, permissionsFor, permissionsPatch, setChatPermissions } from './permissions.mjs';
 
 const minute = 60_000;
 const day = 1440 * minute;
 const kinds = ['mail', 'calendar'];
+const intervalFor = (value, kind) => kind === 'mail' ? value.poll_minutes : value.calendar_poll_minutes;
 const readAllowed = (value, kind) => Boolean(kind === 'mail' ? value.allow_mail_read : value.allow_calendar_read);
 const grantsCalendarWrite = (auth) => auth.scopes.some(scope =>
   scope.toLowerCase().replace(/^https:\/\/graph\.microsoft\.com\//, '') === 'calendars.readwrite');
@@ -76,11 +79,15 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
   const readAccount = db.prepare('SELECT * FROM accounts WHERE id = ?');
   const allAccounts = db.prepare("SELECT * FROM accounts WHERE provider = 'outlook' ORDER BY connected_at, id");
   const drafts = createDraftLedger(db);
-  const googleAccounts = createGoogleConnector({ store, google, now, recordAction, parseAttachment, drafts });
+  const eventLog = createEventLog(store, eventsAfter);
+  const googleAccounts = createGoogleConnector({ store, google, now, recordAction, parseAttachment, drafts, eventLog });
   const pollRows = db.prepare('SELECT * FROM source_sync WHERE account_id = ?');
   const loadSync = db.prepare('SELECT * FROM source_sync WHERE account_id = ? AND kind = ?');
   const pendingRefresh = new Map();
-  let polling;
+  const earliest = db.prepare(`SELECT MIN(s.next_poll) AS due FROM source_sync s JOIN accounts a ON a.id = s.account_id
+    WHERE a.provider = 'outlook' AND a.status = 'connected' AND
+    ((s.kind = 'mail' AND a.allow_mail_read) OR (s.kind = 'calendar' AND a.allow_calendar_read))`);
+  const outlookPoller = createPoller({ name: 'Outlook', now, nextDue: () => earliest.get().due, run: pollDue });
 
   function account(id) {
     const value = readAccount.get(id);
@@ -94,7 +101,7 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
       permissions: permissionsFor(value, 'ambient'),
       chatPermissions: permissionsFor(value, 'chat'),
       calendarWriteGranted: grantsCalendarWrite(store.decrypt(value.credential, value.id)),
-      pollIntervalMinutes: value.poll_minutes, status: value.status,
+      pollIntervalMinutes: value.poll_minutes, calendarPollIntervalMinutes: value.calendar_poll_minutes, status: value.status,
       sources: pollRows.all(value.id).map((row) => ({
         id: sourceId(value.id, row.kind), kind: row.kind,
         status: row.error ? 'error' : row.initializing ? 'syncing' : 'ready',
@@ -150,12 +157,13 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
         }
         db.prepare('UPDATE source_sync SET next_poll = ?, error = NULL WHERE account_id = ?').run(now(), id);
       } else {
-        db.prepare(`INSERT INTO accounts (id, graph_id, email, label, credential, connected_at) VALUES (?, ?, ?, ?, ?, ?)`)
+        db.prepare(`INSERT INTO accounts (id, graph_id, email, label, credential, connected_at, poll_minutes) VALUES (?, ?, ?, ?, ?, ?, 1)`)
           .run(id, graphId, email, compact(profile.displayName, 128) || email, encrypted, now());
         const insert = db.prepare('INSERT INTO source_sync (account_id, kind, initializing, next_poll) VALUES (?, ?, 1, ?)');
         for (const kind of kinds) insert.run(id, kind, now());
       }
     });
+    outlookPoller.wake();
     return { ...publicAccount(account(id)), reauthorized: Boolean(attempt.account_id) };
   }
 
@@ -175,6 +183,7 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
       } catch (error) {
         if (error instanceof ProviderError && error.code === 'invalid_grant') {
           db.prepare(`UPDATE accounts SET status = 'reauthorize' WHERE id = ? AND generation = ?`).run(id, generation);
+          outlookPoller.wake();
         }
         throw error;
       }
@@ -265,21 +274,23 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
   function patchAccount(id, input) {
     const value = account(id);
     const label = input.label === undefined ? value.label : required(input.label, 'label', 128).trim();
-    const pollMinutes = input.pollIntervalMinutes ?? value.poll_minutes;
+    const { pollIntervalMinutes: pollMinutes = value.poll_minutes,
+      calendarPollIntervalMinutes: calendarMinutes = value.calendar_poll_minutes } = input;
     const { client, flags, patch } = permissionsPatch(value, input);
     if (input.allowAutoReply !== undefined && (client !== 'ambient' || typeof input.allowAutoReply !== 'boolean')) {
       throw new ConnectorError(400, 'Invalid Outlook account settings');
     }
     const { mailRead, mailDraft, calendarRead, calendarWrite } = flags;
     const mailSend = patch.mailSend ?? input.allowAutoReply ?? flags.mailSend;
-    if (!Number.isInteger(pollMinutes) || pollMinutes < 1 || pollMinutes > 1440) {
+    if (![pollMinutes, calendarMinutes].every(minutes => Number.isInteger(minutes) && minutes >= 1 && minutes <= 1440)) {
       throw new ConnectorError(400, 'Invalid Outlook account settings');
     }
     if (patch.calendarWrite === true && !grantsCalendarWrite(store.decrypt(value.credential, id))) {
       throw new ConnectorError(409, 'Authorize Outlook calendar editing with Microsoft');
     }
     store.atomic(() => {
-      db.prepare('UPDATE accounts SET label = ?, poll_minutes = ? WHERE id = ?').run(label, pollMinutes, id);
+      db.prepare('UPDATE accounts SET label = ?, poll_minutes = ?, calendar_poll_minutes = ? WHERE id = ?')
+        .run(label, pollMinutes, calendarMinutes, id);
       if (client === 'chat') setChatPermissions(db, id, flags);
       else {
         db.prepare(`UPDATE accounts SET allow_reply = ?, allow_mail_read = ?, allow_outlook_draft = ?,
@@ -291,19 +302,20 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
           }
         }
       }
-      if (pollMinutes !== value.poll_minutes) {
-        db.prepare('UPDATE source_sync SET next_poll = MIN(next_poll, ?) WHERE account_id = ?')
-          .run(now() + pollMinutes * minute, id);
+      for (const [kind, minutes] of [['mail', pollMinutes], ['calendar', calendarMinutes]]) {
+        if (minutes === intervalFor(value, kind)) continue;
+        // Do not postpone a pending page or shorten a provider-requested retry.
+        db.prepare(`UPDATE source_sync SET next_poll = last_sync + ? WHERE account_id = ? AND kind = ?
+          AND last_sync IS NOT NULL AND error IS NULL AND next_poll > ?`).run(minutes * minute, id, kind, now());
       }
     });
+    outlookPoller.wake();
     return publicAccount(account(id));
   }
 
   function storeEvent(value, kind, type, occurredAt, data, revision) {
     const id = hash([value.id, kind, data.id, type, revision]);
-    db.prepare(`INSERT INTO events (id, account_id, kind, occurred_at, event_type, resource_id, data)
-                VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`)
-      .run(id, value.id, kind, occurredAt, type, data.id, JSON.stringify(data));
+    eventLog.append(id, value.id, kind, occurredAt, type, data);
   }
 
   function acceptMail(value, entry) {
@@ -352,7 +364,8 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
       if (!Array.isArray(page.value) || page.value.length > 1000) throw new Error('Invalid Microsoft Graph delta page');
       const next = page['@odata.nextLink'];
       const link = graph.continuation(next ?? page['@odata.deltaLink']);
-      store.atomic(() => {
+      if (next && link === sync.link) throw new Error('Repeated Microsoft Graph continuation');
+      eventLog.commit(() => {
         const current = readAccount.get(value.id);
         if (!current || current.generation !== value.generation || current.status !== 'connected' || !readAllowed(current, sync.kind)) return;
         for (const entry of page.value) {
@@ -372,36 +385,32 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
         }
         db.prepare(`UPDATE source_sync SET link = ?, initializing = ?, range_start = ?, range_end = ?, snapshot = ?, next_poll = ?, last_sync = ?, error = NULL
                     WHERE account_id = ? AND kind = ?`).run(
-          link, next ? sync.initializing : 0, sync.range_start, sync.range_end, sync.snapshot, next ? now() : now() + current.poll_minutes * minute,
+          link, next ? sync.initializing : 0, sync.range_start, sync.range_end, sync.snapshot, next ? now() : now() + intervalFor(current, sync.kind) * minute,
           next ? sync.last_sync : now(), value.id, sync.kind,
         );
       });
     } catch (error) {
       const current = readAccount.get(value.id);
       if (!current || current.generation !== value.generation) return;
-      const reset = error instanceof ProviderError && (error.status === 410 || error.code.toLowerCase() === 'syncstatenotfound') && Boolean(sync.link);
+      const reset = error instanceof ProviderError && (error.status === 410 || error.code?.toLowerCase() === 'syncstatenotfound') && Boolean(sync.link);
       const status = error instanceof ProviderError ? `Microsoft API returned ${error.status}` : 'Outlook synchronization failed';
       db.prepare(`UPDATE source_sync SET link = ?, initializing = ?, snapshot = ?, next_poll = ?, error = ? WHERE account_id = ? AND kind = ?`)
         .run(reset ? null : sync.link, reset ? 1 : sync.initializing, reset ? sync.snapshot + 1 : sync.snapshot,
-          now() + (reset ? 0 : Math.max(current.poll_minutes * minute, error.retryMs ?? 0)), status, value.id, sync.kind);
+          now() + Math.max(reset ? 0 : intervalFor(current, sync.kind) * minute, error.retryMs ?? 0), status, value.id, sync.kind);
     }
   }
 
-  function poll() {
-    if (polling) return polling;
-    polling = (async () => {
-      for (const value of allAccounts.all()) {
-        if (value.status !== 'connected') continue;
-        for (const kind of kinds) {
-          const sync = loadSync.get(value.id, kind);
-          const current = readAccount.get(value.id);
-          if (sync && current?.status === 'connected' && readAllowed(current, kind) && sync.next_poll <= now()) {
-            await pollSource(current, sync);
-          }
+  async function pollDue() {
+    for (const value of allAccounts.all()) {
+      for (const kind of kinds) {
+        if (outlookPoller.stopped) return;
+        const sync = loadSync.get(value.id, kind);
+        const current = readAccount.get(value.id);
+        if (sync && current?.status === 'connected' && readAllowed(current, kind) && sync.next_poll <= now()) {
+          await pollSource(current, sync);
         }
       }
-    })().finally(() => { polling = undefined; });
-    return polling;
+    }
   }
 
   function eventsAfter(after) {
@@ -580,8 +589,18 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
     googleAccounts,
     disconnect(id) {
       if (!db.prepare('DELETE FROM accounts WHERE id = ?').run(id).changes) throw new ConnectorError(404, 'Connector account not found');
+      outlookPoller.wake();
+      googleAccounts.poller.wake();
     },
-    startConnect, finishConnect, poll,
+    startPolling() {
+      outlookPoller.start();
+      googleAccounts.poller.start();
+    },
+    stop() {
+      eventLog.stop();
+      return Promise.allSettled([outlookPoller.stop(), googleAccounts.poller.stop()]);
+    },
+    startConnect, finishConnect, poll: outlookPoller.poll,
     sources: (client = 'ambient') => [...googleAccounts.sources(client), ...allAccounts.all().flatMap((value) => {
       const flags = permissionsFor(value, client);
       const connected = value.status === 'connected';
@@ -594,7 +613,7 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
         accountLabel: value.label, email: value.email, status: value.status,
       }));
     })],
-    eventsAfter,
+    eventsAfter, waitForEvents: eventLog.waitAfter,
     head: () => db.prepare(`SELECT seq FROM sqlite_sequence WHERE name = 'events'`).get()?.seq ?? 0,
     runAction, ownerDraft,
   };

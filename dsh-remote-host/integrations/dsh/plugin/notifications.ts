@@ -54,6 +54,7 @@ export function installNotifications(ctx: NotificationContext, file: string, vie
   // reporter owns one key, so the Desktop window and the phone frame coexist.
   const views=new Map<string, { sessionId: string; time: number }>();
   let viewsChain=Promise.resolve();
+  let viewTimer: ReturnType<typeof setTimeout> | undefined;
   let lastViewsText: string | null = null;
   const viewsReady=viewsFile?readFile(viewsFile,'utf8').then(raw=>{
     const data=JSON.parse(raw);
@@ -107,9 +108,25 @@ export function installNotifications(ctx: NotificationContext, file: string, vie
     await rename(temp,viewsFile);
     lastViewsText=text;
   }
-  const persistViews=()=>{viewsChain=viewsChain.then(writeViews).catch(()=>console.warn('[dsh-cf-notifications] views write failed'))};
+  // Only the first expiring reporter needs a wake. Renewals, removals and
+  // delayed writes all recompute the deadline from the latest reports.
+  function scheduleViews(retry: boolean){
+    clearTimeout(viewTimer);
+    if(closed||!views.size)return;
+    const now=Date.now();
+    let delay=retry?10_000:VIEW_TTL;
+    for(const view of views.values())delay=Math.min(delay,view.time+VIEW_TTL-now);
+    viewTimer=setTimeout(persistViews,Math.max(0,delay));
+    viewTimer.unref();
+  }
+  function persistViews(){
+    viewsChain=viewsChain.then(writeViews).then(()=>scheduleViews(false),()=>{
+      console.warn('[dsh-cf-notifications] views write failed');
+      scheduleViews(true);
+    });
+  }
   function reportView(client: string, sessionId: string | null){
-    if(!viewsFile)return;
+    if(closed||!viewsFile)return;
     if(sessionId===null)views.delete(client);
     else views.set(client,{sessionId,time:Date.now()});
     persistViews();
@@ -135,11 +152,9 @@ export function installNotifications(ctx: NotificationContext, file: string, vie
   }
   if(viewsFile){
     // A Host restart invalidates every previous reporter: clear the file once.
-    viewsChain=viewsChain.then(()=>viewsReady).then(writeViews).catch(()=>{});
+    persistViews();
     if(typeof ctx.webServer?.register==='function'){
       ctx.effect(()=>ctx.webServer?.register?.({kind:'exact',path:VIEW_PATH,handler:handleView}),'dsh-cf-notifications: view route');
-      const sweep=setInterval(()=>{if(views.size)persistViews()},10_000);
-      timers.add(sweep);
     }
   }
   ctx.on('session/event',(session,event)=>{
@@ -189,6 +204,12 @@ export function installNotifications(ctx: NotificationContext, file: string, vie
     },{prepend:true});
   }
   const flush=async()=>{await chain;await viewsChain};
-  ctx.effect(()=>()=>{closed=true;for(const timer of timers)clearInterval(timer);timers.clear();return flush()}, 'dsh-cf-notifications');
+  ctx.effect(()=>()=>{
+    closed=true;
+    clearTimeout(viewTimer);
+    for(const timer of timers)clearTimeout(timer);
+    timers.clear();
+    return flush();
+  }, 'dsh-cf-notifications');
   return {flush};
 }

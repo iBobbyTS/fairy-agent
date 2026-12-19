@@ -52,6 +52,7 @@ test('an offline mark survives restart, retries unchanged, and a later shared de
   };
   const current = policy();
   const first = searchProviders(home, options);
+  t.after(() => first.close());
   assert.equal(first.failed('codex', current), 'deepseek');
   await first.retry();
   assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), { codex: 100 + hour });
@@ -78,4 +79,39 @@ test('an offline mark survives restart, retries unchanged, and a later shared de
   time += 50;
   assert.equal(restarted.select(current), 'codex');
   assert.equal(calls.length, 3);
+});
+
+test('a report failure arms one retry; success, closing or expiry leaves no work', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = [];
+  let online = false;
+  const cooldowns = searchProviders(undefined, { url: 'http://model.invalid', token: 'test', now: () => 1,
+    async request(_url, { body }) {
+      calls.push(JSON.parse(body));
+      return new Response(null, { status: online ? 204 : 503 });
+    },
+  });
+  await cooldowns.retry();
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(calls, []);
+  cooldowns.failed('codex', policy());
+  await cooldowns.retry();
+  t.mock.timers.tick(4999);
+  assert.equal(calls.length, 1);
+  online = true;
+  t.mock.timers.tick(1);
+  assert.deepEqual(calls, Array(2).fill({ provider: 'codex', until: 1 + hour }));
+  await cooldowns.retry();
+  t.mock.timers.tick(60_000);
+  assert.equal(calls.length, 2);
+  online = false;
+  cooldowns.failed('deepseek', { ...policy(), cooldownMs: 1000 });
+  await cooldowns.retry();
+  t.mock.timers.tick(60_000);
+  assert.equal(calls.length, 3);
+  cooldowns.failed('deepseek', policy());
+  await cooldowns.retry();
+  cooldowns.close();
+  t.mock.timers.tick(60_000);
+  assert.equal(calls.length, 4);
 });

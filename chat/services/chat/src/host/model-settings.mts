@@ -2,6 +2,7 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import type { LlmReasoningEffortInfo } from '@deepseek-ai/dsh-llm';
 import { HttpError, type RequestBody } from './http.mjs';
 import { ORGANIZER_EFFORT } from './classification.mjs';
+import { deadline } from './deadline.mjs';
 
 export interface ModelEntry {
   id: string;
@@ -40,6 +41,43 @@ function readAssignments(input: unknown): Assignments | undefined {
   const chat = assignment(input.chat);
   const ambient = assignment(input.ambient);
   if (chat && ambient) return { chat, ambient };
+}
+
+// Local settings notify on write. An external projection or credential can recover without
+// a notification, so only branches actually blocked on a model need a retry deadline.
+export function modelQueueRetries<T>(external: boolean, resume: (branch: T) => void) {
+  const waiting = new Map<T, () => void>();
+  let revision = 0;
+  let closed = false;
+  function forget(branch: T) {
+    waiting.get(branch)?.();
+    waiting.delete(branch);
+  }
+  function wake(branch: T) {
+    forget(branch);
+    resume(branch);
+  }
+  return {
+    forget,
+    get revision() { return revision; },
+    hold(branch: T, attempted: number) {
+      if (closed) return;
+      // A change while the failed turn was settling could not start a second turn yet.
+      if (attempted !== revision) return wake(branch);
+      forget(branch);
+      const arm = deadline(() => wake(branch));
+      waiting.set(branch, arm);
+      if (external) arm(Date.now() + 5000);
+    },
+    changed() {
+      revision++;
+      for (const branch of [...waiting.keys()]) wake(branch);
+    },
+    close() {
+      closed = true;
+      for (const branch of waiting.keys()) forget(branch);
+    },
+  };
 }
 
 export function loadModelSettings(

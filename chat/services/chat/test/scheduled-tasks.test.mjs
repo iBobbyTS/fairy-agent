@@ -61,7 +61,7 @@ test('a task saved from a conversation takes effect at once, and a retried creat
   assert.equal(listed.length, 1);
   assert.equal(listed[0].nextRunAt, new Date(start + 60_000).toISOString());
   now += 120_000;
-  await tasks.tick();
+  await tasks.runDue();
   assert.equal(runs, 1);
   assert.equal(tasks.get(first.id).runs[0].threadId, 'result-thread');
   assert.equal(tasks.get(first.id).runs[0].status, 'completed');
@@ -141,7 +141,7 @@ test('a proposal that an earlier version left for the panel is not enabled by th
   const tasks = createScheduledTasks(path, async task => { runs++; return { status: 'completed', detail: task.name }; }, () => now);
   const tools = scheduledTaskTools(tasks, id => id === 'interactive' ? 'source-thread' : undefined);
   const exec = { agent: { id: 'interactive' }, signal: new AbortController().signal };
-  await tasks.tick();
+  await tasks.runDue();
   assert.equal(runs, 0);
   assert.throws(() => tasks.approve('legacy-1', 'wrong'), /review/);
   tasks.approve('legacy-1', 'approval-1');
@@ -155,8 +155,8 @@ test('a proposal that an earlier version left for the panel is not enabled by th
   assert.equal(tasks.get('legacy-2').prompt, 'Changed in the conversation');
   assert.equal(tasks.get('legacy-2').nextRunAt, Date.parse('2026-11-27T10:01:00Z'));
   now = Date.parse('2026-11-27T10:01:00Z');
-  await tasks.tick();
-  await tasks.tick();
+  await tasks.runDue();
+  await tasks.runDue();
   assert.equal(runs, 2);
 });
 
@@ -170,14 +170,14 @@ test('a restart marks a claimed one-time run interrupted without dispatching it 
   }, () => now);
   const saved = tasks.create({ ...input, schedule: once });
   now = saved.nextRunAt;
-  const activeRun = tasks.tick();
+  const activeRun = tasks.runDue();
   assert.equal(tasks.get(saved.id).runs[0].status, 'running');
   assert.throws(() => tasks.remove(saved.id), /current run/);
   assert.throws(() => tasks.update(saved.id, { prompt: 'Too late' }), /current run/);
   const persisted = createScheduledTasks(path, async () => {
     assert.fail('A one-time task can only be claimed once');
   }, () => now);
-  await persisted.tick();
+  await persisted.runDue();
   assert.equal(persisted.get(saved.id).runs[0].status, 'interrupted');
   assert.equal(persisted.get(saved.id).runs[0].threadId, 'existing-thread');
   release({ status: 'completed' });

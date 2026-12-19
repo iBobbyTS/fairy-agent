@@ -123,3 +123,34 @@ test('a projection may carry default Codex and extra providers, and exposes its 
   await writeFile(path, JSON.stringify(withoutSearch), { mode: 0o600 });
   assert.equal(select.search(), undefined, 'search is optional in the projection');
 });
+
+test('model selection shares hydration but not concurrent routes, and never falls back from an explicit ID', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'ambient-model-routes-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'models.json');
+  const main = model('main', 'synthetic', 'chat');
+  const classifier = { ...model('classify', 'other', 'fast'), defaultEffort: 'low' };
+  let providers = [{ id: 'synthetic' }, { id: 'other' }];
+  const select = createModelSelector({ get() {}, llm: { listProviders: () => providers } }, { AMBIENT_MODEL_PROJECTION: path });
+  await writeFile(path, JSON.stringify({ revision: 'both', catalog: { models: [main, classifier], defaultModel: main.id },
+    providers: { synthetic: { apiKey: 'hidden' }, other: {} } }));
+  assert.deepEqual(select.models(), { models: [{ id: 'main', name: 'chat' }, { id: 'classify', name: 'fast' }], defaultModel: 'main' });
+  assert.deepEqual(await Promise.all([select(null), select('classify')]), [
+    { provider: 'synthetic', model: 'chat' }, { provider: 'other', model: 'fast', reasoningEffort: 'low' },
+  ]);
+  providers = [{ id: 'synthetic' }];
+  await assert.rejects(select('classify'), { status: 503 });
+  await assert.rejects(select('unassigned'), { status: 503 });
+  await writeFile(path, '{');
+  assert.deepEqual(select.models(), { models: [], defaultModel: null });
+  await assert.rejects(select(), { status: 503 });
+});
+
+test('standalone deployments expose at most the configured model', async () => {
+  assert.deepEqual(createModelSelector({}, {}).models(), { models: [], defaultModel: null });
+  const select = createModelSelector({}, { AMBIENT_MODEL_PROVIDER: 'synthetic', AMBIENT_MODEL: 'chat' });
+  const { models, defaultModel } = select.models();
+  assert.deepEqual(models, [{ id: defaultModel, name: 'chat' }]);
+  assert.deepEqual(await select(defaultModel), { provider: 'synthetic', model: 'chat' });
+  await assert.rejects(select('unassigned'), { status: 503 });
+});
