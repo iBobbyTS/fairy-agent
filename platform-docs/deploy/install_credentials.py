@@ -8,6 +8,19 @@ import sys
 import tempfile
 
 
+def use_chat_owner(directory):
+    # Older Chat installations are private to the SSH operator, not root.
+    # Drop privileges before opening any file; install still checks both owners.
+    if directory.name != "agent-chat" or os.geteuid() != 0:
+        return
+    owner = directory.lstat().st_uid
+    if owner and str(owner) == os.environ.get("SUDO_UID"):
+        gid = int(os.environ["SUDO_GID"])
+        os.setgroups([])
+        os.setgid(gid)
+        os.setuid(owner)
+
+
 def install(directory, values, apply):
     if not values or any(not re.fullmatch(r"[A-Z][A-Z0-9_]*", key) or
                          not re.fullmatch(r"[a-zA-Z0-9_./~+=:@%-]+", value)
@@ -60,4 +73,6 @@ if __name__ == "__main__":
     data = json.load(sys.stdin)
     if data["project"] not in ("agent-chat", "fairy-connector", "fairy-model-management"):
         sys.exit(64)
-    print(install(Path("/volume1/docker") / data["project"], data["values"], data["apply"]))
+    directory = Path("/volume1/docker") / data["project"]
+    use_chat_owner(directory)
+    print(install(directory, data["values"], data["apply"]))

@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import credentials
+import install_credentials
 from install_credentials import install
 
 
@@ -83,6 +84,23 @@ class CredentialTests(unittest.TestCase):
         self.env.chmod(0o644)
         with self.assertRaises(ValueError):
             install(self.root, update, True)
+
+    def test_chat_sync_drops_root_only_for_the_original_ssh_owner(self):
+        with patch.dict(os.environ, SUDO_UID="1026", SUDO_GID="100"), \
+                patch("os.geteuid", return_value=0), patch("os.setgroups") as groups, \
+                patch("os.setgid") as gid, patch("os.setuid") as uid, \
+                patch.object(Path, "lstat") as info:
+            info.return_value.st_uid = 0
+            install_credentials.use_chat_owner(Path("/volume1/docker/agent-chat"))
+            info.return_value.st_uid = 1027
+            install_credentials.use_chat_owner(Path("/volume1/docker/agent-chat"))
+            info.return_value.st_uid = 1026
+            install_credentials.use_chat_owner(Path("/volume1/docker/fairy-connector"))
+            uid.assert_not_called()
+            install_credentials.use_chat_owner(Path("/volume1/docker/agent-chat"))
+            groups.assert_called_once_with([])
+            gid.assert_called_once_with(100)
+            uid.assert_called_once_with(1026)
 
     def test_incomplete_or_unsafe_input(self):
         for bad in ("", "bad\nINJECT=x", "$(cmd)"):
