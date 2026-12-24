@@ -30,6 +30,8 @@ const NO_CACHE = {'cache-control':'no-store', 'x-content-type-options':'nosniff'
 const SAFE_HEADERS = new Set(['accept','accept-language','accept-encoding','content-type','content-length', 'if-none-match','if-modified-since','range','user-agent', 'sec-websocket-key', 'sec-websocket-version','sec-websocket-protocol','sec-websocket-extensions']);
 const BROKEN_HEADERS = new Set(['set-cookie', 'content-length','transfer-encoding','connection','keep-alive','proxy-authorization','proxy-authenticate','upgrade','te','trailer']);
 let cookieCache = null;
+let authRetry = {url:'',until:0};
+let authFlight = null;
 let lastActivity = Date.now();
 const idleMillis = Number(process.env.DSH_BRIDGE_IDLE_MS || 60_000);
 function sendJson(res, status, data) { const body=JSON.stringify(data); res.writeHead(status, {...NO_CACHE, 'content-type':'application/json; charset=utf-8', 'content-length':Buffer.byteLength(body)});res.end(body); }
@@ -74,15 +76,35 @@ async function loadSnapshot(){
   }catch{return null;}
 }
 async function getAuthenticatedHost(){
-  const snapshot=await loadSnapshot();if(!snapshot) return null;
+  const snapshot=await loadSnapshot();if(!snapshot){cookieCache=null;return null;}
   if(cookieCache?.url===snapshot.url && Date.now()-cookieCache.checked<15_000) return {...cookieCache,...snapshot};
-  try{
-    const response=await fetch(snapshot.url,{redirect:'manual',signal:AbortSignal.timeout(1200)});
-    const setCookie=response.headers.get('set-cookie');await response.body?.cancel();
-    if(response.status!==303 || !setCookie?.startsWith('dsh-auth-'))return null;
-    const cookie=setCookie.split(';',1)[0];
-    cookieCache={...snapshot,cookie,checked:Date.now()};return cookieCache;
-  }catch{return null;}
+  if(authFlight?.url===snapshot.url) return authFlight.promise;
+  const flight={url:snapshot.url,promise:null};
+  flight.promise=(async()=>{
+    if(authRetry.url===snapshot.url && Date.now()<authRetry.until) return null;
+    // The launch token mints a new login on every exchange. Keep the cookie and
+    // check it against the Host; exchanging the token on each poll grows the login
+    // ledger until a write stalls and hostReady starts flapping. One in-flight
+    // check is shared by concurrent callers so a burst mints at most one login.
+    if(cookieCache?.url===snapshot.url){
+      try{
+        const response=await fetch(`http://127.0.0.1:${snapshot.port}/`,{headers:{cookie:cookieCache.cookie},redirect:'manual',signal:AbortSignal.timeout(1200)});
+        const valid=response.status===200;await response.body?.cancel();
+        if(valid){authRetry={url:'',until:0};cookieCache={...cookieCache,...snapshot,checked:Date.now()};return cookieCache;}
+        if(response.status!==401 && response.status!==403){authRetry={url:snapshot.url,until:Date.now()+5000};return null;}
+      }catch{authRetry={url:snapshot.url,until:Date.now()+5000};return null;}
+      cookieCache=null;
+    }
+    try{
+      const response=await fetch(snapshot.url,{redirect:'manual',signal:AbortSignal.timeout(1200)});
+      const setCookie=response.headers.get('set-cookie');await response.body?.cancel();
+      if(response.status!==303 || !setCookie?.startsWith('dsh-auth-')){authRetry={url:snapshot.url,until:Date.now()+15_000};return null;}
+      const cookie=setCookie.split(';',1)[0];
+      authRetry={url:'',until:0};cookieCache={...snapshot,cookie,checked:Date.now()};return cookieCache;
+    }catch{authRetry={url:snapshot.url,until:Date.now()+15_000};return null;}
+  })().finally(()=>{if(authFlight===flight) authFlight=null;});
+  authFlight=flight;
+  return flight.promise;
 }
 async function status(){
   const [running,host]=await Promise.all([dshProcessRunning(),getAuthenticatedHost()]);
