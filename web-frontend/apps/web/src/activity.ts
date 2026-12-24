@@ -24,25 +24,25 @@ interface SessionEvent {
 
 const cacheKey = 'dsh.activity.v1';
 
-async function rpc<T>(device: Device, action: 'list' | 'events', params?: URLSearchParams): Promise<T> {
-  const response = await fetch('/api/devices/' + device.id + '/activity/' + action + (params ? '?' + params : ''), {
-    credentials: 'same-origin',
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!response.ok) throw Error('HTTP ' + response.status);
-  const reply: {result?: {ok?: boolean; value: T}} = await response.json();
-  if (!reply.result?.ok) throw Error('任务状态暂不可用');
-  return reply.result.value;
-}
-
 // Cache session metadata and turn boundaries only.
-export function createActivityReader() {
+export function createActivityReader(request: (device: Device, path: string, options: RequestInit) => Promise<Response>) {
+  async function rpc<T>(device: Device, action: 'list' | 'events', params?: URLSearchParams): Promise<T> {
+    const response = await request(device, '/api/devices/' + device.id + '/activity/' + action + (params ? '?' + params : ''), {
+      credentials: 'same-origin',
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok) throw Error('HTTP ' + response.status);
+    const reply: {result?: {ok?: boolean; value: T}} = await response.json();
+    if (!reply.result?.ok) throw Error('任务状态暂不可用');
+    return reply.result.value;
+  }
+
   let cache: Record<string, SessionCache> = {};
   try {
     const stored = JSON.parse(localStorage.getItem(cacheKey) || '{}');
     if (stored && typeof stored === 'object' && !Array.isArray(stored)) cache = stored;
   } catch {}
-  const inFlight = new Set<string>();
+  const inFlight = new Set<Device>();
 
   async function lastCompletion(device: Device, session: Session, cached: Watermark | undefined,
     active: () => boolean, cutoff: () => number) {
@@ -70,8 +70,8 @@ export function createActivityReader() {
       return Math.max(0, ...Object.values(cache[id] || {}).map(item => item.lastCompletedAt || 0)) || null;
     },
     async read(device: Device, active: () => boolean) {
-      if (device.state !== 'ready' || !device.ui || inFlight.has(device.id)) return;
-      inFlight.add(device.id);
+      if (device.state !== 'ready' || !device.ui || inFlight.has(device)) return;
+      inFlight.add(device);
       try {
         const list = await rpc<{items: Session[]}>(device, 'list');
         if (!Array.isArray(list.items)) throw Error('无效会话列表');
@@ -122,6 +122,7 @@ export function createActivityReader() {
           }
         }
         await Promise.all(Array.from({length: 3}, consume));
+        if (!active()) return;
         cache[device.id] = {...previous, ...next};
         try { localStorage.setItem(cacheKey, JSON.stringify(cache)); } catch {}
         if (active()) {
@@ -135,7 +136,7 @@ export function createActivityReader() {
         device.activityError = true;
         device.activityUnavailable = true;
       } finally {
-        inFlight.delete(device.id);
+        inFlight.delete(device);
       }
     },
   };

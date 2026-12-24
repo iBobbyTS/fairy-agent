@@ -38,3 +38,7 @@
 | `platform-docs` | `ed8ae91d3b1751b2cad14979104eac3ca2092e49` |
 | `web-frontend` | `58d9f138bae47db3d2fe3bbbf313c1da03e3285a` |
 | `.github` | `4f7e105a2e5c159c9991f4dd7476884fd99893f0` |
+
+## 许可证
+
+除[第三方声明](THIRD_PARTY_NOTICES.md)列出的 Thesys Open Intelligent UI 上游代码外，本仓库的原创代码与文档采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。`chat/services/chat/src/openui/` 的 Thesys 代码及 `chat/services/chat/src/host/openui-media/` 中对应部分继续适用原有 MIT 许可；各组件第三方依赖仍适用各自的许可证。

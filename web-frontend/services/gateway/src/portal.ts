@@ -67,11 +67,15 @@ export async function portalResponse(request: Request, url: URL, env: WorkerEnv,
   }
   if (request.method === 'GET' && path === '/') {
     const {chat} = upstreams;
+    const devices = await loadDevices();
+    const direct = devices.flatMap(device => device.directOrigin ? [device.directOrigin] : []);
+    const policy = csp.replace(' __DEVICE_ORIGIN__', [codeOrigin, ...direct].filter(Boolean).map(origin => ' ' + origin).join(''))
+      .replace("connect-src 'self'", ["connect-src 'self'", ...direct].join(' '));
     return new Response(render({
-      devices: await loadDevices(),
+      devices,
       chat: (env.PORTAL_ASSETS || chat.binding) && chat.base && chat.module ? {module: chat.module, apiBase: chat.prefix} : undefined,
     }), {
-      headers: {...headers, 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp.replace(' __DEVICE_ORIGIN__', codeOrigin ? ' ' + codeOrigin : '')},
+      headers: {...headers, 'content-type': 'text/html; charset=utf-8', 'content-security-policy': policy},
     });
   }
 }
