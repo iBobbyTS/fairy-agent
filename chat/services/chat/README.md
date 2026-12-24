@@ -139,6 +139,16 @@ The style settings use short verbatim excerpts from community captures of ChatGP
 | Emoji | More from [GPT-5.3 Instant](https://github.com/asgeirtj/system_prompts_leaks/blob/main/OpenAI/gpt-5.3-instant.md), Less from the ChatGPT personality captures |
 | Headers and lists | More from [LightRAG](https://github.com/HKUDS/LightRAG/blob/main/lightrag/prompt.py), Less from [GPT-5.4 Thinking](https://github.com/asgeirtj/system_prompts_leaks/blob/main/OpenAI/gpt-5.4-thinking.md) |
 
+## Delivery checks
+
+`calculate` is a local arithmetic tool. It verifies the expression, not whether the inputs or model fit the question.
+
+`run_container` and `run_python` validate the declared batch before publishing it. For DOCX, XLSX and PDF, run the matching documents service (and update the document relay for VMM). Set `min_pages` and `max_pages` on an output for a requested range, or both to the same count. Check failures go back to the caller. Counts use LibreOffice for Office files, not the user’s printer settings. First/last page raster samples and bounded spreadsheet error checks are not a visual sign-off.
+
+For small DOCX files (≤ 8 MiB, ≤ 20 pages) with explicit East Asian run fonts unavailable in the worker and CJK text, the service also tries an isolated copy with Noto Sans CJK SC, when available. A declared page limit applies to both renders. This is a sensitivity check, not a guarantee across fonts, printers or Word versions. The original is never rewritten.
+
+For browser checks, add `-f services/chat/compose.preview.yaml` after the base Compose file in the local command above and rebuild **both** Chat and preview from the same checkout. `CHAT_PREVIEW_SOCKET` enables `preview_ui`. The separate worker launches a fresh, offline Chromium with the bundled renderer; no user credentials, saved state, or live third-party services. The tool checks only the supplied OpenUI program and sampled interactions. If the model edits it, preview it again. Without the overlay, Chat does not advertise the tool.
+
 ## Python sandbox
 
 The Compose deployment enables `run_python` via a Unix socket on a volume shared with the sandbox service. For example, ask Chat to “Use Python to calculate the mean and median of 2, 4, 9, and 12.” The sandbox container has no network or Chat data mount. Wasmtime runs a precompiled CPython WASI module with only the read-only standard library and a fresh writable `/work` directory. Each execution has fresh variables and files, including after Edit, Retry, or Fork. Completed results remain in the DSH session history. Forking inherits those results without replaying the code.

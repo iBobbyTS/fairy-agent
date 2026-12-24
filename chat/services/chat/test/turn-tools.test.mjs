@@ -11,7 +11,15 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import Tools from '@deepseek-ai/dsh-tools';
 import * as native from '@deepseek-ai/dsh-tool-registry-native';
 import { createConnectorTools } from '../dist/host/connector-tools.mjs';
-import { registerTurnTools } from '../dist/host/plugin.mjs';
+import { chatDateContext, registerTurnTools } from '../dist/host/plugin.mjs';
+
+test('Chat date context follows UTC rollover and is stable within the day', () => {
+  const before = chatDateContext(new Date('2026-12-31T17:59:59-06:00'));
+  const after = chatDateContext(new Date('2026-12-31T18:00:00-06:00'));
+  assert.match(before, /UTC date: 2026-12-31/);
+  assert.match(after, /UTC date: 2027-01-01/);
+  assert.equal(after, chatDateContext(new Date('2027-01-01T23:59:59Z')));
+});
 
 test('an Agent sees only authorized turn tools and cannot inherit them from a prior turn or another Agent', async t => {
   const ctx = new Context();

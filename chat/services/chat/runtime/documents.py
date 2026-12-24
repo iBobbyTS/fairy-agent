@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import os
+import re
 import resource
 import subprocess
 import sys
@@ -288,6 +289,119 @@ def slides(path, options):
     return {"kind": "pptx", "slideCount": len(doc.slides), "items": items, "partial": partial,
             **({"next": last if last < len(doc.slides) else None} if index else {})}
 
+def office_preview(office):
+    subprocess.run(["libreoffice", "-env:UserInstallation=" + (office.parent / "profile").as_uri(),
+                    "--headless", "--convert-to", "pdf", "--outdir", str(office.parent), str(office)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+    pdf_file = office.with_suffix(".pdf")
+    if pdf_file.stat().st_size > MAX_FILE:
+        raise ValueError("Rendered PDF is too large.")
+    return pdf_file
+
+def workbook_structure(path, errors):
+    from openpyxl import load_workbook
+
+    book = load_workbook(path, read_only=True, keep_links=False)
+    try:
+        sheets = book.worksheets
+        if not sheets or not any(s.sheet_state == "visible" for s in sheets):
+            errors.append("No visible worksheet.")
+        # Bound the scan independently of user-provided (possibly sparse) sheet dimensions.
+        budget = 500_000
+        formulas = 0
+        for sheet in sheets[:INDEX_EXCEL_SHEETS]:
+            for row in sheet.iter_rows():
+                budget -= max(1, len(row))
+                if budget < 0:
+                    break
+                for cell in row:
+                    if cell.data_type == "f":
+                        formulas += 1
+                    elif cell.data_type == "e" and len(errors) < 6:
+                        errors.append(f"Cell error at {sheet.title}!{cell.coordinate}: {str(cell.value)[:30]}")
+            if budget < 0:
+                break
+        return {"sheetCount": len(sheets), "sheets": [
+            {"name": s.title[:64], "rows": s.max_row, "columns": s.max_column} for s in sheets[:12]],
+            "formulasScanned": formulas, "partialScan": budget < 0 or len(sheets) > INDEX_EXCEL_SHEETS}
+    finally:
+        book.close()
+
+def check_font_pagination(doc, path, count, structure):
+    # LibreOffice can choose different metrics for a missing CJK face across hosts.
+    # Probe an isolated copy with an explicit local fallback; never rewrite the delivered file.
+    if count > 20 or path.stat().st_size > 8 * 1024 * 1024:
+        return
+    from docx.oxml.ns import qn
+    from pypdf import PdfReader
+    key = qn("w:eastAsia")
+    fonts = doc.element.xpath(".//w:rFonts[@w:eastAsia]")
+    if not fonts or not any(re.search(r"[\u3400-\u9fff]", value) for value in doc.element.itertext()):
+        return
+    family = "Noto Sans CJK SC"
+    names = {node.get(key) for node in fonts if node.get(key)}
+    if not names or names == {family}:
+        return
+    try:
+        listing = subprocess.check_output(["fc-list", "--format=%{family}\n"], stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return
+    available = {name.strip().casefold() for row in listing.decode(errors="replace").splitlines() for name in row.split(",")}
+    missing = {name for name in names if name.casefold() not in available}
+    if not missing or family.casefold() not in available:
+        return
+    for node in fonts:
+        if node.get(key) in missing:
+            node.set(key, family)
+    alternate = path.with_name("font-probe.docx")
+    doc.save(alternate)
+    alternate_count = len(PdfReader(office_preview(alternate)).pages)
+    structure["fontProbe"] = {"missingFaceCount": len(missing), "fallback": family, "pageCount": alternate_count}
+    if alternate_count != count:
+        structure["warning"] = "Page count changes under font substitution. Leave more space or use the fallback explicitly before promising a page count."
+
+def verify_document(path, kind):
+    from PIL import Image
+    from pypdf import PdfReader
+
+    errors = []
+    structure = {}
+    if kind == "docx":
+        from docx import Document
+        doc = Document(path)
+        structure = {"paragraphs": len(doc.paragraphs), "tables": len(doc.tables),
+                     "inlineShapes": len(doc.inline_shapes)}
+    elif kind == "xlsx":
+        structure = workbook_structure(path, errors)
+    rendered = path if kind == "pdf" else office_preview(path)
+    pdf = PdfReader(rendered)
+    count = len(pdf.pages)
+    if not 1 <= count <= 1000:
+        return {"error": "Expected a renderable document of 1 to 1000 pages."}
+    if kind == "docx":
+        check_font_pagination(doc, path, count, structure)
+    if kind == "pdf":
+        box = pdf.pages[0].mediabox
+        structure = {"firstPagePoints": [round(float(box.width)), round(float(box.height))]}
+    # Count the whole typeset PDF, then rasterize bounded samples, not just page metadata.
+    samples = sorted({1, count})
+    blank = []
+    for number in samples:
+        with Image.open(page(rendered, number, 512)) as image:
+            if image.convert("L").getextrema()[0] >= 250:
+                blank.append(number)
+    if kind == "xlsx" and structure["formulasScanned"]:
+        # Newly written formulas often have no cache. Check the values Calc actually printed.
+        text = rendered.with_suffix(".txt")
+        subprocess.run(["pdftotext", "-l", "50", "-layout", str(rendered), str(text)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        with text.open("rb") as stream:
+            markers = re.findall(rb"#(?:DIV/0!|VALUE!|REF!|NUM!|NAME[?]|NULL!)|Err:[0-9]{3}", stream.read(1_000_000))
+        if markers:
+            errors.append("Rendered formula error: " + markers[0].decode("ascii"))
+    return {"kind": kind, "pageCount": count, "structure": structure, "errors": errors,
+            "renderedPages": samples, "blankSamples": blank}
+
 def parse(path, options):
     if options["action"] == "media":
         from media import read_media
@@ -297,6 +411,8 @@ def parse(path, options):
     if b"%PDF-" in signature:
         if path.stat().st_size > MAX_PDF:
             raise ValueError("The PDF exceeds the parsing budget.")
+        if options["action"] == "verify":
+            return verify_document(path, "pdf")
         return pdf(path, options)
     if path.stat().st_size > MAX_FILE:
         raise ValueError("The Office file exceeds the parsing budget.")
@@ -314,13 +430,11 @@ def parse(path, options):
     office = path.with_suffix(extension)
     path.rename(office)
     if options["action"] == "preview":
-        subprocess.run(["libreoffice", "-env:UserInstallation=" + (path.parent / "profile").as_uri(),
-                        "--headless", "--convert-to", "pdf", "--outdir", str(path.parent), str(office)],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
-        pdf_file = path.with_suffix(".pdf")
-        if pdf_file.stat().st_size > MAX_FILE:
-            raise ValueError("Rendered PDF is too large.")
-        return pdf_file
+        return office_preview(office)
+    if options["action"] == "verify":
+        if extension not in (".docx", ".xlsx"):
+            raise ValueError("Unsupported output format.")
+        return verify_document(office, extension[1:])
     if options["action"] in ("image", "region"):
         raise ValueError("Image extraction currently accepts PDF files.")
     return {"word/document.xml": word, "xl/workbook.xml": excel, "ppt/presentation.xml": slides}[kind](office, options)

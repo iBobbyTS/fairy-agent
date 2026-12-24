@@ -36,6 +36,16 @@
   align-self: auto;
 }
 
+/* Keep groups of choices intact. A narrow row may wrap between controls instead
+   of shrinking each group into a separate, undiscoverable horizontal scroller. */
+.ac-openui .openui-intelligent-row:has(> .openui-intelligent-segmented-control ~ .openui-intelligent-segmented-control) {
+  flex-wrap: wrap !important;
+}
+.ac-openui .openui-intelligent-row:has(> .openui-intelligent-segmented-control ~ .openui-intelligent-segmented-control) > .openui-intelligent-segmented-control {
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
 /* Share the row width when several full-width buttons are placed side by side. */
 .ac-openui .openui-intelligent-row:has(> .openui-intelligent-button):not(:has(> :not(.openui-intelligent-button))) {
   flex-wrap: wrap;
@@ -56,6 +66,27 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
+
+
+/* A generated list may use equal flex rows instead of a Table. Keep the
+   numeric column readable without clipping the item name beside its actions. */
+.ac-openui .openui-intelligent-card:has(> .openui-intelligent-row > .openui-intelligent-box > .openui-intelligent-text[style*="tabular-nums"]) {
+  overflow-x: auto;
+}
+.ac-openui .openui-intelligent-card > .openui-intelligent-row:has(> .openui-intelligent-box > .openui-intelligent-text[style*="tabular-nums"]) {
+  min-width: min-content;
+}
+.ac-openui .openui-intelligent-card > .openui-intelligent-row:has(> .openui-intelligent-box > .openui-intelligent-text[style*="tabular-nums"]) > .openui-intelligent-box:first-child[style*="flex: 1"] {
+  min-width: 4em;
+}
+.ac-openui .openui-intelligent-card > .openui-intelligent-row:has(> .openui-intelligent-box > .openui-intelligent-text[style*="tabular-nums"]) > .openui-intelligent-box:first-child[style*="flex: 1"] > .openui-intelligent-text--clamp {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.ac-openui .openui-intelligent-card > .openui-intelligent-row > .openui-intelligent-box:has(> .openui-intelligent-text[style*="tabular-nums"]:only-child) {
+  min-width: max-content;
+}
+.ac-openui input[type="range"]:focus-visible { outline-offset: -2px; }
 
 @media (prefers-reduced-motion: reduce) {
   .iui-image > img { transition: none; }

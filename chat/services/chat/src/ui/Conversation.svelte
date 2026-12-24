@@ -844,6 +844,23 @@
                 <div class="ac-deliveries" data-message={doc.id}>{@render documentResult(doc)}</div>
               {/each}
               {#if ownsTurn}{@render replyNotice()}{/if}
+              {#if row.role === 'assistant' && !row.partial && !streaming && !placeholder && !continued && !(ownsTurn && busy) && row.checks?.length}
+                <details class="ac-answer-checks" data-answer-checks data-check-count={row.checks.length}>
+                  <summary>
+                    <Icon name="next" />
+                    {$t(chatText.answerChecksSummary, { count: row.checks.length })}
+                  </summary>
+                  <ul>
+                    {#each row.checks as check}
+                      <li data-check-kind={check.kind} data-check-line={check.line}>
+                        {$t(check.kind === 'calculation' ? chatText.calculationCheck : check.kind === 'range' ? chatText.intervalCheck : chatText.dateCheck, {
+                          line: check.line, expected: check.expected, actual: check.actual,
+                        })}
+                      </li>
+                    {/each}
+                  </ul>
+                </details>
+              {/if}
               {#if !continued && !(ownsTurn && busy) && ((!streaming && !placeholder) || pager)}
               <div class="ac-message-actions" class:ac-message-actions-editing={editing}>
                 {#if !streaming && !placeholder}

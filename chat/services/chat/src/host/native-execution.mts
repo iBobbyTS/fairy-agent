@@ -1,4 +1,4 @@
-import { artifactItems, outputDeclarations, outputItems, reference, type Output, type PublishedFile } from './execution-files.mjs';
+import { artifactItems, checkOutput, outputDeclarations, outputItems, reference, type Output, type PublishedFile } from './execution-files.mjs';
 import { addAbortListener } from 'node:events';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import {
@@ -53,6 +53,7 @@ export function createNativeExecution(options: {
   leaseRenewMs?: number;
   authorize(session: string, id: string): Promise<InputAccess | undefined>;
   liveSession(session: string): boolean;
+  outputTitle?(output: Output): string;
   publish(session: string, deliveries: Delivery[], authorize: () => Promise<void>, signal: AbortSignal): Promise<PublishedFile[]>;
 }) {
   const env = options.env ?? process.env;
@@ -63,6 +64,10 @@ export function createNativeExecution(options: {
     if (entry.turnWorkspace && entry.operation) tracked.set(scope, { ...entry, finishPending: true });
   }
   const active = new Map<string, AbortController>();
+  // An unknown result with no diagnostics is not a failed shell command: it may
+  // already have run. Track distinct operations only within this session turn.
+  const uncertain = new Map<string, Set<string>>();
+  const suspended = (session: string) => (uncertain.get(session)?.size ?? 0) >= 2;
   const expected = new Map<string, string | null>();
   function setTracking(scope: string, value?: Tracking) {
     if (value) tracked.set(scope, value);
@@ -174,7 +179,9 @@ export function createNativeExecution(options: {
       'See /opt/chat-executor/file-guide.md for concrete editing, verification and media examples.',
       'Check the system context for the active network mode. Do not send private inputs or conversation data externally unless the user authorized the transfer.',
       'Check the system context for the workspace lifetime. Use exact input revision IDs from this chat or the shared Fairy library, mapped to the ASCII aliases under /input.',
-      'Write deliverables under /out and list each filename in outputs. Report only outputs actually delivered by the tool.',
+      '/out starts empty on every call. Keep drafts and verification files in /work. Copy final files to /out and list them in outputs in that same call.',
+      'A separate service automatically renders declared DOCX, XLSX and PDF outputs before publication and returns pageCount. No need to locate or install a renderer just to count pages. Set outputs[].min_pages and/or max_pages for requested or promised page counts; use both for an exact count. On failure, fix the draft and resubmit with the same limits.',
+      'Every published output is visible to the user. Do not publish intermediate previews as deliverables. Refer to the returned files, never sandbox: or internal filesystem links.',
       'For persistent workspaces, use recreate=true after a destroyed-workspace notice. Turn-scoped VMs start clean automatically. Use run_python for small standard-library calculations when available.',
     ].join(' '),
     parameters: {
@@ -214,8 +221,9 @@ export function createNativeExecution(options: {
           new Set(outputs.map(item => item.name)).size !== outputs.length) {
         throw new Error('Choose up to six available input files and six outputs with unique ASCII basenames.');
       }
-      const declarations = outputDeclarations(outputs);
+      const declarations = outputDeclarations(outputs, { pageLimits: true });
       const session = agent.id;
+      if (suspended(session)) throw new Error('Native execution paused for this turn. Do not retry; report the unconfirmed result.');
       const scope = scopeId(session);
       const operationId = hash(scope, callId).slice(0, 48);
       const controller = new AbortController();
@@ -309,15 +317,33 @@ export function createNativeExecution(options: {
         const { result, outputs: deliveries } = outcome;
         try {
           const output = [result.stdout, result.stderr && 'stderr:\n' + result.stderr].filter(Boolean).join('\n');
+          if (result.status === 'unknown' && result.exitCode === null && !output.trim()) {
+            const pending = uncertain.get(session) ?? new Set<string>();
+            pending.add(operationId);
+            uncertain.set(session, pending);
+            throw new Error(suspended(session)
+              ? 'Native execution paused for this turn after two unconfirmed results. Do not retry or claim delivery.'
+              : 'Native execution unconfirmed. The command may have run. Check its effects before repeating it.');
+          }
+          uncertain.delete(session);
           if (result.status !== 'exited' || result.exitCode !== 0) {
             throw new Error(`Native execution ${result.status}${result.exitCode === null ? '' : ' with exit code ' + result.exitCode}.${output ? '\n' + output : ''}`);
           }
           // The outputs are read from the operation, so its lease is held until they are published.
-          const saved = await options.publish(session, deliveries.map(delivery => ({
+          if (deliveries.length !== declarations.length) throw new Error('Missing declared output. No files published.');
+          const pendingFiles = deliveries.map(delivery => ({
             ...delivery, declaration: declarations.find(item => item.name === delivery.name)!,
-          })), authorize, operationSignal);
+          }));
+          const checks = [];
+          for (const file of pendingFiles) {
+            await authorize();
+            const title = options.outputTitle?.(file.declaration) ?? file.declaration.title ?? file.name;
+            checks.push(await checkOutput(file.declaration, title, file.bytes, file.open, operationSignal, env.CHAT_DOCUMENT_SOCKET));
+          }
+          // Reopen from the same immutable operation: the broker checks the same digest for both reads.
+          const saved = await options.publish(session, pendingFiles, authorize, operationSignal);
           return {
-            text: [output, ...saved.map(file => `Delivered ${file.name} (revision ${file.id}).`)].filter(Boolean).join('\n') ||
+            text: [output, ...checks, ...saved.map(file => `Delivered ${file.name} (revision ${file.id}).`)].filter(Boolean).join('\n') ||
               'Command completed without output.',
             fileIds: saved.map(file => file.id), artifacts: saved.map(reference),
           };
@@ -343,7 +369,7 @@ export function createNativeExecution(options: {
   });
 
   return {
-    tool: { ...tool, parameters: { ...tool.parameters, additionalProperties: false } }, ready, audit,
+    tool: { ...tool, parameters: { ...tool.parameters, additionalProperties: false } }, ready, audit, suspended,
     networkContext: () => [
       network === 'public-ipv4'
         ? 'run_container network: public IPv4. Use pip install or git clone directly when needed. The host and private networks are isolated.'
@@ -353,6 +379,7 @@ export function createNativeExecution(options: {
         : '/work persists between run_container calls in the same chat branch until the workspace is destroyed.',
     ].filter(Boolean).join('\n'),
     async finishTurn(session: string) {
+      uncertain.delete(session);
       const scope = scopeId(session);
       const entry = tracked.get(scope);
       if (!entry?.turnWorkspace || !entry.operation) return;
@@ -380,6 +407,7 @@ export function createNativeExecution(options: {
       }
     },
     close() {
+      uncertain.clear();
       clearInterval(interval);
       lifetime.abort();
     },

@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Readable } from 'node:stream';
+import { Readable } from 'node:stream';
 import type { Context } from '@deepseek-ai/cordis';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 import type { ChatFile } from './files.mjs';
@@ -34,15 +34,47 @@ export type DocumentChunks = {
   pages?: { page: number; status: 'text' | 'ocr' | 'empty' | 'ocr_failed' | 'truncated' }[];
 };
 
+function checkSize(bytes: number, isPdf: boolean) {
+  if (bytes > (isPdf ? maxPdf : maxOffice)) {
+    throw new Error(`Document processing accepts ${isPdf ? 'PDF files of at most 64 MiB' : 'Office files of at most 32 MiB'}.`);
+  }
+}
+
+// Delivery runs before the file has a catalog ID. Do not cache it as an indexed attachment.
+export async function verifyDocument(socket: string | undefined, kind: string, bytes: number,
+  open: () => Promise<AsyncIterable<Buffer>>, signal: AbortSignal) {
+  checkSize(bytes, kind === 'pdf');
+  if (!socket) throw new Error('Document verification is unavailable.');
+  const stream = Readable.from(await open());
+  let report;
+  try {
+    const headers = { 'x-document-options': Buffer.from(JSON.stringify({ action: 'verify' })).toString('base64url') };
+    const response = await sidecar(socket, '/document', { stream, bytes }, AbortSignal.any([signal, AbortSignal.timeout(58_000)]),
+      { limit: 16 * 1024, headers });
+    report = JSON.parse(response.toString());
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof SidecarError && error.status === 503) throw error;
+    throw new Error('Document verification could not complete. Check the file format, complexity and service availability.');
+  } finally {
+    stream.destroy();
+  }
+  if (typeof report?.error === 'string') throw new Error(report.error);
+  if (report?.kind !== kind || !Number.isSafeInteger(report.pageCount) || report.pageCount < 1 || report.pageCount > 1000 ||
+      !report.structure || typeof report.structure !== 'object' || !Array.isArray(report.errors) ||
+      !Array.isArray(report.renderedPages) || !report.renderedPages.includes(1) || !report.renderedPages.includes(report.pageCount)) {
+    throw new Error(`Expected a ${kind.toUpperCase()} verification report. Check the file extension and document service version.`);
+  }
+  return report;
+}
+
 export function createDocuments(socket: string, ctx: Context) {
   async function run(file: ChatFile, read: ReadFile, options: Options, signal: AbortSignal, stream?: StreamFile) {
     const isPdf = /\.pdf$/i.test(file.name);
     if (options.action === 'media' && file.bytes > maxPdf) {
       throw new HttpError(413, 'Media reads accept up to 64 MiB. Use run_container and ffmpeg to extract a smaller sample.');
     }
-    if (options.action !== 'media' && file.bytes > (isPdf ? maxPdf : maxOffice)) {
-      throw new Error(`Document processing accepts ${isPdf ? 'PDF files of at most 64 MiB' : 'Office files of at most 32 MiB'}.`);
-    }
+    if (options.action !== 'media') checkSize(file.bytes, isPdf);
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(58_000)]);
     const limit = options.action === 'preview' ? maxOffice : 12 * 1024 * 1024;
     const headers: Record<string, string> = { 'x-document-options': Buffer.from(JSON.stringify(options)).toString('base64url') };

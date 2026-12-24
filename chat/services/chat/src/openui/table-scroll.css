@@ -1,0 +1,28 @@
+/* Local, layout-reserved row under an overflowing OpenUI table; it is empty until the table
+   is scrolled away from its first column. The frame adds no overlay and no page-level fixed layer. */
+.ac-openui-table-frame { min-width: 0; max-width: 100%; }
+/* Reserve short header labels inside the local scroller instead of stacking CJK
+   characters in columns sized only by a short numeric value. Long labels still wrap. */
+.ac-openui-table-frame .openui-table-head-content { width: max-content; max-width: 12em; }
+.ac-openui-table-return-row { display: flex; align-items: center; min-height: 28px; }
+.ac-openui-table-return {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  box-sizing: border-box;
+  height: 26px;
+  margin: 0;
+  padding: 0 10px 0 8px;
+  border: 1px solid var(--agent-border, rgb(0 0 0 / 15%));
+  border-radius: 999px;
+  background: var(--agent-raised, #fff);
+  color: var(--agent-text, #0d0d0d);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.ac-openui-table-return:hover { background: var(--agent-hover, #ebebeb); }
+.ac-openui-table-return:focus-visible { outline: 2px solid var(--agent-focus, #0d0d0d); outline-offset: 2px; }
+.ac-openui-table-return svg { width: 14px; height: 14px; pointer-events: none; }

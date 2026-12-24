@@ -47,5 +47,45 @@ test('Python transfers only aliases and declared basenames; revision metadata st
   const ambient = await pythonStep(socket, { code: 'generate', inputs: [], outputs: [declaration], validateOutput() {}, exportFile: save }, signal);
   assert.deepEqual(ambient.artifacts, result.artifacts);
   await assert.rejects(tool.execute({ ...args, code: 'extra' }, exec), /Unexpected Python output/);
+  await assert.rejects(tool.execute({ ...args, outputs: [{ name: 'out.txt', title: 'data.json' }] }, exec), /Invalid JSON/);
   assert.equal(count, 2);
+});
+
+test('Python checks the batch including PDF page limits before exporting even the first file', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'py-'));
+  const socket = join(home, 'py.sock');
+  const previous = process.env.CHAT_DOCUMENT_SOCKET;
+  process.env.CHAT_DOCUMENT_SOCKET = socket;
+  let exports = 0;
+  let inspected;
+  let alternate = false;
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    if (req.url === '/document') {
+      inspected = Buffer.concat(chunks);
+      if (alternate) return res.end(JSON.stringify({ kind: 'docx', pageCount: 1,
+        structure: { fontProbe: { pageCount: 2 } }, renderedPages: [1], errors: [] }));
+      return res.end(JSON.stringify({ kind: 'pdf', pageCount: 1, structure: { firstPagePoints: [612, 792] },
+        renderedPages: [1], errors: [] }));
+    }
+    res.end(JSON.stringify({ ok: true, stdout: '', stderr: '', files: [
+      { name: 'a.txt', data: 'YQ==' }, { name: alternate ? 'b.docx' : 'b.pdf', data: 'Yg==' },
+    ] }));
+  });
+  t.after(async () => {
+    if (previous === undefined) delete process.env.CHAT_DOCUMENT_SOCKET;
+    else process.env.CHAT_DOCUMENT_SOCKET = previous;
+    server.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  await once(server.listen(socket), 'listening');
+  const tool = pythonTool(socket, { validateOutput() {}, async export() { exports++; } });
+  const args = { code: 'generate', outputs: [{ name: 'a.txt' }, { name: 'b.pdf', min_pages: 2 }] };
+  await assert.rejects(tool.execute(args, { signal: AbortSignal.timeout(5000) }), /Rendered page count: 1; expected 2–1000/);
+  assert.deepEqual(inspected, Buffer.from('b'));
+  alternate = true;
+  const outputs = [args.outputs[0], { name: 'b.docx', max_pages: 1 }];
+  await assert.rejects(tool.execute({ ...args, outputs }, { signal: AbortSignal.timeout(5000) }), /Font substitution produced 2 pages/);
+  assert.equal(exports, 0);
 });

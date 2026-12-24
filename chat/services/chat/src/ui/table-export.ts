@@ -10,8 +10,12 @@ function spreadsheetText(cell: TableCell) {
   return formula ? "'" + value : value;
 }
 
+export function csvRow(row: TableCell[]) {
+  return row.map(value => '"' + spreadsheetText(value).replaceAll('"', '""') + '"').join(',');
+}
+
 export function tableCsv(rows: TableCell[][]) {
-  return '\uFEFF' + rows.map(row => row.map(value => '"' + spreadsheetText(value).replaceAll('"', '""') + '"').join(',')).join('\r\n') + '\r\n';
+  return '\uFEFF' + rows.map(csvRow).join('\r\n') + '\r\n';
 }
 
 function xmlText(value: string) {

@@ -50,6 +50,13 @@ const markdown = new Marked({
   renderer: {
     html: () => '',
     code: token => `<pre><code>${formatCode(token).html}</code></pre>`,
+    link(token) {
+      // A sandbox path names a file inside the execution sandbox, not a browser-fetchable attachment.
+      // Keep the readable label; the basename can differ from delivered cards and several revisions
+      // can share a display name, so do not guess a card destination either.
+      if (/^sandbox:/i.test(token.href)) return this.parser.parseInline(token.tokens);
+      return false;
+    },
   },
 });
 

@@ -1,5 +1,6 @@
-import { artifactItems, outputDeclarations, outputItems, reference, type Output, type PublishedFile } from './execution-files.mjs';
+import { artifactItems, checkOutput, outputDeclarations, outputItems, reference, type Output, type PublishedFile } from './execution-files.mjs';
 import { request } from 'node:http';
+import { Readable } from 'node:stream';
 import { DELIVERY_PREFIX, fileIdPattern } from './files.mjs';
 import { displayTableFilename, isDisplayTables, maxDisplayTableBytes, type DisplayTable } from './display-table.mjs';
 import { defineTool } from '@deepseek-ai/dsh-tools';
@@ -67,7 +68,7 @@ export function run(socketPath: string, input: { code: string; inputs: TransferF
 
 export function pythonTool(socketPath: string, files?: {
   input(sessionId: string, ids: string[]): Promise<TransferFile[]>;
-  validateOutput(output: Output): void;
+  validateOutput(output: Output): string | void;
   export(output: Output, data: Buffer, signal: AbortSignal, sessionId?: string): Promise<PublishedFile>;
 }, publishTables?: (tables: DisplayTable[]) => string) {
   return defineTool({
@@ -91,7 +92,7 @@ export function pythonTool(socketPath: string, files?: {
         throw new Error('Enter Python source up to 32 KiB without null bytes.');
       }
       if (inputs.length > 6 || outputs.length > 6) throw new Error('Select up to six input and six output files.');
-      const declared = outputDeclarations(outputs);
+      const declared = outputDeclarations(outputs, { pageLimits: true });
       const ids = inputs.map(item => item.revision_id);
       if (ids.some(id => !fileIdPattern.test(id)) || (ids.length && (!files || !agent))) throw new Error('Choose valid file revision IDs.');
       const transferred = ids.length && files && agent ? await files.input(agent.id, ids) : [];
@@ -100,13 +101,23 @@ export function pythonTool(socketPath: string, files?: {
       const output = [result.stdout, result.stderr && 'stderr:\n' + result.stderr].filter(Boolean).join('\n')
         .replaceAll(DELIVERY_PREFIX, 'Python output — ' + DELIVERY_PREFIX);
       if (!result.ok) throw new Error([result.reason, output].filter(Boolean).join('\n'));
-      if (files) declared.forEach(files.validateOutput);
+      if ((result.files?.length ?? 0) !== declared.length) throw new Error('Missing declared output. No files published.');
+      const pending = [];
+      for (const item of result.files ?? []) {
+        if (!files) throw new Error('Chat file storage is unavailable.');
+        const declaration = declared.find(entry => entry.name === item.name)!;
+        const title = files.validateOutput(declaration) ?? declaration.title ?? item.name;
+        const data = Buffer.from(item.data, 'base64');
+        const check = await checkOutput(declaration, title, data.length, async () => Readable.from([data]),
+          signal, process.env.CHAT_DOCUMENT_SOCKET);
+        pending.push({ declaration, data, check });
+      }
       const artifacts = [];
       const deliveries = [];
-      for (const file of result.files ?? []) {
+      for (const { declaration, data, check } of pending) {
         signal.throwIfAborted();
-        if (!files) throw new Error('Chat file storage is unavailable.');
-        const saved = await files.export(declared.find(item => item.name === file.name)!, Buffer.from(file.data, 'base64'), signal, agent?.id);
+        const saved = await files!.export(declaration, data, signal, agent?.id);
+        deliveries.push(check);
         artifacts.push(reference(saved));
         deliveries.push('Delivered ' + saved.name + ' (revision ' + saved.id + ').');
       }

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -17,7 +18,7 @@ const originalGeneration = 'd34a115a-1d9b-4c43-8eea-65188c684efc';
 const newGeneration = '4d05b617-3ee8-45e0-8c64-8e8bce5200c3';
 
 async function harness(t, options = {}) {
-  const directory = await mkdtemp('/tmp/chat-native-');
+  const directory = await mkdtemp(join(tmpdir(), 'chat-native-'));
   const socket = join(directory, 'test.sock');
   const applied = { scopes: new Map(), operations: new Map(), requests: [], ran: 0, uploads: 0,
     deliveries: 0, authorized: true, renewals: 0, deliveryRenewals: 0 };
@@ -30,6 +31,11 @@ async function harness(t, options = {}) {
     };
     const run = async () => {
       applied.requests.push([req.method, req.url]);
+      if (req.url === '/document' && options.document) {
+        const payload = JSON.parse(Buffer.from(req.headers['x-document-options'], 'base64url'));
+        applied.check = { payload, data: await body() };
+        return json(options.document);
+      }
       if (req.url === '/readyz') return json({ ready: true, protocol: 1, backend: 'container',
         ...(options.turnWorkspace && { workspaceLifetime: 'turn' }) });
       if (req.url === '/v1/prepare') {
@@ -100,7 +106,7 @@ async function harness(t, options = {}) {
           if (options.blockRun) await new Promise(resolve => { applied.waiting = resolve; options.blockRun(); });
           return json({ generation: operation.generation, status: options.status ?? 'exited',
             exitCode: typeof options.exitCode === 'function' ? options.exitCode(applied) : options.exitCode ?? 0,
-            stdout: 'Task stdout', stderr: '',
+            stdout: options.stdout ?? 'Task stdout', stderr: '',
             outputs: options.declaredOutputs?.(applied, operation) ?? operation.request.outputs.map(item => ({
               ...item, bytes: outcome.length, sha256: options.outputSha256 ?? outcomeSha256,
             })) });
@@ -129,7 +135,8 @@ async function harness(t, options = {}) {
   function execution() {
     const native = createNativeExecution({
       directory: join(directory, 'data'),
-      env: { CHAT_EXEC_BACKEND: 'container', CHAT_EXEC_SOCKET: socket },
+      env: { CHAT_EXEC_BACKEND: 'container', CHAT_EXEC_SOCKET: socket, CHAT_DOCUMENT_SOCKET: options.document && socket },
+      outputTitle: options.outputTitle,
       leaseRenewMs: options.leaseRenewMs,
       liveSession: () => true,
       authorize: async (_session, id) => applied.authorized && id === revision ? {
@@ -168,12 +175,91 @@ async function harness(t, options = {}) {
   function run(native, args = {}, session = 'first-session', callId = 'test-call', signal = AbortSignal.timeout(5000)) {
     return native.tool.execute({ command: 'echo ok', ...args }, { agent: { id: session }, callId, signal });
   }
-  return { ...applied, applied, execution, run };
+  return { ...applied, applied, execution, run, published };
 }
+
+test('rendered page constraints gate the whole batch before publication and allow a corrected retry', async t => {
+  const document = { kind: 'docx', pageCount: 2, renderedPages: [1, 2], structure: { paragraphs: 9 }, errors: [] };
+  const { execution, run, published, applied } = await harness(t, { document });
+  const native = execution();
+  const args = { outputs: [{ name: 'notes.txt' }, { name: 'report.bin', title: '报告.DOCX', min_pages: 1, max_pages: 1 }] };
+  await assert.rejects(run(native, args), /Rendered page count: 2; expected 1–1.*No files published/);
+  assert.deepEqual(applied.check, { payload: { action: 'verify' }, data: outcome });
+  assert.equal(published.size, 0);
+  document.pageCount = 1;
+  document.renderedPages = [1];
+  const result = await run(native, args, 'first-session', 'revised');
+  assert.equal(published.size, 2);
+  assert.match(result.text, /Document check report.bin: .*"pageCount":1.*"paragraphs":9/);
+  assert.equal(result.artifacts[1].title, '报告.DOCX');
+});
+
+test('a revision inherits its document check; spreadsheet errors and non-verification replies fail closed', async t => {
+  const document = { kind: 'xlsx', pageCount: 1, renderedPages: [1], structure: { sheetCount: 2 }, errors: ['Cell error at Sheet1!A2'] };
+  const { execution, run, published } = await harness(t, { document, outputTitle: () => '表.xlsx' });
+  const native = execution();
+  const args = { outputs: [{ name: 'result.bin', base_revision_id: revision }] };
+  await assert.rejects(run(native, args), /Cell error at Sheet1!A2/);
+  delete document.renderedPages;
+  document.errors = [];
+  await assert.rejects(run(native, args, 'first-session', 'old-service'), /Expected a XLSX verification report/);
+  assert.equal(published.size, 0);
+});
+
+test('malformed limits fail before execution and non-document checks need no document service', async t => {
+  const { applied, execution, run, published } = await harness(t);
+  const native = execution();
+  const output = (id, declaration) => run(native, { outputs: [declaration] }, 'first-session', id);
+  await assert.rejects(output('bad-range', { name: 'report.pdf', min_pages: 2, max_pages: 1 }), /ordered page limits/);
+  await assert.rejects(output('fraction', { name: 'report.pdf', max_pages: 1.5 }), /max_pages.*integer/);
+  assert.equal(applied.ran, 0);
+  await assert.rejects(output('no-service', { name: 'report.pdf' }), /verification is unavailable/);
+  await assert.rejects(output('bad-json', { name: 'report.json' }), /Invalid JSON/);
+  assert.equal(published.size, 0);
+  await output('ordinary', { name: 'video.mp4' });
+  assert.equal(published.size, 1);
+});
+
+test('a missing or empty output is not reported as a successful delivery', async t => {
+  const { execution, run, published } = await harness(t, { declaredOutputs: state => state.ran === 1 ? [] :
+    [{ name: 'empty.txt', bytes: 0, sha256: createHash('sha256').digest('hex') }] });
+  const native = execution();
+  const args = { outputs: [{ name: 'empty.txt' }] };
+  await assert.rejects(run(native, args), /Missing declared output/);
+  await assert.rejects(run(native, args, 'first-session', 'empty'), /Empty file/);
+  assert.equal(published.size, 0);
+});
+
+test('only distinct silent unknown operations suspend native execution until the next turn', async t => {
+  const options = { status: 'unknown', exitCode: () => null, stdout: '' };
+  const { applied, execution, run } = await harness(t, options);
+  const native = execution();
+  const call = id => run(native, {}, 'one', id);
+  await assert.rejects(call('a'), /unconfirmed/);
+  await assert.rejects(call('a'), /unconfirmed/);
+  assert.equal(native.suspended('one'), false);
+  options.status = 'exited'; options.exitCode = () => 1;
+  await assert.rejects(call('b'), /exit code 1/);
+  options.status = 'unknown'; options.exitCode = () => null;
+  await assert.rejects(call('c'), /unconfirmed/);
+  assert.equal(native.suspended('one'), false);
+  await assert.rejects(call('d'), /paused for this turn/);
+  assert.equal(native.suspended('one'), true);
+  const count = applied.ran;
+  await assert.rejects(call('e'), /paused for this turn/);
+  assert.equal(applied.ran, count);
+  options.status = 'exited'; options.exitCode = () => 0;
+  await run(native, {}, 'other', 'f');
+  await native.finishTurn('one');
+  await call('g');
+  assert.equal(applied.ran, count + 2);
+});
 
 test('native tool stages only an authorized revision, replays delivery after restart and isolates a new branch', async t => {
   const { applied, execution, run } = await harness(t);
   let native = execution();
+  assert.match(native.tool.description, /\/out starts empty on every call/);
+  assert.match(native.tool.description, /drafts and verification files in \/work/);
   await assert.rejects(() => run(native, { backend: 'vmm' }));
   await assert.rejects(() => run(native, { inputs: [{ revision_id: '00000000-0000-4000-8000-000000000000', alias: 'source.bin' }] }),
     /Choose file revisions/);

@@ -7,6 +7,7 @@ import { historySources, type HistorySource } from './history-sources.mjs';
 import type { InteractionView } from './interactions.mjs';
 import { PYTHON_TOOL } from './sandbox.mjs';
 import { PublishedAnswer } from './published-answer.mjs';
+import { checkAnswer, collectAnswerEvidence, type AnswerCheck } from './answer-checks.mjs';
 import { NATIVE_DELIVERY, NATIVE_TOOL } from './native-execution.mjs';
 import { AMBIENT_REQUEST, DELEGATION_NOTICE } from './delegations.mjs';
 import { ARTIFACT_SAVED, ARTIFACT_UNSAVED } from './artifact-edits.mjs';
@@ -34,6 +35,9 @@ export type ToolActivity =
 const toolDescriptions = new Map<string, [ToolActivity, string]>([
   [QUESTION_TOOL, ['ask', 'Ask a question']],
   [PYTHON_TOOL, ['calculate', 'Run Python']],
+  ['calculate', ['calculate', 'Check arithmetic']],
+  ['convert_time', ['calculate', 'Convert time zone']],
+  ['preview_ui', ['browse', 'Test interactive preview']],
   [NATIVE_TOOL, ['terminal', 'Run in native workspace']],
   [SEARCH_TOOL, ['lookup', 'Search the web']],
   ['web_run', ['lookup', 'Search the web with Codex']],
@@ -284,7 +288,7 @@ type Row = WorkRow | { id: number; role: 'delivery'; fileIds: string[] } | { id:
   | { id: number; role: 'save-error'; title: string; settledFor?: number }
   | { id: number; role: 'scheduled'; task: ScheduleCard }
   | { id: number; role: 'user'; text: string; time: number; fileIds?: string[]; artifacts?: ArtifactCard[]; boundary?: number; canEdit: boolean; steering?: true; chatReferences?: HistorySource[] }
-  | { id: number; role: 'assistant'; text: string; time: number; boundary?: number; continuationOf?: number; publishedParts?: number[]; partial?: true; canRegenerate: boolean; canFork?: true; savedMemory?: string; historySources?: HistorySource[] };
+  | { id: number; role: 'assistant'; text: string; time: number; boundary?: number; continuationOf?: number; publishedParts?: number[]; partial?: true; canRegenerate: boolean; canFork?: true; savedMemory?: string; historySources?: HistorySource[]; checks?: AnswerCheck[] };
 
 interface ProjectionOptions {
   busy: boolean;
@@ -305,6 +309,8 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
   const points = busy ? null : branchPoints(events);
   const rows: Row[] = [];
   const tools = new Map<ToolCallId, ToolRow>();
+  const web = new Map<ToolCallId, string>();
+  const evidence = new Map<string, string | null>();
   const python = new Set<ToolCallId>();
   const native = new Set<ToolCallId>();
   const history = new Set<ToolCallId>();
@@ -354,6 +360,10 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
     const { seq, time, type, data } = event;
     if (type === 'turn/end' || type === 'turn/start' || (type === 'user/message' && data.source.kind === STEER_SOURCE)) flushPartial();
     if (turnStart) published.observe(event);
+    if (type === 'turn/start' || (type === 'user/message' && data.source.kind === STEER_SOURCE)) {
+      web.clear();
+      evidence.clear();
+    }
     if (type === DELEGATION_NOTICE) {
       answerId = undefined;
       rows.push({ id: seq, role: 'assistant', text: data.text, time, canRegenerate: false });
@@ -371,6 +381,10 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
     }
     if (type === 'turn/end') {
       const reason = data.reason.kind;
+      if (reason === 'completed' && turnStart?.answer && !turnStart.answer.partial) {
+        const checks = checkAnswer(turnStart.answer.text, evidence);
+        if (checks.length) turnStart.answer.checks = checks;
+      }
       if ((reason === 'completed' || reason === 'forked') && turnStart?.answer && turnStart.userId) {
         const memory = memoryForMessage?.(turnStart.userId);
         if (memory) turnStart.answer.savedMemory = memory;
@@ -437,6 +451,7 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
       }
     }
     if (type === 'tool/call') {
+      if (data.name === SEARCH_TOOL || data.name === 'web_fetch') web.set(data.callId, data.name);
       if (data.name === PYTHON_TOOL) python.add(data.callId);
       if (data.name === NATIVE_TOOL || data.name === 'imagegen') native.add(data.callId);
       if ([HISTORY_TOOL, 'search_chats', 'read_chat_excerpt', 'search_project'].includes(data.name)) history.add(data.callId);
@@ -458,6 +473,10 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
       const row = tools.get(data.message.source.callId);
       if (!row) continue;
       row.status = data.message.isError ? 'failed' : 'completed';
+      const sourceTool = web.get(data.message.source.callId);
+      if (sourceTool && !data.message.isError && turnStart) {
+        collectAnswerEvidence(evidence, sourceTool, data.meta, () => textOf(data.message));
+      }
       if (!data.message.isError && turnStart && history.has(data.message.source.callId)) {
         const sources = historySources(data.meta);
         for (const source of sources) (turnStart.sources ??= new Map()).set(source.id, source);

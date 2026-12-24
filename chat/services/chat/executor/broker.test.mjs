@@ -243,6 +243,7 @@ test('VMM mTLS forwards only bounded document operations to the isolated parser 
   assert.equal(hits[0].headers['x-secret'], undefined);
   assert.deepEqual(hits[0].data, file);
   assert.deepEqual((await invoke(file, { 'x-document-options': options('media') })).body, { items: [] });
+  assert.deepEqual((await invoke(file, { 'x-document-options': options('verify') })).body, { items: [] });
   response = 'conflict';
   assert.equal((await invoke(Buffer.alloc(0), { ...headers, 'x-document-reuse': '1' })).status, 409);
   response = 'oversize';

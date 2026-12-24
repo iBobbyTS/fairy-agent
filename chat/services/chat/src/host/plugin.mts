@@ -24,6 +24,9 @@ import { buildForkSeed, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-ses
 import type {} from '@deepseek-ai/dsh-session-query';
 import type {} from '@deepseek-ai/dsh-system-prompt';
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools';
+import { convertTimeTool } from './convert-time.mjs';
+import { calculateTool } from './calculate.mjs';
+import { previewTool } from './preview.mjs';
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import type { AskUserQuestionAnswer } from '@deepseek-ai/dsh-user-questions';
 import { loadPersonalization, personalizationPrompt, type Personalization } from './personalization.mjs';
@@ -135,6 +138,12 @@ function busy(state: BranchState) {
 
 function dispatchable(state: BranchState) {
   if (busy(state)) throw new HttpError(409, 'A turn is already running.');
+}
+
+// The generic harness runtime context is disabled in Chat. Supply an explicit
+// UTC day, not the host timezone or a date inferred from retrieved documents.
+export function chatDateContext(now = new Date()) {
+  return `Current UTC date: ${now.toISOString().slice(0, 10)}. Resolve relative dates in the requested location; a source publication date is not today.`;
 }
 
 function inputText(text: unknown, allowEmpty = false) {
@@ -446,6 +455,7 @@ export function apply(ctx: Context) {
   }
   const nativeExecution = process.env.CHAT_EXEC_ENABLED === '1' ? createNativeExecution({
     directory: join(home, 'chat-native-execution'),
+    outputTitle: output => publisher.outputTitle(output),
     liveSession: session => Boolean(threadForSession(SessionId(session))),
     async authorize(session, id) {
       if (!threadForSession(SessionId(session))) return;
@@ -469,7 +479,7 @@ export function apply(ctx: Context) {
         if (files.available(delivery.id)) {
           const existing = files.info(delivery.id);
           const base = delivery.declaration.base_revision_id;
-          const expected = delivery.declaration.title ?? (base ? files.info(base).name : delivery.name);
+          const expected = publisher.outputTitle(delivery.declaration);
           if (resourceCatalog.lookup(existing.id)?.parentRevisionId !== (base ?? null) ||
               existing.name !== expected || existing.bytes !== delivery.bytes ||
               files.original(delivery.id).attachmentId !== 'sha256:' + delivery.sha256) {
@@ -501,7 +511,15 @@ export function apply(ctx: Context) {
   }) : undefined;
   if (nativeExecution) ctx.effect(() => () => nativeExecution.close());
   ctx.tools.register(publishAnswerPart);
-  const allowedTools = [QUESTION_TOOL, PUBLISH_PART, ...providerTools];
+  ctx.tools.register(convertTimeTool);
+  ctx.tools.register(calculateTool);
+  const allowedTools = [QUESTION_TOOL, PUBLISH_PART, convertTimeTool.name, calculateTool.name, ...providerTools];
+  const previewSocket = process.env.CHAT_PREVIEW_SOCKET;
+  if (previewSocket) {
+    const preview = previewTool(previewSocket);
+    ctx.tools.register(preview);
+    allowedTools.push(preview.name);
+  }
   if (nativeExecution) allowedTools.push(NATIVE_TOOL);
   const documentSocket = process.env.CHAT_DOCUMENT_SOCKET;
   const documents = documentSocket && createDocuments(documentSocket, ctx);
@@ -633,6 +651,9 @@ export function apply(ctx: Context) {
     ctx.tools.register(tool);
   }
   ctx.systemPrompt.context({
+    name: 'chat-date', order: 87, interpolate: false, required: true, text: () => chatDateContext(),
+  });
+  ctx.systemPrompt.context({
     name: 'chat-project-sources', order: 88, interpolate: false,
     text: ({ agent }) => agent && projectSources.available(agent.id)
       ? 'This chat has shared project sources. Use artifact_search to locate relevant files for requests about the project: it searches this project by default, and scope all also searches the files of other projects. Read a file with artifact_read and its id.'
@@ -757,7 +778,7 @@ export function apply(ctx: Context) {
     if (attachmentRemoved()) return { kind: 'reject' };
     if (!nativeExecution || decision.kind !== 'enter' || signal.aborted) return decision;
     const [ready, notice] = await Promise.all([nativeExecution.ready(signal), nativeExecution.observe(agent.id, signal)]);
-    state.nativeReady = ready;
+    state.nativeReady = ready && !nativeExecution.suspended(agent.id);
     if (!notice || signal.aborted) return decision;
     using cut = await ctx.sessionQuery.observeSession(agent.id, { projectionMode: 'none' });
     if (cut.events.some(event => event.type === 'user/message' && event.data.source.kind === NATIVE_CONTEXT &&
@@ -851,7 +872,9 @@ export function apply(ctx: Context) {
     });
     agentCtx.systemPrompt.section({
       name: 'chat-intelligent-ui', order: 85, interpolate: false,
-      text: ({ agent }) => preferences(agent?.id).visualization === 'Simple' ? '' : openUiPrompt,
+      text: ({ agent }) => preferences(agent?.id).visualization === 'Simple' ? '' : openUiPrompt + (previewSocket
+        ? '\nBefore delivering an interactive widget, unless tools are forbidden, use preview_ui on its complete program. Check the sampled outputs against the requested behavior, including invalid ranges and zero denominators. Fix problems and preview the revision. Return the exact checked program inside the openui-v1 fence. If preview fails, do not claim it was verified.'
+        : ''),
     });
     agentCtx.systemPrompt.section({
       name: 'chat-scheduled-run', order: 87, interpolate: false,
@@ -1025,7 +1048,10 @@ export function apply(ctx: Context) {
     const state = states.get(session.id);
     if (!state) return;
     // A connector may have reloaded account permissions while executing this step.
-    if (event.type === 'step/end') turnTools.set(state.agent, state);
+    if (event.type === 'step/end') {
+      if (nativeExecution?.suspended(state.agent.id)) state.nativeReady = false;
+      turnTools.set(state.agent, state);
+    }
     if (state.captureMemory) {
       try { state.captureMemory(event); } catch { console.warn('[agent-chat] Could not journal this memory event.'); }
     }

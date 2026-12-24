@@ -186,6 +186,34 @@ test('Row align=end bottom-aligns labeled controls with unlabeled Button and Seg
     await slider.press('ArrowRight');
     await page.waitForFunction(() => document.querySelector('.openui-intelligent-card').style.gap === '4px');
     assert.equal(await card.evaluate(node => getComputedStyle(node).gap), '4px');
+
+    await page.evaluate(program => window.__view.render({ program, streaming: false, dark: false }), [
+      'root = Row([field, sort, direction], 3, "end")',
+      '$keyword = ""',
+      'field = Input($keyword, "Find", "text")',
+      'sort = SegmentedControl("n", [{value:"n", label:"Name"}, {value:"t", label:"Total"}, {value:"p", label:"Price"}])',
+      'direction = SegmentedControl("u", [{value:"u", label:"Up"}, {value:"d", label:"Down"}])',
+    ].join('\n'));
+    await page.getByRole('radio', { name: 'Down' }).waitFor();
+    const groups = await page.getByRole('radiogroup').evaluateAll(nodes => nodes.map(node => ({
+      clipped: node.scrollWidth > node.clientWidth + 1,
+      outside: node.getBoundingClientRect().right > node.parentElement.getBoundingClientRect().right + 1,
+    })));
+    assert.equal(groups.length, 2);
+    assert.ok(groups.every(group => !group.clipped && !group.outside), viewport + ': choices remain visible without sideways scrolling');
+    await page.evaluate(program => window.__view.render({ program, streaming: false, dark: false }), [
+      'root = Card([item], "outline", 2, 3)',
+      'item = Row([label, category, price, action], 2, "center")',
+      'label = Box([Text("Annual service contract", "sm", "ink", "medium", false, false, false, 1)], "row", 0, 0, null, null, null, null, null, 1)',
+      'category = Box([Badge("Team", "info")], "row", 0, 0, null, null, null, 80)',
+      'price = Box([Text("USD 3,600", "sm", "ink", "medium", false, false, true)], "row", 0, 0, null, null, null, 56)',
+      'action = Box([Text("Edit")], "row", 0, 0, null, null, null, 96)',
+    ].join('\n'));
+    const amount = page.getByText('USD 3,600', { exact: true });
+    await amount.waitFor({timeout:5000});
+    assert.ok(await amount.evaluate(el => el.clientHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1 && el.scrollWidth <= el.parentElement.clientWidth + 1), 'amount stays on one line');
+    assert.ok(await page.getByText('Annual service contract').evaluate(el => el.scrollHeight <= el.clientHeight + 1), 'name not clipped');
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no page overflow');
     assert.deepEqual(errors, [], viewport + ': no layout errors');
     await page.close();
   }

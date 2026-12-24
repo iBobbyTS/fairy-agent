@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.11.0
 # The compiled JavaScript and browser assets are portable across image targets.
-FROM --platform=$BUILDPLATFORM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS build
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS build-ui
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY services/chat/package.json ./services/chat/
@@ -15,7 +15,10 @@ COPY services/chat/scripts/build.mjs ./services/chat/scripts/
 COPY services/chat/src ./services/chat/src
 COPY services/chat/runtime ./services/chat/runtime
 COPY services/chat/executor/broker-target.d.mts services/chat/executor/client.d.mts ./services/chat/executor/
-RUN npm run build --workspace agent-chat
+RUN npm run build:ui --workspace agent-chat
+
+FROM build-ui AS build
+RUN npm run build:host --workspace agent-chat
 
 FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS dsh-base
 WORKDIR /opt/fairy/dsh
@@ -101,5 +104,17 @@ COPY services/chat/executor/broker-target.mjs services/chat/executor/client.mjs 
 RUN install -d -m 0700 -o node -g node /run/chat-documents
 USER node
 CMD ["node", "/app/runtime/documents-relay.mjs"]
+
+FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS preview-base
+RUN apt-get update && apt-get install -y --no-install-recommends chromium-headless-shell fonts-noto-cjk && rm -rf /var/lib/apt/lists/* && install -d -m 0700 -o node -g node /run/chat-preview
+
+FROM preview-base AS preview
+WORKDIR /app
+COPY --from=build-ui /app/node_modules/playwright-core ./node_modules/playwright-core
+COPY --from=build-ui /app/services/chat/dist/openui ./openui
+COPY --chmod=0444 services/chat/runtime/preview.mjs ./
+USER node
+ENV HOME=/tmp
+CMD ["node", "/app/preview.mjs"]
 
 FROM runtime AS chat

@@ -48,7 +48,7 @@ export async function relayDocument(path, req, res) {
   if (typeof options !== 'string' || !/^[A-Za-z0-9_-]{1,3000}$/.test(options)) throw failure(400, 'invalid_document_options');
   let action;
   try { action = JSON.parse(Buffer.from(options, 'base64url').toString('utf8')).action; } catch { /* rejected below */ }
-  if (!['index', 'preview', 'read', 'image', 'region', 'media'].includes(action)) throw failure(400, 'invalid_document_options');
+  if (!['index', 'preview', 'read', 'image', 'region', 'media', 'verify'].includes(action)) throw failure(400, 'invalid_document_options');
   const headers = { 'content-length': rawLength, 'x-document-options': options };
   const source = req.headers['x-document-source'];
   if (source !== undefined) {

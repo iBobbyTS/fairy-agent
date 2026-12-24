@@ -7,6 +7,7 @@ const markers = ['PARENT_K67R', 'OLD_Z46X', 'SUFFIX_J62S', 'EDIT_Q54V',
   'MEMORY_QUERY_B17V'];
 const retrieved = 'MEMORY_FACT_W62L';
 const allowedTools = new Set([
+  'convert_time',
   'ask_user_question', 'read', 'run_python', 'search_memory', 'search_chat_history', 'update_memory', 'web_search', 'web_fetch', 'list_project_sources',
   'list_scheduled_tasks', 'view_scheduled_task', 'propose_scheduled_task', 'edit_scheduled_task', 'delete_scheduled_task',
   'search_chats', 'read_chat_excerpt', 'search_project', 'read_document', 'git_inspect', 'github_research', 'http_request',
