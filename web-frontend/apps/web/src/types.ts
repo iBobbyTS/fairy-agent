@@ -2,6 +2,7 @@ export interface DeviceSummary {
   id: string;
   label: string;
   ui: string | null;
+  directOrigin?: string;
   state: string;
   restartStatus?: string | null;
   status?: number;
@@ -10,6 +11,7 @@ export interface DeviceSummary {
 }
 
 export interface Device extends DeviceSummary {
+  route?: 'direct' | 'cloud';
   runningTasks?: number | null;
   lastCompletedAt?: number | null;
   activityError?: boolean;

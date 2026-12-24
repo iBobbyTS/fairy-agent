@@ -1,0 +1,127 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {generateKeyPairSync} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
+import {once} from 'node:events';
+import http from 'node:http';
+import https from 'node:https';
+import worker from '../services/gateway/src/index.ts';
+import {ticketVerifier} from '../services/gateway/src/direct.ts';
+import {directServer} from '../services/gateway/direct-server.mjs';
+
+const portal = 'https://fairy.example.test';
+const direct = 'https://pc1.direct.example.test';
+const keys = generateKeyPairSync('ec',{namedCurve:'prime256v1'});
+const publicKey = keys.publicKey.export({format:'jwk'});
+const ctx = {access:{aud:'fairy',getIdentity:async()=>({user_uuid:'operator'})}};
+let tunnel = 0;
+const env = {
+  APP_HOST:'fairy.example.test', DSH_DEVICE_HOST:'code.example.test', DSH_FORWARD_HOST:'forward.example.test',
+  PC1:{fetch(){tunnel++; throw Error('unexpected VPC request');}}, BRIDGE_KEY_PC1:'private-bridge',
+  FAIRY_DIRECT_ORIGINS:JSON.stringify({'code:pc1':direct}), FAIRY_DIRECT_ACCESS_AUD:'fairy',
+  FAIRY_DIRECT_SIGNING_JWK:JSON.stringify(keys.privateKey.export({format:'jwk'})),
+};
+function sign(nonce,context=ctx,target='code:pc1',origin=portal) {
+  return worker.fetch(new Request(portal+'/api/direct/ticket',{method:'POST',
+    headers:{origin,'content-type':'application/json'},body:JSON.stringify({target,nonce}),
+  }),env,context);
+}
+
+test('Portal bootstrap does not probe VPC; only the configured Access application may authorize a listed target',async()=>{
+  const page = await worker.fetch(new Request(portal),env,ctx);
+  const html = await page.text();
+  assert.ok(html.includes(direct) && !html.includes('private-bridge') && !html.includes(JSON.parse(env.FAIRY_DIRECT_SIGNING_JWK).d));
+  const policy = page.headers.get('content-security-policy');
+  for (const directive of ['connect-src','frame-src']) assert.ok(policy.split(';').find(item=>item.trim().startsWith(directive)).includes(direct));
+  const nonce = 'x'.repeat(43);
+  assert.equal((await sign(nonce,{})).status,403);
+  assert.equal((await sign(nonce,{access:{...ctx.access,aud:'wrong'}})).status,403);
+  assert.equal((await sign(nonce,{access:{...ctx.access,getIdentity:async()=>undefined}})).status,403);
+  assert.equal((await sign(nonce,ctx,'code:mac1')).status,403);
+  assert.equal((await sign(nonce,ctx,'code:pc1',direct)).status,403);
+  await worker.fetch(new Request(portal),{...env,FAIRY_DIRECT_ORIGINS:undefined},ctx);
+  assert.equal(tunnel,0);
+});
+
+test('tickets are origin-, target-, nonce- and time-bound and consumed exactly once',async t=>{
+  let now = Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const verifier = await ticketVerifier(publicKey,portal,direct,'code:pc1');
+  const nonce = verifier.challenge();
+  const {ticket} = await (await sign(nonce)).json();
+  for (const args of [[portal,direct,'code:mac1'],[direct,portal,'code:pc1'],[portal,direct,'code:pc1']]) {
+    const other = await ticketVerifier(publicKey,...args);
+    assert.equal(await other.redeem(ticket),undefined);
+  }
+  assert.equal(await verifier.redeem('A'+ticket.slice(1)),undefined);
+  assert.deepEqual((await Promise.all([verifier.redeem(ticket),verifier.redeem(ticket)])).sort(),['operator',undefined]);
+  const expired = await (await sign(verifier.challenge())).json();
+  now += 30_001;
+  assert.equal(await verifier.redeem(expired.ticket),undefined);
+});
+
+test('verified HTTPS listener isolates the Portal controls, Code, WebSocket and Bridge key',async t=>{
+  const host = new URL(direct).host;
+  const pem = execFileSync('openssl',['req','-config','-','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1',
+    '-nodes','-subj','/CN='+host,'-days','1','-addext','subjectAltName=DNS:'+host,'-keyout','-','-out','-'],
+    {encoding:'utf8',input:'[req]\ndistinguished_name=dn\n[dn]\n',stdio:'pipe'});
+  const cert = pem.slice(pem.indexOf('-----BEGIN CERTIFICATE'));
+  const seen = [];
+  const bridge = http.createServer((req,res)=>{
+    seen.push({url:req.url,headers:req.headers});
+    if (req.url === '/bridge/status') return res.end(JSON.stringify({ok:true,profile:'desktop',state:'ready'}));
+    res.writeHead(200,{'content-type':'text/html','set-cookie':'host-secret=hidden','x-frame-options':'deny'});
+    res.end('<html><head></head><body>Code</body></html>');
+  });
+  async function run(server) {
+    server.listen(0,'127.0.0.1'); await once(server,'listening');
+    t.after(()=>{server.close();server.closeAllConnections();});
+    return server.address().port;
+  }
+  const port = await run(await directServer({id:'pc1',origin:direct,portal,bridgeKey:'private-bridge',
+    publicKey,port:await run(bridge),tls:{cert,key:pem}}));
+  function call(path,headers={},body) {
+    return new Promise((resolve,reject)=>{
+      const req = https.request({hostname:'127.0.0.1',servername:host,port,path,ca:cert,method:body?'POST':'GET',
+        headers:{host,origin:portal,...headers,...(body && {'content-type':'application/json'})}},res=>{
+        let text='';res.on('data',chunk=>{text+=chunk;});
+        res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,text}));
+      });
+      req.on('error',reject);req.end(body && JSON.stringify(body));
+    });
+  }
+  const path='/devices/pc1/';
+  const upgrade={connection:'Upgrade',upgrade:'websocket',origin:direct};
+  assert.equal((await call(path,{origin:direct})).status,401);
+  assert.equal((await call(path,upgrade)).status,403);
+  assert.equal((await call('/direct/challenge',{origin:direct})).status,403);
+  assert.equal((await call('/direct/challenge',{host:'other.example.test'})).status,403);
+  const {nonce} = JSON.parse((await call('/direct/challenge')).text);
+  const ticket = await (await sign(nonce)).json();
+  const exchange = await call('/direct/session',{},ticket);
+  assert.equal(exchange.status,200);
+  assert.equal(exchange.headers['access-control-allow-origin'],portal);
+  const [set] = exchange.headers['set-cookie'];
+  assert.match(set,/^__Host-.*Path=\/; HttpOnly; SameSite=Strict;.*; Secure$/);
+  const cookie = set.split(';')[0];
+  assert.equal((await call('/direct/session',{},ticket)).status,403);
+  assert.equal((await call(path,{cookie})).status,403);
+  assert.equal((await call(path,{...upgrade,cookie,origin:portal})).status,403);
+  assert.equal((await call(path+'bridge/start',{...upgrade,cookie})).status,403);
+  assert.equal((await call(path+'bridge/status',{cookie,origin:direct})).status,404);
+  assert.equal((await call('/api/devices/mac1/status',{cookie})).status,404);
+  assert.equal(seen.length,0);
+  const status = await call('/api/devices/pc1/status',{cookie});
+  assert.equal(JSON.parse(status.text).ui,direct+path);
+  const code = await call(path,{cookie,origin:direct,authorization:'private','x-dsh-bridge-key':'bad'});
+  assert.equal(code.status,200);
+  assert.ok(code.text.includes(path.slice(0,-1)));
+  assert.equal(code.headers['set-cookie'],undefined);
+  assert.ok(code.headers['content-security-policy'].includes(portal));
+  assert.deepEqual(seen.map(s=>s.url),['/bridge/status','/']);
+  for (const {headers} of seen) {
+    assert.equal(headers['x-dsh-bridge-key'],'private-bridge');
+    assert.equal(headers.cookie,undefined);assert.equal(headers.authorization,undefined);
+  }
+  assert.equal(tunnel,0);
+});

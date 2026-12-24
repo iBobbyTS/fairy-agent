@@ -16,6 +16,8 @@
     "precheck:worker": "node ../tools/shared.mjs sync web-frontend",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
+    "direct:local": "npm run build:shell && node services/gateway/direct.mjs local",
+    "direct:serve": "node services/gateway/direct.mjs serve",
     "build:shell": "npm run build --workspace @agent/web",
     "build:edge": "npm run build:shell && node services/gateway/scripts/check-release.mjs",
     "test:edge-contracts": "node tests/worker.mjs && node tests/portal-upstreams.mjs && node tests/port-forward.mjs && node --test tests/*.test.mjs",

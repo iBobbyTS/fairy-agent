@@ -17,6 +17,9 @@
   let notice = $derived(device.state === 'ready' ? notices.get(device.restartStatus ?? '') : undefined);
   let taskCount = $derived(device.runningTasks ?? (device.state === 'app_stopped' ? 0 : undefined));
   let subtitle = $derived(
+    device.state === 'connecting' ? translate($language, portalText.connecting) :
+    device.route && device.state === 'not_configured' ? translate($language, portalText.not_configured) :
+    device.state === 'direct_error' ? translate($language, portalText.direct_error) :
     device.activityUnavailable ? translate($language, portalText.taskStatusUnavailable) :
     taskCount !== undefined && Number.isInteger(taskCount)
       ? translate($language, taskCount === 1 ? portalText.taskCountOne : portalText.taskCountOther, {count: taskCount})
@@ -32,7 +35,12 @@
     <TimeText value={device.lastCompletedAt} locale={$language} label={completionLabel} class="list-row-time" />
   {/snippet}
   {#snippet accessory()}
+    {#if device.route}<span data-route={device.route}>{translate($language, portalText[device.route])}</span>{/if}
     <i class="dot" class:online class:offline={!online} aria-label={translate($language, online ? portalText.online : portalText.offline)} role="img"></i>
     <span class="restart-notice" hidden={!notice} role="status">{notice ? translate($language, notice) : ''}</span>
   {/snippet}
 </ResourceRow>
+
+<style>
+  [data-route]{font-size:12px;margin-inline-end:6px;white-space:nowrap}
+</style>

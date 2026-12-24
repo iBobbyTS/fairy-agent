@@ -13,6 +13,7 @@
   } from './artifact-tabs.ts';
   import './artifact.css';
   import {createActivityReader} from './activity.ts';
+  import {createCodeClient, readConnectionMode, saveConnectionMode, type ConnectionMode} from './direct-client.ts';
   import AppShell from './AppShell.svelte';
   import OverviewLayout from './OverviewLayout.svelte';
   import PageHeader from './PageHeader.svelte';
@@ -37,6 +38,8 @@
   const morePages = ['artifacts', 'port-forward', 'connectors', 'settings'] as const satisfies readonly Tab[];
   const phoneTabs = ['chat', 'code', 'ambient', 'more'] as const;
   const deviceStates = new Map<string, Translation>([
+    ['connecting', portalText.connecting],
+    ['direct_error', portalText.direct_error],
     ['ready', portalText.ready],
     ['app_stopped', portalText.app_stopped],
     ['host_starting', portalText.host_starting],
@@ -57,7 +60,14 @@
   }
 
   let {devices: initialDevices, chat}: PortalProps = $props();
-  const activity = createActivityReader();
+  // Removing the last private destination must not silently undo a saved Direct-only policy.
+  const savedMode = readConnectionMode();
+  const hasDirect = untrack(() => initialDevices.some(device => device.directOrigin) || (initialDevices.length > 0 && savedMode === 'direct'));
+  let connectionMode = $state<ConnectionMode>(hasDirect ? savedMode : 'auto');
+  let client: ReturnType<typeof createCodeClient> | undefined;
+  const pendingStatus = new Set<Device>();
+  let refreshFailed = $state(false);
+  const activity = createActivityReader(deviceRequest);
   let devices = $state<Device[]>([]);
   let current = $state('');
   let targetSession = $state('');
@@ -404,6 +414,7 @@
     }
     if (force || frame.getAttribute('src') !== url) {
       frame.style.visibility = 'hidden';
+      if (hasDirect) frame.allow = framePermissions + (selected?.route === 'direct' ? '; local-network' : '');
       frame.src = url;
     }
     if (targetSession && location.hash === '#code/' + current + '/' + targetSession) {
@@ -419,7 +430,73 @@
     frame.contentWindow?.postMessage({type: 'fairy-device-keyboard', open}, new URL(selected.ui).origin);
   }
 
+  const framePermissions = 'clipboard-read; clipboard-write; fullscreen; web-share';
+
+  function deviceRequest(device: Device, path: string, options: RequestInit) {
+    return client ? client.request(device, path, options) : fetch(path, options);
+  }
+
+  function initDevices() {
+    client?.cancel();
+    if (hasDirect) client = createCodeClient(initialDevices, connectionMode);
+    devices = initialDevices.map(device => ({
+      ...device, lastCompletedAt: activity.cachedCompletion(device.id),
+      ...(hasDirect ? {state: 'connecting', ui: null, route: connectionMode === 'auto'
+        ? device.directOrigin ? 'direct' as const : 'cloud' as const : connectionMode} : {}),
+    }));
+  }
+
+  function changeMode(mode: ConnectionMode) {
+    connectionMode = mode;
+    saveConnectionMode(mode);
+    generation++;
+    initDevices();
+    void sync();
+  }
+
+  function updateStatus(device: Device, value: DeviceSummary) {
+    Object.assign(device, {restartStatus: null}, value);
+    if (device.state !== 'ready') {
+      device.runningTasks = null;
+      device.sessions = undefined;
+      device.activityUnavailable = false;
+    }
+  }
+
+  // Probe each target independently. A slow peer or cloud cannot block opening or renewing another device.
+  async function syncDevice(device: Device, retry = false) {
+    const activeClient = client;
+    if (!activeClient || pendingStatus.has(device)) return;
+    pendingStatus.add(device);
+    const pinned = selected === device && frame.hasAttribute('src') ? device.route : undefined;
+    if (retry) {
+      launchError = undefined;
+      if (!pinned) device.state = 'connecting';
+    }
+    const value = await activeClient.status(device.id, pinned);
+    pendingStatus.delete(device);
+    if (activeClient !== client) return;
+    if (selected === device && pinned === 'direct' && frame.hasAttribute('src') && value.state !== 'ready') {
+      refreshFailed = true;
+      return;
+    }
+    updateStatus(device, value);
+    if (selected === device) {
+      refreshFailed = false;
+      showFrame(retry);
+    } else if (!current && tab === 'code') {
+      const activeGeneration = generation;
+      const route = device.route;
+      await activity.read(device, () => generation === activeGeneration && !document.hidden
+        && device.route === route && device.state === 'ready');
+    }
+  }
+
   async function sync() {
+    if (client) {
+      if (tab === 'code') await Promise.all((selected ? [selected] : devices).map(device => syncDevice(device)));
+      return;
+    }
     if (syncing) return;
     syncing = true;
     const initialGeneration = generation;
@@ -431,13 +508,7 @@
       const list: DeviceSummary[] = await response.json();
       for (const value of list) {
         const device = devices.find(item => item.id === value.id);
-        if (!device) continue;
-        Object.assign(device, {restartStatus: null}, value);
-        if (device.state !== 'ready') {
-          device.runningTasks = null;
-          device.sessions = undefined;
-          device.activityUnavailable = false;
-        }
+        if (device) updateStatus(device, value);
       }
       if (current) showFrame();
       else if (tab === 'code') {
@@ -459,23 +530,25 @@
   }
 
   async function launch() {
-    if (!current || launching) return;
+    if (!selected || launching) return;
+    const target = selected;
     const id = current;
     launching = true;
     launchError = undefined;
     try {
-      const response = await fetch('/api/devices/' + id + '/start', {
+      const response = await deviceRequest(target, '/api/devices/' + id + '/start', {
         method: 'POST', headers: {'content-type': 'application/json'}, body: '{}', credentials: 'same-origin',
       });
       if (!response.ok) throw Error('DSH start request failed');
       for (let attempt = 0; attempt < 26; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 2000));
+        if (client && selected !== target) return;
         await sync();
         if (devices.find(device => device.id === id)?.state === 'ready') return;
       }
-      if (current === id) launchError = 'launchTimeout';
+      if (selected === target) launchError = 'launchTimeout';
     } catch {
-      if (current === id) launchError = 'launchFailed';
+      if (selected === target) launchError = 'launchFailed';
     } finally {
       launching = false;
     }
@@ -524,7 +597,13 @@
     }
     const parts = location.hash.slice(1).split('/');
     const next = parts[0] === 'code' && devices.some(device => device.id === parts[1]) ? parts[1] : '';
-    if (next !== current) launchError = undefined;
+    if (next !== current) {
+      launchError = undefined;
+      refreshFailed = false;
+      // Recheck the session before navigating the frame, even if the list cached a ready response.
+      const opening = client && devices.find(device => device.id === next);
+      if (opening) opening.state = 'connecting';
+    }
     current = next;
     targetSession = current && parts.length === 3 && /^[A-Za-z0-9_-]{1,200}$/.test(parts[2]) ? parts[2] : '';
     tab = parts[0] === 'more' ? 'more' : tabs.find(id => id === parts[0]) ?? 'code';
@@ -555,7 +634,7 @@
   });
 
   onMount(() => {
-    devices = initialDevices.map(device => ({...device, lastCompletedAt: activity.cachedCompletion(device.id)}));
+    initDevices();
     const query = window.matchMedia('(min-width: 740px)');
     desktopQuery = query;
     function syncDesktop() { desktop = query.matches; }
@@ -593,6 +672,8 @@
     const interval = setInterval(syncVisible, 30000);
     return () => {
       generation++;
+      client?.cancel();
+      client = undefined;
       cancelAnimationFrame(raf);
       clearInterval(interval);
       query.removeEventListener('change', syncDesktop);
@@ -606,6 +687,19 @@
     };
   });
 </script>
+
+{#snippet connectionSettings()}
+  {#if hasDirect}
+    <label class="connection-settings">
+      {t('connection')}
+      <select id="connection-mode" value={connectionMode} onchange={event => changeMode(event.currentTarget.value as ConnectionMode)}>
+        <option value="auto">{t('auto')}</option>
+        <option value="direct">{t('directOnly')}</option>
+        <option value="cloud">{t('cloudOnly')}</option>
+      </select>
+    </label>
+  {/if}
+{/snippet}
 
 {#snippet deviceCards()}
   {#each devices as device (device.id)}
@@ -649,9 +743,9 @@
       </section>
       <section class="view" data-view="code" hidden={tab !== 'code' || Boolean(current)}>
         {#if codeSessions.length}
-          <OverviewLayout label={t('devices')} cards={deviceCards} children={recentSessions} />
+          <OverviewLayout label={t('devices')} cards={deviceCards} status={connectionSettings} children={recentSessions} />
         {:else}
-          <OverviewLayout label={t('devices')} cards={deviceCards} />
+          <OverviewLayout label={t('devices')} cards={deviceCards} status={connectionSettings} />
         {/if}
       </section>
       <section class="view" data-view="ambient" hidden={tab !== 'ambient' || Boolean(current)}>
@@ -726,17 +820,26 @@
         </section>
       {/if}
       <section id="detail" aria-label={t('deviceDetails')} hidden={!current}>
-        <header class="device-detail-bar">
+        <header class="device-detail-bar" class:routed={hasDirect}>
           <button type="button" class="icon-btn" id="back" aria-label={t('backToDevices')} onclick={() => replaceRoute('#code')}><Icon name="back" /></button>
           <h1 id="title" title={heading}>{heading}</h1>
+          {#if selected?.route}
+            <div class="route-info">
+              <span data-route={selected.route}>{t(selected.route)}</span>
+              {#if selected.state !== 'not_configured' && selected.state !== 'connecting'}
+                <button type="button" id="retry-device" onclick={() => selected && syncDevice(selected, true)}>{t('retryDevice')}</button>
+              {/if}
+            </div>
+          {/if}
           {#if selected?.state === 'ready' && selected.ui}
             <a class="icon-btn topbar-action" href={frameUrl(selected)} target="_blank" rel="noopener noreferrer"
               aria-label={t('openCode')}><Icon name="external" /></a>
           {/if}
         </header>
+        {#if refreshFailed}<div class="refresh-failed" role="status">{t('refreshFailed')}</div>{/if}
         <div class="pane" id="pane-frame" hidden={selected?.state !== 'ready'}>
           <iframe bind:this={frame} class="frame" id="frame" title={selected ? 'DSH · ' + selected.label : 'DSH'}
-            allow="clipboard-read; clipboard-write; fullscreen; web-share"
+            allow={framePermissions}
             sandbox="allow-same-origin allow-scripts allow-forms allow-downloads allow-popups allow-popups-to-escape-sandbox"
             onload={event => {
               const target = event.currentTarget;
@@ -796,6 +899,15 @@
 {/if}
 
 <style>
+  .connection-settings,.route-info{display:flex;align-items:center;gap:8px;color:var(--agent-text-muted);font-size:13px}
+  .connection-settings{margin-bottom:12px;flex-wrap:wrap}
+  .connection-settings select,.route-info button{
+    font:inherit;color:var(--agent-text);background:var(--agent-raised);border:1px solid var(--agent-border-soft);
+    border-radius:10px;min-height:40px;padding:0 10px;cursor:pointer;
+  }
+  .device-detail-bar.routed{grid-template-columns:44px minmax(0,1fr) auto 44px}
+  .routed .topbar-action{grid-column:4}
+  .refresh-failed{font-size:13px;color:var(--agent-text-muted);text-align:center;padding:6px}
   /* The artifact page shares the Chat layout: a fixed list column and a main column that fills the rest. */
   .artifact-library{overflow:hidden}
   .artifact-shelf{
