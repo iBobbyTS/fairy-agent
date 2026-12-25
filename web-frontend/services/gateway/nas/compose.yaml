@@ -1,0 +1,29 @@
+name: fairy-nas-network
+x-restricted: &restricted
+  image: fairy/nas-network:${NAS_NETWORK_RELEASE:?Missing NAS network release}
+  user: '1000:1000'
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 64
+services:
+  gateway:
+    <<: *restricted
+    network_mode: container:agent-chat-chat-1
+    environment:
+      FAIRY_PORTAL_ORIGIN: ${FAIRY_PORTAL_ORIGIN:?}
+      FAIRY_LAN_ORIGIN: ${FAIRY_LAN_ORIGIN:?}
+      FAIRY_VPN_ORIGIN: ${FAIRY_VPN_ORIGIN:?}
+    volumes:
+      - ./private:/private:ro
+      - ./sockets:/sockets
+  relay:
+    <<: *restricted
+    network_mode: host
+    command: [node, relay.mjs]
+    environment:
+      FAIRY_LAN_BIND: ${FAIRY_LAN_BIND:?}
+      FAIRY_VPN_PEERS: ${FAIRY_VPN_PEERS:?}
+    volumes:
+      - ./sockets:/sockets:ro

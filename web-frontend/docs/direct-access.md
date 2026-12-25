@@ -17,6 +17,14 @@ Portal 的 Service Worker 统一接管受控页面的 `/api/chat`（含产物、
 
 本机验证：从 `web-frontend/` 执行 `npm run build:shell && node tests/nas-browser.mjs`。使用 Chrome、OpenSSL、临时 HTTPS 和真实票据交换；模拟 Access 身份和四个后端响应，不连接生产 NAS。
 
+### NAS 不停机接入（Chat 网络命名空间）
+
+`services/gateway/nas/compose.yaml` 用两个非特权进程分离 TLS 和主机网络。Gateway 加入现有 Chat 容器的网络命名空间，只监听挂载目录中的 `lan.sock` 和 `vpn.sock`；Relay 只挂载该目录，不读取密钥。Chat **重建**后需重建 Gateway 以重新加入新命名空间。证书原子更新后给 Gateway 发送 HUP，不断开已有连接。
+
+从已安装锁定依赖的 Web 目录构建：将 `services/gateway/nas/gateway.mjs` 用 `node_modules/.bin/esbuild` 以 `--bundle --packages=bundle --platform=node --target=node24 --format=esm` 输出到独立构建目录的 `gateway.mjs`，仅再放入同目录的 `relay.mjs` 与 `Dockerfile`。构建 `linux/amd64` 镜像 `fairy/nas-network:<提交>`。Compose 目录下的 `private/` 和 `sockets/` 仅供 UID 1000 使用，父目录仅 root 可访问。`private/` 提供 `verify.jwk`、`decrypt.jwk`、`fullchain.pem`、`nas.key` 和包含 `interopToken`、`modelToken` 的 `services.json`，只从 NAS 本地现有生产配置生成。
+
+Compose 变量指定发布标签、Portal 与两条私网 Origin、家庭 LAN 地址和逗号分隔的 VPN 客户端 IPv4。`FAIRY_LAN_BIND:9443` 只接受家庭 `192.168.0.0/24`。VPN 仅允许配置的 Tailscale 对端；由同机受信任的 `tailscale serve --bg --tcp=9443 --proxy-protocol=1 tcp://127.0.0.1:19443` 透传 TLS，不能用 Funnel，不能将 PROXY 端口发布到网卡。不影响其他 Serve 配置。下线时先撤销 Portal 目录，再仅关闭对应的 Serve TCP 端口和此 Compose 项目。
+
 ## 本机打开 Fairy → 本机 Code
 
 使用完整仓库和根目录要求的 Node 版本。从 `web-frontend/` 运行，首次需要 `npm ci`。本机 Desktop 及现有 [Bridge](../../dsh-remote-host/README.md) 须已就绪。
