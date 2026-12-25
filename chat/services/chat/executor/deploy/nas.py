@@ -395,7 +395,8 @@ def apply_files(project, flag):
     # Pin the preflight value on cutover and the previous running value on rollback.
     env["CHAT_EXEC_ENABLED"] = flag
     # DSM image mounts and container recreation precede Compose health waiting.
-    run(*args, "up", "-d", "--no-build", "--wait", "--wait-timeout", "180", env=env, timeout=420)
+    run(*args, "up", "-d", "--no-build", "--wait", "--wait-timeout", "180",
+        env=env, timeout=900, kill_group=True)
 
 
 def verify_service(project, service, *probe):
@@ -403,7 +404,7 @@ def verify_service(project, service, *probe):
     start = time.monotonic()
     print(f"Starting {service} post-cutover probe.")
     try:
-        run(*args, "exec", "-T", service, *probe, env=env, timeout=120)
+        run(*args, "exec", "-T", service, *probe, env=env, timeout=120, kill_group=True)
     finally:
         print(f"{service} compose exec elapsed: {time.monotonic() - start:.3f}s")
 

@@ -4,13 +4,31 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
 
 
-def run(*args, **kwargs):
-    return subprocess.run([str(arg) for arg in args], check=True, **kwargs)
+def run(*args, kill_group=False, **kwargs):
+    command = [str(arg) for arg in args]
+    if not kill_group:
+        return subprocess.run(command, check=True, **kwargs)
+    # docker compose starts a child plugin. A timed-out CLI alone does not
+    # stop that plugin from applying the candidate during rollback.
+    timeout = kwargs.pop("timeout")
+    with subprocess.Popen(command, start_new_session=True, **kwargs) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            raise
+        result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        result.check_returncode()
+        return result
 
 
 def output(*args, **kwargs):

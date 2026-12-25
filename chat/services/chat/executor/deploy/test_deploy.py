@@ -1,7 +1,9 @@
 import contextlib
 import json
 import os
+import select
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -182,10 +184,25 @@ class NasConfiguration(unittest.TestCase):
             archive.assert_not_called()
             cutover.assert_not_called()
 
+    def test_compose_timeout_closes_plugin_before_rollback(self):
+        # Model the docker CLI and its plugin sharing an output pipe. Killing
+        # only the CLI leaves the plugin writing to the next rollout.
+        script = ("import os, signal; signal.alarm(5); "
+                  "pid = os.fork(); signal.alarm(5); "
+                  "pid or print(123, flush=True); signal.pause()")
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as stream:
+            with os.fdopen(writer, "wb") as output, self.assertRaises(subprocess.TimeoutExpired):
+                common.run(sys.executable, "-c", script, stdout=output, timeout=1, kill_group=True)
+            self.assertEqual(stream.readline(), b"123\n")
+            self.assertTrue(select.select([stream], [], [], 1)[0], "compose plugin still running")
+            self.assertEqual(stream.read(), b"")
+
     def test_external_budgets_do_not_change_health_gates_or_swallow_failures(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(nas, "run") as command:
             nas.apply_files(Path(temp), "0")
-            self.assertEqual(command.call_args.kwargs["timeout"], 420)
+            self.assertTrue(command.call_args.kwargs["kill_group"])
+            self.assertEqual(command.call_args.kwargs["timeout"], 900)
             self.assertEqual(command.call_args.args[-2:], ("--wait-timeout", "180"))
             command.side_effect = subprocess.TimeoutExpired("probe", 120)
             with self.assertRaises(subprocess.TimeoutExpired):

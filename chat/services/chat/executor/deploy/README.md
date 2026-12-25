@@ -39,7 +39,7 @@ bash "$deploy/release.sh" nas-apply agent-nas "$bundle" /volume1/docker/agent-ch
 
 ### 检查与计时
 
-`check-context` 核对 UI exports 和共享执行器输入白名单，不能替代 Buildx。备份无法 reflink 时，Docker stop 返回后最多等待 15 秒观察卷占用收敛；归档前后仍须只剩只读助手。Compose 启动的宿主命令预算为 420 秒，健康等待仍为 180 秒；切换后两个独立 `exec` 各计时、外层各 120 秒，应用自身的网络超时未延长。超时仍触发回退，须留存第一个错误和最终运行镜像。
+`check-context` 核对 UI exports 和共享执行器输入白名单，不能替代 Buildx。备份无法 reflink 时，Docker stop 返回后最多等待 15 秒观察卷占用收敛；归档前后仍须只剩只读助手。Compose 启动的宿主命令预算为 900 秒，健康等待仍为 180 秒；切换后两个独立 `exec` 各计时、外层各 120 秒，应用自身的网络超时未延长。外层超时先结束本次命令及其 Compose 插件进程组，再触发回退，须留存第一个错误和最终运行镜像。
 
 配套[全栈预检与验收](../../../../../platform-docs/docs/release.md)；NAS 重启时按[恢复手册](../../../../../platform-docs/docs/nas-recovery.md)逐项核实依赖。
 
