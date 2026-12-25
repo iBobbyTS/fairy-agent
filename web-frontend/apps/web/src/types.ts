@@ -1,10 +1,10 @@
-export interface DeviceSummary {
+export type Route = 'lan' | 'vpn' | 'direct' | 'cloud';
+export interface PrivateOrigins {lanOrigin?: string; vpnOrigin?: string; directOrigin?: string}
+
+export interface DeviceSummary extends PrivateOrigins {
   id: string;
   label: string;
   ui: string | null;
-  directOrigin?: string;
-  lanOrigin?: string;
-  vpnOrigin?: string;
   state: string;
   restartStatus?: string | null;
   status?: number;
@@ -13,7 +13,7 @@ export interface DeviceSummary {
 }
 
 export interface Device extends DeviceSummary {
-  route?: 'direct' | 'lan' | 'vpn' | 'cloud';
+  route?: Route;
   runningTasks?: number | null;
   lastCompletedAt?: number | null;
   activityError?: boolean;
@@ -37,6 +37,7 @@ export interface ChatMount {
 export type {ChatNavigation} from '@agent/contracts/chat';
 
 export interface PortalProps {
+  nas?: Pick<PrivateOrigins, 'lanOrigin' | 'vpnOrigin'>;
   devices: DeviceSummary[];
   chat?: ChatMount;
 }

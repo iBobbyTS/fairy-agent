@@ -63,9 +63,9 @@ Use stable lowercase device IDs (letters, digits, hyphens), unique ports and a s
 
 Supply a separate random `FAIRY_CODE_TOKEN` (e.g. 32 random bytes encoded as hex) only to this service and Chat/Ambient; the latter use `FAIRY_CODE_URL` to reach it. Never put bridge keys in those clients, browser settings or command arguments. `--check` validates local files and settings without contacting devices. `GET /healthz` reports process readiness only. With the service bearer token, `GET /internal/v1/code-targets` lists configured devices and `GET /internal/v1/code-targets/<id>` asks just that bridge for registered workspaces. The [Desktop plugin](../dsh-remote-host/README.md) checks workspace and session membership at dispatch; no folder scanning or additional DSH permissions are needed. A listed device is not proof it is online or has a compatible plugin.
 
-## Direct Code access (optional)
+## LAN and VPN access (optional)
 
-See [Fairy Direct](docs/direct-access.md) for an isolated local Portal, private HTTPS listener and Access-backed tickets. With Desktop and the existing Bridge running on this computer, use `npm run direct:local` and open the single-use URL printed in the terminal. This is separate from the simulated Wrangler preview and the delegation-only service above. Cloudflare notifications are unchanged.
+See [LAN, VPN and cloud routing](docs/direct-access.md) for the shared NAS and Code connection policy, private HTTPS listeners and Access-backed tickets. Run `npm run build:shell && node tests/nas-browser.mjs` for the isolated NAS browser test. For local Code with Desktop and its Bridge running, use `npm run direct:local` and open the single-use URL printed in the terminal. Cloudflare notifications are unchanged.
 
 ## Web shell
 

@@ -1,10 +1,10 @@
 import {modules, script} from '../../../apps/web/.portal-shell/portal.mjs';
-import type {DeviceSummary} from '../../../apps/web/src/types.ts';
+import type {DeviceSummary, PortalProps} from '../../../apps/web/src/types.ts';
 import type {PortalUpstreams} from './portal-upstreams.ts';
 import type {WorkerEnv} from './types.ts';
 import render from './mobile-page.ts';
 import appIcons from './app-icons.ts';
-import {serviceWorker} from './portal-service-worker.ts';
+import {portalWorker} from './portal-service-worker.ts';
 
 const csp = "default-src 'none'; script-src 'self' 'unsafe-inline'; worker-src 'self'; manifest-src 'self'; media-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; font-src data:; connect-src 'self' https://tiles.openfreemap.org https://*.tile.openfreemap.org https://server.arcgisonline.com; frame-src 'self' __DEVICE_ORIGIN__; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 const manifest = {
@@ -14,10 +14,11 @@ const manifest = {
 };
 
 export async function portalResponse(request: Request, url: URL, env: WorkerEnv, upstreams: PortalUpstreams,
-  headers: Record<string, string>, loadDevices: () => Promise<DeviceSummary[]>, codeOrigin?: string) {
+  headers: Record<string, string>, loadDevices: () => Promise<DeviceSummary[]>, codeOrigin?: string, nas?: PortalProps['nas']) {
+  const destinations = Object.values(nas ?? {}).filter((v): v is string => !!v);
   const path = url.pathname;
   if (request.method === 'GET' && path === '/sw.js') {
-    return new Response(serviceWorker, {headers: {...headers, 'content-type': 'application/javascript', 'service-worker-allowed': '/'}});
+    return new Response(portalWorker(destinations), {headers: {...headers, 'content-type': 'application/javascript', 'service-worker-allowed': '/'}});
   }
   if (Object.hasOwn(appIcons, path) && ['GET', 'HEAD'].includes(request.method)) {
     const icon = request.method === 'HEAD' ? null : Uint8Array.from(atob(appIcons[path as keyof typeof appIcons]), c => c.charCodeAt(0));
@@ -70,9 +71,9 @@ export async function portalResponse(request: Request, url: URL, env: WorkerEnv,
     const devices = await loadDevices();
     const direct = devices.flatMap(d => [d.lanOrigin, d.vpnOrigin, d.directOrigin]).filter(Boolean);
     const policy = csp.replace(' __DEVICE_ORIGIN__', [codeOrigin, ...direct].filter(Boolean).map(origin => ' ' + origin).join(''))
-      .replace("connect-src 'self'", ["connect-src 'self'", ...direct].join(' '));
+      .replace("connect-src 'self'", ["connect-src 'self'", ...direct, ...destinations].join(' '));
     return new Response(render({
-      devices,
+      devices, nas,
       chat: (env.PORTAL_ASSETS || chat.binding) && chat.base && chat.module ? {module: chat.module, apiBase: chat.prefix} : undefined,
     }), {
       headers: {...headers, 'content-type': 'text/html; charset=utf-8', 'content-security-policy': policy},

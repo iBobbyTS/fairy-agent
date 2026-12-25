@@ -20,7 +20,7 @@ export const portalText = {
   closeArtifactSidebar: {en: 'Close Artifacts sidebar', 'zh-CN': '收起产物侧栏'},
   openArtifactSidebar: {en: 'Open Artifacts sidebar', 'zh-CN': '展开产物侧栏'},
   devices: {en: 'Devices', 'zh-CN': '电脑列表'},
-  connection: {en: 'Code connection', 'zh-CN': '代码连接方式'},
+  connection: {en: 'Connection', 'zh-CN': '连接方式'},
   auto: {en: 'Auto (LAN → VPN → Cloud)', 'zh-CN': '自动（LAN → VPN → 云端）'},
   lanOnly: {en: 'LAN only', 'zh-CN': '仅 LAN'},
   vpnOnly: {en: 'VPN only', 'zh-CN': '仅 VPN'},

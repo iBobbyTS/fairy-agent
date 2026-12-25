@@ -10,10 +10,12 @@ export function directDirectory(env: WorkerEnv, devices: DeviceConfig[], portal:
   const directory: Directory = new Map();
   if (!env.FAIRY_DIRECT_ORIGINS || portal.origin !== 'https://' + env.APP_HOST || env.PORTAL_LOCAL_PREVIEW) return directory;
   const config = JSON.parse(env.FAIRY_DIRECT_ORIGINS);
-  for (const device of devices) {
-    const base = 'code:' + device.id;
-    const targets = [base, base + ':lan', base + ':vpn'].filter(key => Object.hasOwn(config, key));
-    if (targets.includes(base) && targets.length > 1) throw Error('Ambiguous private device routes');
+  for (const base of ['nas', ...devices.map(device => 'code:' + device.id)]) {
+    const targets = [base + ':lan', base + ':vpn'].filter(key => Object.hasOwn(config, key));
+    if (base !== 'nas' && Object.hasOwn(config, base)) {
+      if (targets.length) throw Error('Ambiguous private device routes');
+      targets.push(base);
+    }
     for (const target of targets) {
       const origin = config[target];
       const url = new URL(origin);
@@ -36,7 +38,7 @@ function decode(value: string) {
 }
 
 export async function issueTicket(request: Request, directory: Directory,
-    signer: () => Promise<{subject: string; key: JsonWebKey} | undefined>) {
+    signer: (target: string) => Promise<{subject: string; key: JsonWebKey; sealed?: string} | undefined>) {
   const issuer = new URL(request.url).origin;
   const deny = () => Response.json({error:'direct_denied'}, {status:403, headers:{'cache-control':'no-store'}});
   if (request.method !== 'POST' || request.headers.get('origin') !== issuer ||
@@ -48,11 +50,12 @@ export async function issueTicket(request: Request, directory: Directory,
     const {target, nonce} = JSON.parse(body);
     const destination = directory.get(target);
     if (!destination || typeof nonce !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(nonce)) return deny();
-    const identity = await signer();
-    if (!identity?.subject) return deny();
+    const identity = await signer(target);
+    if (!identity?.subject || (target.startsWith('nas:') && !identity.sealed)) return deny();
     const key = await crypto.subtle.importKey('jwk', identity.key, algorithm, false, ['sign']);
     const payload = encode(encoder.encode(JSON.stringify({
       issuer, destination, target, subject:identity.subject, nonce, expires:Date.now()+30_000,
+      sealed: identity.sealed,
     })));
     const signed = await crypto.subtle.sign(signature, key, encoder.encode(payload));
     return Response.json({ticket:payload+'.'+encode(new Uint8Array(signed))}, {headers:{'cache-control':'no-store'}});
@@ -61,7 +64,8 @@ export async function issueTicket(request: Request, directory: Directory,
 
 // Each listener pins its own issuer, audience and public key. Consume the nonce
 // synchronously after signature verification, including for concurrent redemptions.
-export async function ticketVerifier(publicKey: JsonWebKey, issuer: string, destination: string, target: string) {
+export async function ticketVerifier(publicKey: JsonWebKey, issuer: string, destination: string, target: string,
+    open?: (sealed: string) => Promise<string>) {
   const key = await crypto.subtle.importKey('jwk', publicKey, algorithm, false, ['verify']);
   const challenges = new Map<string, number>();
   return {
@@ -73,9 +77,9 @@ export async function ticketVerifier(publicKey: JsonWebKey, issuer: string, dest
       challenges.set(nonce, now + 30_000);
       return nonce;
     },
-    async redeem(ticket: string): Promise<string | undefined> {
+    async redeem(ticket: string): Promise<string | {subject: string; assertion: string} | undefined> {
       try {
-        if (typeof ticket !== 'string' || ticket.length > 2048 || !/^[\w-]+\.[\w-]+$/.test(ticket)) return;
+        if (typeof ticket !== 'string' || ticket.length > (open ? 24576 : 2048) || !/^[\w-]+\.[\w-]+$/.test(ticket)) return;
         const [payload, proof] = ticket.split('.');
         if (!await crypto.subtle.verify(signature, key, decode(proof), encoder.encode(payload))) return;
         const data = JSON.parse(new TextDecoder().decode(decode(payload)));
@@ -84,7 +88,7 @@ export async function ticketVerifier(publicKey: JsonWebKey, issuer: string, dest
             typeof data.subject !== 'string' || !data.subject || !Number.isSafeInteger(data.expires) ||
             data.expires <= now || data.expires > now + 35_000 || (challenges.get(data.nonce) ?? 0) <= now) return;
         challenges.delete(data.nonce);
-        return data.subject;
+        return open ? {subject:data.subject, assertion:await open(data.sealed)} : data.subject;
       } catch { return; }
     },
   };

@@ -27,6 +27,7 @@ const privateMemoryPath = /^\/v1\/(?:memories|retrieve)(?:\/|$)/i;
 const safePath = /^(?:\/[A-Za-z0-9._~-]+)*\/?$/;
 const chatMethods = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'];
 const requestHeaders = ['accept', 'content-type', 'last-event-id', 'range', 'if-range', 'if-match', 'if-none-match', 'if-modified-since', 'if-unmodified-since'];
+export const nasRequestHeaders = [...requestHeaders, 'idempotency-key', 'x-chat-part-sha256'];
 const responseHeaders = ['content-type', 'content-language', 'content-disposition', 'content-range', 'accept-ranges', 'etag', 'last-modified', 'retry-after', 'allow'];
 
 function inNamespace(path: string, prefix: string) {

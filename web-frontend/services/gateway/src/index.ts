@@ -1,6 +1,7 @@
 import type {WorkerEnv} from './types.ts';
 import {DEVICES, DEVICE_BY_ID, HEADERS, TARGET, json, probe, codeResponse} from './code-proxy.ts';
 import {directDirectory, issueTicket} from './direct.ts';
+import {CompactEncrypt, importJWK} from 'jose';
 
 import {codeDelegations} from './code-delegations.ts';
 import {portalResponse} from './portal.ts';
@@ -58,13 +59,24 @@ export default {
       return json({ok:false,code:'origin_rejected'},403);
     }
     if(url.pathname==='/api/direct/ticket'){
-      return issueTicket(request,directDirectory(env,devices,url),async()=>{
+      return issueTicket(request,directDirectory(env,devices,url),async target=>{
         const access=ctx.access;
         if(!access || !env.FAIRY_DIRECT_ACCESS_AUD || access.aud!==env.FAIRY_DIRECT_ACCESS_AUD ||
             !env.FAIRY_DIRECT_SIGNING_JWK)return;
         const identity=await access.getIdentity();
         const subject=identity?.user_uuid || identity?.email;
-        if(subject)return {subject,key:JSON.parse(env.FAIRY_DIRECT_SIGNING_JWK)};
+        if(!subject)return;
+        const key=JSON.parse(env.FAIRY_DIRECT_SIGNING_JWK);
+        if(!target.startsWith('nas:'))return {subject,key};
+        // Chat independently verifies the original Access JWT. Never expose it to Portal JS.
+        const assertion=request.headers.get('cf-access-jwt-assertion');
+        if(!assertion || assertion.length>8192 || !env.FAIRY_NAS_ENCRYPTION_JWK)return;
+        const recipient=JSON.parse(env.FAIRY_NAS_ENCRYPTION_JWK);
+        if(recipient.kty!=='RSA'||recipient.d)return;
+        const sealed=await new CompactEncrypt(new TextEncoder().encode(assertion))
+          .setProtectedHeader({alg:'RSA-OAEP-256',enc:'A256GCM'})
+          .encrypt(await importJWK(recipient,'RSA-OAEP-256'));
+        return {subject,key,sealed};
       });
     }
     const activity=await deviceActivity(request,url,env,origins.code,DEVICE_BY_ID);
@@ -108,14 +120,16 @@ export default {
     const notFound=()=>json({ok:false,code:'not_found'},404);
     if(isLegacyApiPath(url.pathname))return notFound();
     // Don't probe any Tunnel before the client has selected a route (including Direct only).
-    const directory=url.pathname==='/' ? directDirectory(env,devices,url) : new Map<string,string>();
+    const directory=url.pathname==='/' || url.pathname==='/sw.js' ? directDirectory(env,devices,url) : new Map<string,string>();
+    const lanOrigin=directory.get('nas:lan'),vpnOrigin=directory.get('nas:vpn');
     const initial=async()=>devices.map(d=>({
       id:d.id,label:d.label,state:'connecting',ui:origins.code ? origins.code+d.ui : null,
       directOrigin:directory.get('code:'+d.id),
       lanOrigin:directory.get('code:'+d.id+':lan'),
       vpnOrigin:directory.get('code:'+d.id+':vpn'),
     }));
-    return (await portalResponse(request,url,env,upstreams,HEADERS,initial,origins.code))
+    return (await portalResponse(request,url,env,upstreams,HEADERS,initial,origins.code,
+      lanOrigin || vpnOrigin ? {lanOrigin,vpnOrigin} : undefined))
       ??notFound();
   }
 };

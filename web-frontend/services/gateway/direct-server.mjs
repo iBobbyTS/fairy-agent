@@ -100,17 +100,13 @@ function relaySocket(req, socket, head, path, host, port, key, session) {
   upstream.end();
 }
 
-export async function directServer({id, route, origin, portal, publicKey, bridgeKey, port=39391, tls, lifetime=900_000}) {
-  const device = DEVICE_BY_ID.get(id);
-  const host = new URL(origin).host;
+export async function privateControls({origin, portal, publicKey, target, tls, lifetime=900_000, open,
+    name, paths, methods='GET, POST', headers='content-type'}) {
   const valid = value => new URL(value).origin === value && (tls ? value.startsWith('https://') : /^http:\/\/127\.0\.0\.1:\d+$/.test(value));
-  if (!device || !bridgeKey || !valid(origin) || !valid(portal) || origin === portal ||
-      (tls && new URL(origin).hostname === new URL(portal).hostname)) throw Error('Invalid direct server configuration');
-  if (route !== undefined && route !== 'lan' && route !== 'vpn') throw Error('Invalid private route');
-  const verifier = await ticketVerifier(publicKey, portal, origin, 'code:'+id+(route ? ':'+route : ''));
-  const env = {[device.binding]:loopbackBridge(port,host), [device.key]:bridgeKey};
-  const api = '/api/devices/'+id;
-  const name = (tls ? '__Host-' : '') + 'fairy-direct-'+id;
+  if (!valid(origin) || !valid(portal) || origin === portal || (tls && new URL(origin).hostname === new URL(portal).hostname)) {
+    throw Error('Invalid private origin');
+  }
+  const verifier = await ticketVerifier(publicKey, portal, origin, target, open);
   const sessions = new Map();
   function expire(value) {
     const session = sessions.get(value);
@@ -125,21 +121,23 @@ export async function directServer({id, route, origin, portal, publicKey, bridge
   }
   async function exchange(request, req) {
     if (request.method !== 'POST' || req.headers['content-type']?.split(';')[0] !== 'application/json' ||
-        !(Number(req.headers['content-length']) <= 4096)) return json({},400);
+        !(Number(req.headers['content-length']) <= (open ? 32768 : 4096))) return json({},400);
     const body = await request.json().catch(() => null);
-    const subject = await verifier.redeem(body?.ticket);
+    const identity = await verifier.redeem(body?.ticket);
+    const subject = typeof identity === 'string' ? identity : identity?.subject;
     if (!subject) return json({},403);
     const previous = current(req);
     if (!previous && sessions.size >= 128) return json({},429);
     const session = previous?.subject === subject ? previous : {subject, sockets:new Set()};
     if (previous && previous !== session) expire(previous.value);
+    if (open) session.assertion = identity.assertion;
     if (!session.value) session.value = token();
     clearTimeout(session.timer);
     session.expiresAt = Date.now()+lifetime;
     session.timer = setTimeout(() => expire(session.value), lifetime).unref();
     sessions.set(session.value, session);
     const response = json({expiresAt:session.expiresAt});
-    for (const path of tls ? ['/'] : [device.ui,api,'/direct/session']) {
+    for (const path of tls ? ['/'] : paths) {
       response.headers.append('set-cookie', `${name}=${session.value}; Path=${path}; HttpOnly; SameSite=Strict; Max-Age=${Math.ceil(lifetime/1000)}${tls ? '; Secure' : ''}`);
     }
     return response;
@@ -147,7 +145,7 @@ export async function directServer({id, route, origin, portal, publicKey, bridge
   async function control(request, url, req) {
     const path = url.pathname;
     if (request.method === 'OPTIONS') return new Response(null, {status:204, headers:{
-      'access-control-allow-methods':'GET, POST', 'access-control-allow-headers':'content-type',
+      'access-control-allow-methods':methods, 'access-control-allow-headers':headers,
       'access-control-allow-private-network':'true', 'access-control-max-age':'300',
     }});
     if (path === '/direct/challenge' && request.method === 'GET') {
@@ -155,7 +153,35 @@ export async function directServer({id, route, origin, portal, publicKey, bridge
       return nonce ? json({nonce}) : json({},429);
     }
     if (path === '/direct/session') return exchange(request, req);
-    if (!current(req)) return json({},401);
+  }
+  async function handle(request,url,req,next) {
+    if (req.headers.origin !== portal) return json({},403);
+    let response = await control(request,url,req);
+    if (!response) {
+      const session = current(req);
+      response = session ? await next(request,url,req,session) : json({},401);
+    }
+    response.headers.set('access-control-allow-origin',portal);
+    response.headers.set('access-control-allow-credentials','true');
+    response.headers.set('vary','Origin');
+    return response;
+  }
+  return {handle,current};
+}
+
+export async function directServer({id, route, origin, portal, publicKey, bridgeKey, port=39391, tls, lifetime}) {
+  const device = DEVICE_BY_ID.get(id);
+  const host = new URL(origin).host;
+  if (!device || !bridgeKey) throw Error('Invalid direct server configuration');
+  if (route !== undefined && route !== 'lan' && route !== 'vpn') throw Error('Invalid private route');
+  const env = {[device.binding]:loopbackBridge(port,host), [device.key]:bridgeKey};
+  const api = '/api/devices/'+id;
+  const {handle,current} = await privateControls({origin,portal,publicKey,tls,lifetime,
+    name:(tls ? '__Host-' : '') + 'fairy-direct-'+id, paths:[device.ui,api,'/direct/session'],
+    target:'code:'+id+(route ? ':'+route : ''),
+  });
+  async function control(request,url,req) {
+    const path = url.pathname;
     if (path === api+'/status' && request.method === 'GET') return json(await probe(device, env, origin));
     if (path === api+'/start' && request.method === 'POST' && req.headers['content-type']?.split(';')[0] === 'application/json') {
       const response = await env[device.binding].fetch('http://localhost/bridge/start', {method:'POST',
@@ -166,12 +192,7 @@ export async function directServer({id, route, origin, portal, publicKey, bridge
   }
   const server = listener(origin, tls, async (request,url,req) => {
     if (url.pathname.startsWith('/direct/') || url.pathname.startsWith(api+'/')) {
-      if (req.headers.origin !== portal) return json({},403);
-      const response = await control(request,url,req);
-      response.headers.set('access-control-allow-origin',portal);
-      response.headers.set('access-control-allow-credentials','true');
-      response.headers.set('vary','Origin');
-      return response;
+      return handle(request,url,req,control);
     }
     if (!url.pathname.startsWith(device.ui)) return json({},404);
     if (!current(req)) return json({},401);

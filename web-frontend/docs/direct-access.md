@@ -1,6 +1,21 @@
-# Fairy Code · LAN、VPN 与云端访问
+# Fairy · LAN、VPN 与云端访问
 
-连接按设备选择。自动模式依次探测 LAN、VPN，最后才走云端。LAN 不依赖客户端连接 VPN；两种私网模式仍需要通过 Portal 的 Access 身份验证。VPN 入口不保证底层链路无中继。该选择不影响 NAS 等模块。
+设置和 Code 共用一个连接偏好，沿用旧版保存的选择。自动模式为每个目标（NAS、Mac、PC）独立选择 LAN → VPN → 云端；一个目标不可达不影响其他目标。LAN 不依赖 VPN，两种私网模式仍需联网进行 Portal Access 认证。VPN 不保证底层链路无中继。
+
+## NAS 业务请求（可选，默认不启用）
+
+Portal 的 Service Worker 统一接管受控页面的 `/api/chat`（含产物、记忆和个性化）、`/api/ambient`、`/api/connectors` 和 `/api/platform/models`。页面继续使用同源 URL，不单独探测或拼接私网地址。每个标签页共用一个 NAS 会话，并发请求共用签发和续期。响应流直接转发，上传按单次请求体转成 Blob 保留长度，超大文件优先使用分片。失败不会重发写请求。切换模式影响后续请求，不迁移已打开的流。
+
+登录、页面和可执行模块、OAuth 回调、通知、端口转发和浏览器导航（含新标签、PDF iframe 和导航型下载）不走 NAS 私网代理。未暴露独立 Memory 管理端口或任意内部路径。浏览器须支持 Service Worker 并允许本地网络访问。无法启动 Service Worker 时自动模式使用云端；强制私网模式须由用户确认改用云端。
+
+### 接入条件
+
+1. 沿用下方 HTTPS、签名公钥与防火墙要求。为 NAS 分配同站且不同主机名的 `nas:lan` 和 `nas:vpn` 两个入口。分别提供受限的私网地址和 TLS 证书，禁止公网转发。
+2. 在 NAS 私有目录执行 `node services/gateway/direct.mjs nas-keys <私有目录>`（从 `web-frontend/` 运行，Node 24+，已 `npm ci`）。`decrypt.jwk` 只留在 NAS，通过 `FAIRY_NAS_DECRYPT_FILE` 指定；`encrypt.jwk` 公钥内容配置到 Worker 的 `FAIRY_NAS_ENCRYPTION_JWK`。Worker 将原始 Access 断言用 JWE 加密后放入签名票据，浏览器拿不到明文。NAS 仅在目标、挑战和签名验证通过后解密，Chat 仍自行校验原断言与资源所有者。
+3. NAS 按下表分别配置 `lan` 和 `vpn` 进程，各运行 `npm run direct:serve -- nas`，另注入 `FAIRY_NAS_DECRYPT_FILE`、`FAIRY_INTEROP_TOKEN`、`MODEL_ADMIN_TOKEN`。监听进程须能访问与现有 Tunnel 相同的固定上游（Chat 回环 8781、`model-management:8782`、`fairy-ambient:8784`、`fairy-connector:8789`）。容器部署需共享 Chat 网络命名空间，在容器内绑定具体私网地址，通过受限的端口映射或 TCP 透传接入；不要把 Chat 回环端口直接发布到 LAN。
+4. 确认各入口可达、无凭据访问被拒绝后，才向 Worker `FAIRY_DIRECT_ORIGINS` 的原有 JSON **追加** `nas:lan`、`nas:vpn` 键及对应 HTTPS Origin。Portal 和 `/sw.js` 使用同一目录；不要覆盖 Code 目标。未配置 NAS 时不注册额外的私网代理。
+
+本机验证：从 `web-frontend/` 执行 `npm run build:shell && node tests/nas-browser.mjs`。使用 Chrome、OpenSSL、临时 HTTPS 和真实票据交换；模拟 Access 身份和四个后端响应，不连接生产 NAS。
 
 ## 本机打开 Fairy → 本机 Code
 

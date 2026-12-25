@@ -13,7 +13,9 @@
   } from './artifact-tabs.ts';
   import './artifact.css';
   import {createActivityReader} from './activity.ts';
-  import {createCodeClient, readConnectionMode, saveConnectionMode, type ConnectionMode} from './direct-client.ts';
+  import {createCodeClient} from './direct-client.ts';
+  import {readConnectionMode, routes, saveConnectionMode, type ConnectionMode} from './connection.ts';
+  import {nasStatus, setNasMode} from './nas-connection.ts';
   import AppShell from './AppShell.svelte';
   import OverviewLayout from './OverviewLayout.svelte';
   import PageHeader from './PageHeader.svelte';
@@ -59,10 +61,11 @@
     url: string;
   }
 
-  let {devices: initialDevices, chat}: PortalProps = $props();
+  let {devices: initialDevices, chat, nas}: PortalProps = $props();
   // Removing the last private destination must not silently undo a saved Direct-only policy.
   const savedMode = readConnectionMode();
-  const hasDirect = untrack(() => initialDevices.some(d => d.lanOrigin || d.vpnOrigin || d.directOrigin) || (initialDevices.length > 0 && !['auto', 'cloud'].includes(savedMode)));
+  const hasDirect = untrack(() => !!nas || initialDevices.some(d => d.lanOrigin || d.vpnOrigin || d.directOrigin)
+    || (initialDevices.length > 0 && !['auto', 'cloud'].includes(savedMode)));
   let connectionMode = $state<ConnectionMode>(hasDirect ? savedMode : 'auto');
   let client: ReturnType<typeof createCodeClient> | undefined;
   const pendingStatus = new Set<Device>();
@@ -441,17 +444,17 @@
     if (hasDirect) client = createCodeClient(initialDevices, connectionMode);
     devices = initialDevices.map(device => ({
       ...device, lastCompletedAt: activity.cachedCompletion(device.id),
-      ...(hasDirect ? {state: 'connecting', ui: null, route: connectionMode === 'auto'
-        ? device.lanOrigin ? 'lan' as const : device.vpnOrigin ? 'vpn' as const : device.directOrigin ? 'direct' as const : 'cloud' as const : connectionMode} : {}),
+      ...(hasDirect ? {state: 'connecting', ui: null, route: routes(device, connectionMode, !!device.ui)[0]} : {}),
     }));
   }
 
   function changeMode(mode: ConnectionMode) {
     connectionMode = mode;
     saveConnectionMode(mode);
+    setNasMode(mode);
     generation++;
     initDevices();
-    void sync();
+    if (tab === 'code') void sync();
   }
 
   function updateStatus(device: Device, value: DeviceSummary) {
@@ -688,11 +691,11 @@
   });
 </script>
 
-{#snippet connectionSettings()}
+{#snippet connectionSettings(id = 'connection-mode')}
   {#if hasDirect}
     <label class="connection-settings">
       {t('connection')}
-      <select id="connection-mode" value={connectionMode} onchange={event => changeMode(event.currentTarget.value as ConnectionMode)}>
+      <select {id} value={connectionMode} onchange={event => changeMode(event.currentTarget.value as ConnectionMode)}>
         <option value="auto">{t('auto')}</option>
         <option value="lan">{t('lanOnly')}</option>
         <option value="vpn">{t('vpnOnly')}</option>
@@ -701,6 +704,7 @@
         {/if}
         <option value="cloud">{t('cloudOnly')}</option>
       </select>
+      {#if nas && $nasStatus}<span data-nas-route={$nasStatus}>NAS · {t($nasStatus)}</span>{/if}
     </label>
   {/if}
 {/snippet}
@@ -809,7 +813,7 @@
         </section>
       {/if}
       <section class="view" data-view="settings" hidden={tab !== 'settings'}>
-        <Settings current={settingsPage} {chat} {desktop} />
+        <Settings current={settingsPage} {chat} {desktop} network={nas ? connectionSettings : undefined} />
       </section>
       {#if tab === 'more' && !desktop}
         <section class="view" data-view="more">

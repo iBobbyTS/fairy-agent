@@ -8,7 +8,7 @@
   import {localizedSettingsGroups, settingsPanels, settingsPanelTitle} from './settings/registry.ts';
   import type {ChatMount} from './types.ts';
 
-  let {current, chat, desktop}: {current?: SettingsPanel; chat?: ChatMount; desktop: boolean} = $props();
+  let {current, chat, desktop, network}: {current?: SettingsPanel; chat?: ChatMount; desktop: boolean; network?: import('svelte').Snippet<[string]>} = $props();
   let t = $derived(settingsTranslator($language));
   let groups = $derived(localizedSettingsGroups($language));
   let currentTitle = $derived(current ? settingsPanelTitle($language, current) : undefined);
@@ -22,6 +22,7 @@
   headerActions={current?.headerAction ? headerAction : undefined}
   backHref={current ? '#settings' : undefined} backLabel={t('backToSettings')} {desktop}>
 {#snippet navigation()}
+  {@render network?.('settings-connection-mode')}
   <SettingsNavigation label={t('settingsSections')} {groups} selected={current?.id} baseHref="#settings" />
 {/snippet}
 <div class="settings">

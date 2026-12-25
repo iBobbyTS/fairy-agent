@@ -69,6 +69,13 @@ export async function localFairy(id, options, portalPort=8780, devicePort=8791) 
 
 async function main() {
   const [mode,id] = process.argv.slice(2);
+  if (mode === 'nas-keys' && id) {
+    const pair = generateKeyPairSync('rsa',{modulusLength:3072});
+    for (const [name,key] of [['decrypt',pair.privateKey],['encrypt',pair.publicKey]]) {
+      await writeFile(join(id,name+'.jwk'),JSON.stringify(key.export({format:'jwk'})),{mode:0o600,flag:'wx'});
+    }
+    return;
+  }
   if (mode === 'keys' && id) {
     const {key,publicKey} = keys();
     await writeFile(join(id,'signing.jwk'),JSON.stringify(key),{mode:0o600,flag:'wx'});
@@ -80,15 +87,19 @@ async function main() {
     console.log('Fairy · private one-time link (2 min, do not share):',app.link);
     return;
   }
-  if (mode !== 'serve' || !DEVICE_BY_ID.has(id)) throw Error('Expected local [pc1|mac1], keys <private-directory> or serve <pc1|mac1>');
+  if (mode !== 'serve' || !(id === 'nas' || DEVICE_BY_ID.has(id))) throw Error('Expected local, keys, nas-keys or serve <pc1|mac1|nas>');
   const {FAIRY_DIRECT_ORIGIN:origin, FAIRY_PORTAL_ORIGIN:portal, FAIRY_DIRECT_BIND:bind,
     FAIRY_DIRECT_VERIFY_FILE:verify, FAIRY_DIRECT_CERT_FILE:cert, FAIRY_DIRECT_KEY_FILE:key} = process.env;
   if (!isIPv4(bind) || !/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(bind)) {
     throw Error('Bind to one private IPv4 interface, not a wildcard');
   }
-  const direct = await directServer({id,route:process.env.FAIRY_DIRECT_ROUTE,origin,portal,...await bridgeOptions(),
+  const options = {route:process.env.FAIRY_DIRECT_ROUTE,origin,portal,
     publicKey:JSON.parse(await readFile(verify,'utf8')), tls:{key:await readFile(key),cert:await readFile(cert)},
-  });
+  };
+  const direct = id === 'nas' ? await (await import('./nas-server.mjs')).nasServer({...options,
+    decryptionKey:JSON.parse(await readFile(process.env.FAIRY_NAS_DECRYPT_FILE,'utf8')),
+    interopToken:process.env.FAIRY_INTEROP_TOKEN, modelToken:process.env.MODEL_ADMIN_TOKEN,
+  }) : await directServer({...options,id,...await bridgeOptions()});
   await listen(direct,origin,bind);
   console.log('Fairy Direct',id,origin);
 }

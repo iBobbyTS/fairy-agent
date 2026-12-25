@@ -10,6 +10,7 @@ export interface WorkerEnv {
   FAIRY_DIRECT_ORIGINS?: string;
   FAIRY_DIRECT_SIGNING_JWK?: string;
   FAIRY_DIRECT_ACCESS_AUD?: string;
+  FAIRY_NAS_ENCRYPTION_JWK?: string;
   FAIRY_CODE_TOKEN?: string;
   MAC1?: Fetcher;
   PC1?: Fetcher;
