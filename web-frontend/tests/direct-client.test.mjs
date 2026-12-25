@@ -91,6 +91,42 @@ test('auto chooses a route per target; cloud-only never probes and direct-only n
   assert.deepEqual(urls(), [direct + '/direct/challenge', direct + '/direct/challenge']);
 });
 
+test('LAN first, then VPN, then cloud, with independent tickets and pinned routes', async t => {
+  const lan = 'https://lan.example.test';
+  const both = {...pc, directOrigin: undefined, lanOrigin: lan, vpnOrigin: direct};
+  const challenge = '/direct/challenge';
+  const offline = () => { throw new TypeError('offline'); };
+  const {calls, routes, urls} = browser(t, {[lan + challenge]: offline});
+  const client = createCodeClient([both], 'auto');
+  const vpn = await client.status('pc1');
+  assert.equal(vpn.route, 'vpn');
+  assert.deepEqual(urls().slice(0, 2), [lan + challenge, direct + challenge]);
+  assert.equal(JSON.parse(calls[2].options.body).target, 'code:pc1:vpn');
+  routes[lan + challenge] = {nonce: 'l'};
+  routes[lan + '/direct/session'] = {expiresAt: Date.now() + 900_000};
+  routes[lan + status] = {...pc, ui: lan + '/devices/pc1/', state: 'ready'};
+  assert.equal((await client.status('pc1', 'vpn')).route, 'vpn');
+  assert.equal((await client.status('pc1')).route, 'lan');
+  assert.equal(JSON.parse(calls.filter(x => x.url === ticket).at(-1).options.body).target, 'code:pc1:lan');
+  await client.request(vpn, status, {});
+  assert.equal(urls().at(-1), direct + status);
+  routes[lan + challenge] = routes[direct + challenge] = offline;
+  calls.length = 0;
+  assert.equal((await createCodeClient([both], 'auto').status('pc1')).route, 'cloud');
+  assert.deepEqual(urls(), [lan + challenge, direct + challenge, status]);
+  for (const mode of ['lan', 'vpn']) {
+    calls.length = 0;
+    saveConnectionMode(mode);
+    assert.equal(readConnectionMode(), mode);
+    assert.equal((await createCodeClient([both], mode).status('pc1')).ui, null);
+    assert.deepEqual(urls(), [(mode === 'lan' ? lan : direct) + challenge]);
+  }
+  calls.length = 0;
+  routes[lan + challenge] = new Response(null, {status:403});
+  assert.equal((await createCodeClient([both], 'auto').status('pc1')).state, 'direct_error');
+  assert.deepEqual(urls(), [lan + challenge]);
+});
+
 test('HTTP errors, invalid responses and network errors after the initial probe cannot downgrade to cloud', async t => {
   const {urls, routes} = browser(t);
   for (const [url, failure] of [

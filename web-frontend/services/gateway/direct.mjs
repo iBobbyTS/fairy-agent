@@ -86,7 +86,7 @@ async function main() {
   if (!isIPv4(bind) || !/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(bind)) {
     throw Error('Bind to one private IPv4 interface, not a wildcard');
   }
-  const direct = await directServer({id,origin,portal,...await bridgeOptions(),
+  const direct = await directServer({id,route:process.env.FAIRY_DIRECT_ROUTE,origin,portal,...await bridgeOptions(),
     publicKey:JSON.parse(await readFile(verify,'utf8')), tls:{key:await readFile(key),cert:await readFile(cert)},
   });
   await listen(direct,origin,bind);

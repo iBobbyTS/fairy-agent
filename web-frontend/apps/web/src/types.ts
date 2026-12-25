@@ -3,6 +3,8 @@ export interface DeviceSummary {
   label: string;
   ui: string | null;
   directOrigin?: string;
+  lanOrigin?: string;
+  vpnOrigin?: string;
   state: string;
   restartStatus?: string | null;
   status?: number;
@@ -11,7 +13,7 @@ export interface DeviceSummary {
 }
 
 export interface Device extends DeviceSummary {
-  route?: 'direct' | 'cloud';
+  route?: 'direct' | 'lan' | 'vpn' | 'cloud';
   runningTasks?: number | null;
   lastCompletedAt?: number | null;
   activityError?: boolean;

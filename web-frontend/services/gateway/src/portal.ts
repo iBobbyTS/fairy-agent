@@ -68,7 +68,7 @@ export async function portalResponse(request: Request, url: URL, env: WorkerEnv,
   if (request.method === 'GET' && path === '/') {
     const {chat} = upstreams;
     const devices = await loadDevices();
-    const direct = devices.flatMap(device => device.directOrigin ? [device.directOrigin] : []);
+    const direct = devices.flatMap(d => [d.lanOrigin, d.vpnOrigin, d.directOrigin]).filter(Boolean);
     const policy = csp.replace(' __DEVICE_ORIGIN__', [codeOrigin, ...direct].filter(Boolean).map(origin => ' ' + origin).join(''))
       .replace("connect-src 'self'", ["connect-src 'self'", ...direct].join(' '));
     return new Response(render({

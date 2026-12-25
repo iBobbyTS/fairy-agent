@@ -1,12 +1,12 @@
 import type {Device, DeviceSummary} from './types.ts';
 
-export type ConnectionMode = 'auto' | 'direct' | 'cloud';
+export type ConnectionMode = 'auto' | NonNullable<Device['route']>;
 const modeKey = 'fairy.code.connection';
 
 export function readConnectionMode(): ConnectionMode {
   try {
     const value = localStorage.getItem(modeKey);
-    if (value === 'direct' || value === 'cloud') return value;
+    if (value === 'direct' || value === 'lan' || value === 'vpn' || value === 'cloud') return value;
   } catch {}
   return 'auto';
 }
@@ -87,57 +87,74 @@ function directSession(target: string, origin: string, signal: AbortSignal) {
   return {connect, request};
 }
 
-// The initial Portal payload owns both origins for the entire lifetime of a policy.
+type Route = NonNullable<Device['route']>;
+type PrivateRoute = Exclude<Route, 'cloud'>;
+function routes(device: DeviceSummary, mode: ConnectionMode): Route[] {
+  if (mode !== 'auto' && mode !== 'direct') return [mode];
+  const result: Route[] = [];
+  if (device.lanOrigin) result.push('lan');
+  if (device.vpnOrigin) result.push('vpn');
+  if (device.directOrigin) result.push('direct');
+  if (mode === 'auto' && device.ui) result.push('cloud');
+  return result.length ? result : [mode === 'auto' ? 'cloud' : 'direct'];
+}
+
+// Each route owns its ticket, session, cookie origin and renewal.
 export function createCodeClient(initial: DeviceSummary[], mode: ConnectionMode) {
   const controller = new AbortController();
   const {signal} = controller;
   const sessions = new Map<string, ReturnType<typeof directSession>>();
-  function session(id: string, origin: string) {
-    let client = sessions.get(id);
+  function session(device: DeviceSummary, route: PrivateRoute) {
+    const target = 'code:' + device.id + (route === 'direct' ? '' : ':' + route);
+    let client = sessions.get(target);
     if (!client) {
-      client = directSession('code:' + id, origin, signal);
-      sessions.set(id, client);
+      const origin = device[`${route}Origin`];
+      if (!origin) throw Error('Unconfigured route');
+      client = directSession(target, origin, signal);
+      sessions.set(target, client);
     }
     return client;
   }
 
   function cloud(path: string, options: RequestInit) {
     signal.throwIfAborted();
-    if (mode === 'direct') throw Error('Cloud disabled');
+    if (mode !== 'auto' && mode !== 'cloud') throw Error('Cloud disabled');
     return fetch(path, {...options, credentials: 'same-origin', signal: AbortSignal.any([signal, options.signal ?? AbortSignal.timeout(10000)])});
   }
 
-  async function status(id: string, pinned?: Device['route']): Promise<Device> {
+  async function status(id: string, pinned?: Route): Promise<Device> {
     const device = initial.find(item => item.id === id)!;
-    const {directOrigin} = device;
     const path = '/api/devices/' + id + '/status';
-    let route: Device['route'] = mode === 'auto' ? pinned ?? (directOrigin ? 'direct' : 'cloud') : mode;
-    const unavailable = (state: string) => ({...device, state, route, ui: null});
-    try {
-      if (route === 'direct') {
-        if (!directOrigin) return unavailable('not_configured');
-        try {
-          await session(id, directOrigin).connect();
-        } catch (error) {
-          if (!(error instanceof ChallengeUnreachable) || pinned || mode !== 'auto' || !device.ui) throw error;
-          route = 'cloud';
+    const candidates = pinned ? [pinned] : routes(device, mode);
+    for (const route of candidates) {
+      const unavailable = (state: string) => ({...device, state, route, ui: null});
+      const origin = route === 'cloud' ? undefined : device[`${route}Origin`];
+      const ui = route === 'cloud' ? device.ui : origin && origin + '/devices/' + id + '/';
+      if (!ui) return unavailable('not_configured');
+      try {
+        const client = route === 'cloud' ? undefined : session(device, route);
+        if (client) {
+          try { await client.connect(); } catch (error) {
+            if (error instanceof ChallengeUnreachable && !signal.aborted && route !== candidates.at(-1)) continue;
+            throw error;
+          }
         }
+        const response = client ? await client.request(path) : await cloud(path, {});
+        const value: DeviceSummary = await json(response);
+        if (value.id !== id || value.ui !== ui || typeof value.state !== 'string') throw Error('Invalid device status');
+        return {...device, route, ui, state: value.state, restartStatus: value.restartStatus ?? null};
+      } catch (error) {
+        return unavailable(route !== 'cloud' && !(error instanceof ChallengeUnreachable) ? 'direct_error' : 'connector_offline');
       }
-      if (route === 'cloud' && !device.ui) return unavailable('not_configured');
-      const ui = route === 'direct' ? directOrigin + '/devices/' + id + '/' : device.ui;
-      const response = route === 'direct' ? await sessions.get(id)!.request(path) : await cloud(path, {});
-      const value: DeviceSummary = await json(response);
-      if (value.id !== id || value.ui !== ui || typeof value.state !== 'string') throw Error('Invalid device status');
-      return {...device, route, ui, state: value.state, restartStatus: value.restartStatus ?? null};
-    } catch (error) {
-      return unavailable(route === 'direct' && !(error instanceof ChallengeUnreachable) ? 'direct_error' : 'connector_offline');
     }
+    throw Error('Missing Code route');
   }
 
   async function request(device: Device, path: string, options: RequestInit) {
+    const target = initial.find(item => item.id === device.id);
+    if (!target || !device.route || !routes(target, mode).includes(device.route)) throw Error('No connection');
     if (device.route === 'cloud') return cloud(path, options);
-    const client = sessions.get(device.id);
-    if (!client || device.route !== 'direct') throw Error('No direct connection');
+    const client = session(target, device.route);
     await client.connect();
     return client.request(path, options);
   }

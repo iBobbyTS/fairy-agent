@@ -43,6 +43,27 @@ test('Portal bootstrap does not probe VPC; only the configured Access applicatio
   assert.equal(tunnel,0);
 });
 
+test('LAN and VPN have separate audiences, hosts and CSP entries',async()=>{
+  const lan = 'https://pc1.lan.example.test:9443', vpn = 'https://pc1.vpn.example.test:9443';
+  const origins = {'code:pc1:lan':lan, 'code:pc1:vpn':vpn};
+  const config = {...env,FAIRY_DIRECT_ORIGINS:JSON.stringify(origins)};
+  const page = await worker.fetch(new Request(portal),config,ctx);
+  const html = await page.text();
+  for (const name of ['lanOrigin','vpnOrigin']) assert.ok(html.includes(name));
+  for (const url of [lan,vpn]) assert.ok(page.headers.get('content-security-policy').includes(url));
+  const ver = await ticketVerifier(publicKey,portal,lan,'code:pc1:lan');
+  const nonce = ver.challenge();
+  const issue = target => worker.fetch(new Request(portal+'/api/direct/ticket',{method:'POST',
+    headers:{origin:portal,'content-type':'application/json'},body:JSON.stringify({target,nonce}),
+  }),config,ctx);
+  assert.equal((await issue('code:pc1')).status,403);
+  assert.equal(await ver.redeem((await (await issue('code:pc1:vpn')).json()).ticket),undefined);
+  assert.equal(await ver.redeem((await (await issue('code:pc1:lan')).json()).ticket),'operator');
+  for (const conflict of [{'code:pc1':direct},{'code:pc1:vpn':lan}]) {
+    await assert.rejects(worker.fetch(new Request(portal),{...env,FAIRY_DIRECT_ORIGINS:JSON.stringify({...origins,...conflict})},ctx));
+  }
+});
+
 test('tickets are origin-, target-, nonce- and time-bound and consumed exactly once',async t=>{
   let now = Date.now();
   t.mock.method(Date,'now',()=>now);

@@ -11,16 +11,19 @@ export function directDirectory(env: WorkerEnv, devices: DeviceConfig[], portal:
   if (!env.FAIRY_DIRECT_ORIGINS || portal.origin !== 'https://' + env.APP_HOST || env.PORTAL_LOCAL_PREVIEW) return directory;
   const config = JSON.parse(env.FAIRY_DIRECT_ORIGINS);
   for (const device of devices) {
-    const target = 'code:' + device.id;
-    const origin = config[target];
-    if (origin === undefined) continue;
-    const url = new URL(origin);
-    if (url.origin !== origin || url.protocol !== 'https:' || !/^[a-z0-9.-]+$/.test(url.hostname) ||
-        [env.APP_HOST, env.DSH_DEVICE_HOST, env.DSH_FORWARD_HOST].includes(url.hostname) ||
-        [...directory.values()].some(value => new URL(value).hostname === url.hostname)) {
-      throw Error('Invalid private device origin');
+    const base = 'code:' + device.id;
+    const targets = [base, base + ':lan', base + ':vpn'].filter(key => Object.hasOwn(config, key));
+    if (targets.includes(base) && targets.length > 1) throw Error('Ambiguous private device routes');
+    for (const target of targets) {
+      const origin = config[target];
+      const url = new URL(origin);
+      if (url.origin !== origin || url.protocol !== 'https:' || !/^[a-z0-9.-]+$/.test(url.hostname) ||
+          [env.APP_HOST, env.DSH_DEVICE_HOST, env.DSH_FORWARD_HOST].includes(url.hostname) ||
+          [...directory.values()].some(value => new URL(value).hostname === url.hostname)) {
+        throw Error('Invalid private device origin');
+      }
+      directory.set(target, origin);
     }
-    directory.set(target, origin);
   }
   return directory;
 }

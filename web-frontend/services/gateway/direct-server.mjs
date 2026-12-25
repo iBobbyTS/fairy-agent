@@ -100,13 +100,14 @@ function relaySocket(req, socket, head, path, host, port, key, session) {
   upstream.end();
 }
 
-export async function directServer({id, origin, portal, publicKey, bridgeKey, port=39391, tls, lifetime=900_000}) {
+export async function directServer({id, route, origin, portal, publicKey, bridgeKey, port=39391, tls, lifetime=900_000}) {
   const device = DEVICE_BY_ID.get(id);
   const host = new URL(origin).host;
   const valid = value => new URL(value).origin === value && (tls ? value.startsWith('https://') : /^http:\/\/127\.0\.0\.1:\d+$/.test(value));
   if (!device || !bridgeKey || !valid(origin) || !valid(portal) || origin === portal ||
       (tls && new URL(origin).hostname === new URL(portal).hostname)) throw Error('Invalid direct server configuration');
-  const verifier = await ticketVerifier(publicKey, portal, origin, 'code:'+id);
+  if (route !== undefined && route !== 'lan' && route !== 'vpn') throw Error('Invalid private route');
+  const verifier = await ticketVerifier(publicKey, portal, origin, 'code:'+id+(route ? ':'+route : ''));
   const env = {[device.binding]:loopbackBridge(port,host), [device.key]:bridgeKey};
   const api = '/api/devices/'+id;
   const name = (tls ? '__Host-' : '') + 'fairy-direct-'+id;

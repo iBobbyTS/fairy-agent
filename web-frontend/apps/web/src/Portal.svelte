@@ -62,7 +62,7 @@
   let {devices: initialDevices, chat}: PortalProps = $props();
   // Removing the last private destination must not silently undo a saved Direct-only policy.
   const savedMode = readConnectionMode();
-  const hasDirect = untrack(() => initialDevices.some(device => device.directOrigin) || (initialDevices.length > 0 && savedMode === 'direct'));
+  const hasDirect = untrack(() => initialDevices.some(d => d.lanOrigin || d.vpnOrigin || d.directOrigin) || (initialDevices.length > 0 && !['auto', 'cloud'].includes(savedMode)));
   let connectionMode = $state<ConnectionMode>(hasDirect ? savedMode : 'auto');
   let client: ReturnType<typeof createCodeClient> | undefined;
   const pendingStatus = new Set<Device>();
@@ -414,7 +414,7 @@
     }
     if (force || frame.getAttribute('src') !== url) {
       frame.style.visibility = 'hidden';
-      if (hasDirect) frame.allow = framePermissions + (selected?.route === 'direct' ? '; local-network' : '');
+      if (hasDirect) frame.allow = framePermissions + (selected?.route && selected.route !== 'cloud' ? '; local-network' : '');
       frame.src = url;
     }
     if (targetSession && location.hash === '#code/' + current + '/' + targetSession) {
@@ -442,7 +442,7 @@
     devices = initialDevices.map(device => ({
       ...device, lastCompletedAt: activity.cachedCompletion(device.id),
       ...(hasDirect ? {state: 'connecting', ui: null, route: connectionMode === 'auto'
-        ? device.directOrigin ? 'direct' as const : 'cloud' as const : connectionMode} : {}),
+        ? device.lanOrigin ? 'lan' as const : device.vpnOrigin ? 'vpn' as const : device.directOrigin ? 'direct' as const : 'cloud' as const : connectionMode} : {}),
     }));
   }
 
@@ -476,7 +476,7 @@
     const value = await activeClient.status(device.id, pinned);
     pendingStatus.delete(device);
     if (activeClient !== client) return;
-    if (selected === device && pinned === 'direct' && frame.hasAttribute('src') && value.state !== 'ready') {
+    if (selected === device && pinned && pinned !== 'cloud' && frame.hasAttribute('src') && value.state !== 'ready') {
       refreshFailed = true;
       return;
     }
@@ -694,7 +694,11 @@
       {t('connection')}
       <select id="connection-mode" value={connectionMode} onchange={event => changeMode(event.currentTarget.value as ConnectionMode)}>
         <option value="auto">{t('auto')}</option>
-        <option value="direct">{t('directOnly')}</option>
+        <option value="lan">{t('lanOnly')}</option>
+        <option value="vpn">{t('vpnOnly')}</option>
+        {#if connectionMode === 'direct' || initialDevices.some(d => d.directOrigin)}
+          <option value="direct">{t('directOnly')}</option>
+        {/if}
         <option value="cloud">{t('cloudOnly')}</option>
       </select>
     </label>

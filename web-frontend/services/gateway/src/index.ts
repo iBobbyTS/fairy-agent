@@ -112,6 +112,8 @@ export default {
     const initial=async()=>devices.map(d=>({
       id:d.id,label:d.label,state:'connecting',ui:origins.code ? origins.code+d.ui : null,
       directOrigin:directory.get('code:'+d.id),
+      lanOrigin:directory.get('code:'+d.id+':lan'),
+      vpnOrigin:directory.get('code:'+d.id+':vpn'),
     }));
     return (await portalResponse(request,url,env,upstreams,HEADERS,initial,origins.code))
       ??notFound();
