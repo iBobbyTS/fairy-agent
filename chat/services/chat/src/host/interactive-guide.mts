@@ -11,7 +11,7 @@ const hint = [
   'For an inline interactive widget, simulation, or useful interactive visualization, first read openui_reference unless its full syntax is already in context. Return the widget in an openui-v1 fence. Keep the conclusion in Markdown.',
 ].join('\n');
 
-export function createInteractiveGuide(spec: string, preview: boolean, onDemand = false) {
+export function createInteractiveGuide(spec: string, preview: boolean) {
   // Large number styles are Title sizes, not valid Text sizes. Keep the hint local to widget calls.
   const reference = spec + '\nFor a large value use Title(value, "2xl"). Text sizes stop at "lg"; do not copy Title sizes to Text.';
   const state = '\nFor inline editing, use a widget with actual editing controls. Chat can restore widget state, but changes do not update a source file or create a saved document. Never claim that arbitrary JavaScript runs in Markdown.';
@@ -24,7 +24,7 @@ export function createInteractiveGuide(spec: string, preview: boolean, onDemand 
     async execute() { return reference; },
   });
   function enabled(agent: Agent | undefined, visualization: Visualization) {
-    return onDemand && visualization === 'Default' && isDeepSeekChat(agent);
+    return visualization === 'Default' && isDeepSeekChat(agent);
   }
   return { tool, enabled,
     text(agent: Agent | undefined, visualization: Visualization) {

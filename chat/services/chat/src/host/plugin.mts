@@ -793,7 +793,7 @@ export function apply(ctx: Context) {
 
   const answerTimes = new Map<SessionId, Promise<number | null>>();
   const openUiPrompt = readFileSync(new URL('../openui-prompt.txt', import.meta.url), 'utf8');
-  const guide = createInteractiveGuide(openUiPrompt, Boolean(previewSocket), process.env.CHAT_ON_DEMAND_UI === '1');
+  const guide = createInteractiveGuide(openUiPrompt, Boolean(previewSocket));
   allowedTools.push(guide.tool.name);
 
   function answerTime(sessionId: SessionId) {

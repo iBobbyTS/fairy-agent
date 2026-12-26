@@ -18,7 +18,6 @@ services:
       - document-socket:/run/chat-documents:ro
     environment:
       CHAT_MODEL_PROVIDER: ${CHAT_MODEL_PROVIDER:-opencode-go}
-      CHAT_ON_DEMAND_UI: ${CHAT_ON_DEMAND_UI:-0}
       CHAT_MODEL_MANAGEMENT_URL: ${CHAT_MODEL_MANAGEMENT_URL:-}
       MODEL_SERVICE_TOKEN: ${MODEL_SERVICE_TOKEN:-}
       CHAT_HTTP_ENABLED: ${CHAT_HTTP_ORIGINS:-}

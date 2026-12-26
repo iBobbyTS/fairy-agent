@@ -21,16 +21,20 @@ test('interactive reference follows the answering model, active turn and visuali
     await ctx.plugin(plugin);
   }
   const spec = 'Widget library: full syntax and examples';
-  const guide = createInteractiveGuide(spec, true, true);
+  const guide = createInteractiveGuide(spec, true);
   const turns = registerTurnTools(ctx, [], undefined, undefined, guide);
   const { agent } = await ctx.agents.create({ sessionId: 'interactive',
     agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' } });
   const available = () => ctx.tools.get(guide.tool.name, agent);
   assert.equal(available(), undefined);
   const standard = createInteractiveGuide(spec, false);
-  assert.ok(standard.text(agent, 'Default').startsWith(spec));
+  assert.match(standard.text(agent, 'Default'), /openui_reference/);
+  assert.doesNotMatch(standard.text(agent, 'Default'), /preview_ui/);
+  assert.ok(!standard.text(agent, 'Default').includes(spec));
   assert.match(standard.text(agent, 'Default'), /restore widget state/);
-  assert.equal(standard.enabled(agent, 'Default'), false);
+  assert.equal(standard.enabled(agent, 'Default'), true);
+  assert.equal(standard.enabled(undefined, 'Default'), false);
+  assert.ok(standard.text(undefined, 'Default').startsWith(spec));
   turns.set(agent, { personalization: { visualization: 'Default' } });
   const hint = guide.text(agent, 'Default');
   assert.match(hint, /openui_reference/);
@@ -50,7 +54,7 @@ test('interactive reference follows the answering model, active turn and visuali
   agent.model.select({ provider: 'opencode-go', model: 'deepseek-v4.1-flash' });
   turns.set(agent, { personalization: { visualization: 'Default' } });
   assert.ok(available());
-  assert.doesNotMatch(createInteractiveGuide(spec, false, true).text(agent, 'Default'), /preview_ui/);
+  assert.doesNotMatch(standard.text(agent, 'Default'), /preview_ui/);
   turns.set(agent);
   assert.equal(available(), undefined);
 });
