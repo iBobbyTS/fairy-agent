@@ -68,6 +68,14 @@ class ImageTest(unittest.TestCase):
 
 @unittest.skipUnless(IN_IMAGE, "Run inside the built executor task image.")
 class CapabilityManifestTests(ImageTest):
+    def test_task_entrypoint_is_readable_but_not_owned_by_the_build_user(self):
+        for name in ("runner.py", "capabilities.py", "file-guide.md"):
+            with self.subTest(name=name):
+                path = IMAGE_ROOT / name
+                self.assertTrue(path.read_bytes())
+                self.assertEqual(path.stat().st_uid, 0)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+
     def test_manifest_reflects_document_toolchain(self):
         manifest = json.loads((IMAGE_ROOT / "capabilities.json").read_text(encoding="utf-8"))
         for name in ("ffmpeg", "ffprobe", "pdfimages", "pdffonts", "pdfinfo", "pdftoppm", "pdftotext", "qpdf"):

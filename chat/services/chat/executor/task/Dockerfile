@@ -12,12 +12,13 @@ RUN apt-get update \
 RUN python3 -m pip install --no-cache-dir --disable-pip-version-check --break-system-packages \
         'python-docx==1.2.0' 'python-pptx==1.0.2' 'reportlab==4.3.1'
 
-COPY runner.py capabilities.py /opt/chat-executor/
+RUN install -d -m 0755 /opt/chat-executor
+COPY --chown=0:0 --chmod=0644 runner.py capabilities.py /opt/chat-executor/
 RUN mkdir -p /input /out /work \
     && /usr/bin/python3 -I -B /opt/chat-executor/capabilities.py > /opt/chat-executor/capabilities.json
 
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 WORKDIR /work
-COPY --chmod=0644 file-guide.md /opt/chat-executor/file-guide.md
+COPY --chown=0:0 --chmod=0644 file-guide.md /opt/chat-executor/file-guide.md
 USER 65534:65534
 ENTRYPOINT ["/usr/bin/python3", "-I", "-B", "/opt/chat-executor/runner.py"]
