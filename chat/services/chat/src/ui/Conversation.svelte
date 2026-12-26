@@ -2,7 +2,7 @@
   import { language, t } from './i18n';
   import TimeText from '@agent/ui/TimeText.svelte';
   import { chatText } from './locale-text';
-  import { flushSync, tick, untrack, type Snippet } from 'svelte';
+  import { flushSync, onDestroy, tick, untrack, type Snippet } from 'svelte';
   import {
     availableChoice, canRetryRequest, messageOf, request, readDraft, storeDraft, type ChatFile, type DraftArtifact, type ForkResult, type SentArtifact, type MessageRow, type ModelCatalog, type ModelChoice,
     type RowArtifact,
@@ -13,7 +13,8 @@
   import type { IconName } from './icons';
   import Composer from './Composer.svelte';
   import AssistantContent from './AssistantContent.svelte';
-  import { saveBranchWidgets } from './widget-state';
+  import { forkAttempt, hasForkDestination, hasTurnDestination, pendingForks, pendingTurns, rememberFork, rememberTurn,
+    saveBranchWidgets, type PendingFork, type TurnRequest } from './widget-state';
   import FileCards from './FileCards.svelte';
   import FilePreview from './FilePreview.svelte';
   import { chatFileText, chatFileUrl } from './file-links';
@@ -426,21 +427,79 @@
     return () => clearTimeout(timer);
   });
 
-  async function perform<T>(action: string, body: object, onSuccess?: (result: T) => void, method = 'POST') {
+  let unresolved = $state.raw(untrack(() => pendingForks(path)));
+  let turns = $state.raw(untrack(() => pendingTurns(path)));
+  let mounted = true;
+  onDestroy(() => { mounted = false; });
+
+  async function post(send: () => Promise<void>, retry: () => void) {
     if (posting) return;
     posting = true;
     const version = snapshot?.version;
     error = null;
     try {
-      if (action === 'fork') await saveBranchWidgets(path);
-      const result = await request<T>(path + '/' + action, body, method);
-      onSuccess?.(result);
+      await send();
     } catch (cause) {
-      error = { text: messageOf(cause), version,
-        retry: canRetryRequest(cause) ? () => void perform(action, body, onSuccess, method) : undefined };
+      error = { text: messageOf(cause), version, retry: canRetryRequest(cause) ? retry : undefined };
     } finally {
       posting = false;
     }
+  }
+
+  function perform<T>(action: string, body: object, onSuccess?: (result: T) => void, method = 'POST') {
+    return post(async () => {
+      const result = await request<T>(path + '/' + action, body, method);
+      onSuccess?.(result);
+    }, () => void perform(action, body, onSuccess, method));
+  }
+
+  type ForkRequest = TurnRequest | { mode: 'fork'; messageId: number } | { mode: 'retry'; messageId: number };
+
+  function forkMessage(body: ForkRequest, retry?: PendingFork) {
+    return post(async () => {
+      const widgetVersions = await saveBranchWidgets(path);
+      if (!mounted || widgetVersions === false) return;
+      if (widgetVersions === 'hidden') throw new Error($t(chatText.reviewEarlierInteraction));
+      if (widgetVersions === 'changed') throw new Error($t(chatText.saveInteractiveBeforeFork));
+      const { mode, messageId } = body;
+      const payload = Object.keys(widgetVersions).length ? { ...body, widgetVersions } : body;
+      // Retrying a failed generation is a distinct host operation, not a replay of an edit.
+      const attempt = mode === 'retry' ? undefined : forkAttempt(widgetVersions, retry);
+      function clear() {
+        if (mode === 'fork') unresolved = rememberFork(path, messageId);
+        else turns = rememberTurn(path, messageId);
+      }
+      if (mode !== 'retry') {
+        if (!attempt) {
+          clear();
+          throw new Error($t(mode === 'fork' ? chatText.forkSnapshotChanged : chatText.turnSnapshotChanged));
+        }
+        if (mode === 'fork') unresolved = rememberFork(path, messageId, attempt);
+        else turns = rememberTurn(path, messageId, { ...attempt, body });
+      }
+      let result: ForkResult;
+      try {
+        result = await request<ForkResult>(path + '/fork', attempt ? { ...payload, operationId: attempt.operationId } : payload,
+          'POST', attempt ? AbortSignal.timeout(15000) : undefined);
+      } catch (cause) {
+        const status = cause instanceof Error && 'status' in cause ? cause.status : undefined;
+        if (attempt) {
+          // A gateway error or a lost body says nothing about the original commit. A
+          // concurrent retry can also hit the parent lock while the first POST finishes.
+          if (!mounted || typeof status !== 'number' || status === 408 || status >= 500 || canRetryRequest(cause) ||
+              (retry && status === 409)) return;
+          clear();
+        }
+        if (status === 412) throw new Error($t(chatText.retryChangedInteraction));
+        throw cause;
+      }
+      if (attempt) {
+        if (!mounted || !(body.mode === 'fork' || body.mode === 'retry' ? hasForkDestination(result)
+          : hasTurnDestination(result, path, branchId, body))) return;
+        clear();
+      }
+      onFork(result);
+    }, () => void forkMessage(body, retry));
   }
 
   async function copy(row: MessageRow, text = row.text) {
@@ -594,7 +653,7 @@
     const actions: { label: string; run: () => void }[] = [];
     if (resume !== null) actions.push({ label: $t(chatText.continue), run: () => continueAnswer(resume) });
     if (retry !== null) actions.push({
-      label: $t(chatText.retry), run: () => void perform('fork', { mode: 'retry', messageId: retry, ...modelPayload }, onFork),
+      label: $t(chatText.retry), run: () => void forkMessage({ mode: 'retry', messageId: retry, ...modelPayload }),
     });
     return actions;
   });
@@ -645,7 +704,7 @@
   function saveEdit(event: SubmitEvent, messageId: number) {
     event.preventDefault();
     if (!disabled && !busy && edit?.id === messageId && (edit.text.trim() || edit.hasFiles)) {
-      void perform('fork', { mode: 'edit', messageId, text: edit.text, ...modelPayload }, onFork);
+      void forkMessage({ mode: 'edit', messageId, text: edit.text, ...modelPayload });
     }
   }
 
@@ -779,6 +838,7 @@
             <ScheduleCard task={row.task} apiBase={apiBase} />
           </li>
         {:else}
+          {@const turn = turns[row.id]}
           {@const editing = row.role === 'user' && edit?.id === row.id ? edit : null}
           {@const ownsTurn = row.role === 'assistant' && row.id === currentAnswer}
           <li class={'ac-message ac-' + row.role} data-turn={pagerRow?.boundary ?? row.boundary} data-message={row.id >= 0 ? row.id : undefined} data-role={row.role}>
@@ -871,11 +931,11 @@
                 {/if}
                 {#if row.role === 'assistant' && row.canRegenerate}
                   <IconButton icon="retry" label={$t(chatText.retry)} disabled={disabled || busy} onclick={() =>
-                    perform('fork', { mode: 'regenerate', messageId: row.id, ...modelPayload }, onFork)} />
+                    forkMessage({ mode: 'regenerate', messageId: row.id, ...modelPayload })} />
                 {/if}
                 {#if row.role === 'assistant' && (row.canRegenerate || row.canFork)}
                   <IconButton icon="fork" label={$t(chatText.fork)} disabled={disabled || busy} onclick={() =>
-                    perform('fork', { mode: 'fork', messageId: row.id }, onFork)} />
+                    forkMessage({ mode: 'fork', messageId: row.id })} />
                 {/if}
                 {#if row.role === 'user' && row.steering}<span class="ac-queue-status" role="img" aria-label={$t(chatText.insertedIntoReply)} title={$t(chatText.insertedIntoReply)}><Icon name="send" /></span>{/if}
                 <TimeText value={row.time} locale={$language} class="ac-message-time" />
@@ -884,10 +944,21 @@
                 {#if editing}
                   <form id={editFormId} class="ac-edit-actions" onsubmit={event => saveEdit(event, row.id)}>
                     <button class="ac-text-button" type="button" onclick={() => cancelEdit(row.id)}>{$t(chatText.cancel)}</button>
-                    <button class="ac-text-button ac-primary" disabled={disabled || busy || (!editing.text.trim() && !editing.hasFiles)}>{$t(chatText.saveAndSend)}</button>
+                    <button class="ac-text-button ac-primary" disabled={disabled || busy || (!editing.text.trim() && !editing.hasFiles)}>{$t(turn ? chatText.sendNewVersion : chatText.saveAndSend)}</button>
                   </form>
                 {/if}
               </div>
+              {/if}
+              {#if turn && !posting}
+                <AssistantNotice text={$t(turn.body.mode === 'edit' ? chatText.editUnknown : chatText.regenerationUnknown)} alert disabled={disabled || busy}
+                  actions={[
+                    { label: $t(turn.body.mode === 'edit' ? chatText.retryEdit : chatText.retryRegeneration), run: () => void forkMessage(turn.body, turn) },
+                    { label: $t(chatText.dismiss), run: () => turns = rememberTurn(path, row.id) },
+                  ]} />
+              {/if}
+              {#if row.role === 'assistant' && !posting && unresolved[row.id]}
+                <AssistantNotice text={$t(chatText.forkUnknown)} alert disabled={disabled || busy}
+                  action={{ label: $t(chatText.retryFork), run: () => void forkMessage({ mode: 'fork', messageId: row.id }, unresolved[row.id]) }} />
               {/if}
           </li>
         {/if}

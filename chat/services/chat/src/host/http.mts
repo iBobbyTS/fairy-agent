@@ -1,5 +1,6 @@
 import { previewKind, type createDocuments } from './documents.mjs';
 import { pipeline } from 'node:stream/promises';
+import { createHash } from 'node:crypto';
 import { appPrompt, sandboxOrigin } from './html-app.mjs';
 import { personalizationPrompt, type Personalization } from './personalization.mjs';
 import type { loadModelSettings } from './model-settings.mjs';
@@ -106,6 +107,10 @@ export class HttpError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
   }
+}
+
+export function widgetVersion(value: unknown) {
+  return createHash('sha256').update(JSON.stringify(value ?? null)).digest('base64url');
 }
 
 function json(res: ServerResponse, status: number, value: unknown) {
@@ -720,8 +725,10 @@ export function startHttp(ctx: Context, chat: ChatRoutes) {
         }
         const widget = action.match(/^widgets\/(\d+)\/(\d+)$/);
         if (widget && (method === 'GET' || method === 'PUT')) {
-          return json(res, 200, await view.widget(Number(widget[1]), Number(widget[2]),
-            method === 'PUT' ? await body(req) : undefined));
+          const value = await view.widget(Number(widget[1]), Number(widget[2]),
+            method === 'PUT' ? await body(req) : undefined);
+          res.setHeader('X-Widget-Version', widgetVersion(value));
+          return json(res, 200, value);
         }
         if (method === 'GET') {
           const query = new URL(req.url!, 'http://localhost').searchParams;

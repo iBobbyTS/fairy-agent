@@ -14,7 +14,7 @@ import type {} from '@deepseek-ai/dsh-token-meter';
 import { clipExcerpt, frozenReferences, referenceBlock, referenceTargets, type ChatReference } from './chat-references.mjs';
 import { readFileSync } from 'node:fs';
 import { Readable } from 'node:stream';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-credentials';
@@ -63,7 +63,7 @@ import { chatData } from './chat-data.mjs';
 import type { DisplayTable } from './display-table.mjs';
 import { createScheduledTasks, ScheduledTaskError, type ScheduledTask } from './scheduled-tasks.mjs';
 import { scheduledTaskTools } from './scheduled-task-tools.mjs';
-import { HttpError, startHttp, type RequestBody, type SnapshotRow } from './http.mjs';
+import { HttpError, startHttp, widgetVersion, type RequestBody, type SnapshotRow } from './http.mjs';
 import { createResourceCatalog } from './resource-catalog.mjs';
 import { createResourceUploads } from './resource-upload-http.mjs';
 import { createResourceLibrary } from './resource-library.mjs';
@@ -1488,7 +1488,7 @@ export function apply(ctx: Context) {
       collectionId: current.membership?.collectionId ?? null,
       visitedBranches: current.visitedBranches ?? [],
       lastCompletedAt: times.reduce<number | null>((latest, time) => time !== null && (latest === null || time > latest) ? time : latest, null),
-      branches: thread.branches.map(({ sessionId, ...branch }) => branch),
+      branches: thread.branches.map(({ sessionId, turnReceipt, ...branch }: VersionBranch) => branch),
     };
   }
 
@@ -1503,6 +1503,11 @@ export function apply(ctx: Context) {
     store.save(thread);
     return publicThread(thread);
   }
+
+  // Receipts are saved with the created thread or version, never included in PublicThread.
+  type Receipt = { key: string; fingerprint: string };
+  type ForkThread = Thread & { forkReceipt?: Receipt };
+  type VersionBranch = Branch & { turnReceipt?: Receipt };
 
   async function fork(threadId: string, branch: Branch, state: BranchState, body: RequestBody) {
     dispatchable(state);
@@ -1528,6 +1533,49 @@ export function apply(ctx: Context) {
         original?.type === 'user/message' ? frozenReferences(original.data.content) : [];
       const blocks = choice ? [...await attachmentBlocks(ids, choice), ...artifacts, ...referenceBlock(refs)] : [];
       const boundary = newThread ? point.forkBoundary : point.boundary;
+      // Check and capture the same snapshot before creating a child. A later write belongs only to the parent.
+      const snapshot = widgets.read(state.agent.id) ?? {};
+      const versions = body.widgetVersions;
+      if (versions !== undefined && (!versions || typeof versions !== 'object' || Array.isArray(versions))) {
+        throw new HttpError(400, 'Invalid widget versions.');
+      }
+      const conditions = Object.entries(versions ?? {});
+      for (const [key, version] of conditions) {
+        if (!/^[0-9]+:[0-9]+$/.test(key) || typeof version !== 'string') throw new HttpError(400, 'Invalid widget version.');
+      }
+      // Under the parent branch lock, a replay can only open the original child. Never infer
+      // intent from the message, title or widget values alone. Legacy requests always create.
+      let receipt: Receipt | undefined;
+      if (body.operationId !== undefined) {
+        if ((!newThread && body.mode !== 'edit' && body.mode !== 'regenerate') ||
+            typeof body.operationId !== 'string' || !/^[a-f0-9]{32}$/.test(body.operationId)) {
+          throw new HttpError(400, 'Invalid fork operation.');
+        }
+        const key = `${threadId}/${branch.id}/${body.operationId}`;
+        const inputs = newThread ? [messageId, conditions.sort()] :
+          [body.mode, messageId, text, body.model, body.reasoningEffort, conditions.sort()];
+        const fingerprint = createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
+        if (newThread) {
+          const threads: ForkThread[] = store.threads;
+          const prior = threads.find(item => item.forkReceipt?.key === key);
+          if (prior) {
+            if (prior.forkReceipt?.fingerprint !== fingerprint) throw new HttpError(409, 'Fork request changed.');
+            return { thread: await publicThread(prior), branchId: prior.branches[0]!.id };
+          }
+        } else {
+          const thread = getThread(threadId);
+          const versions: VersionBranch[] = thread.branches;
+          const prior = versions.find(item => item.turnReceipt?.key === key);
+          if (prior) {
+            if (prior.turnReceipt?.fingerprint !== fingerprint) throw new HttpError(409, 'Turn request changed.');
+            return { thread: await publicThread(thread), branchId: prior.id };
+          }
+        }
+        receipt = { key, fingerprint };
+      }
+      for (const [key, version] of conditions) {
+        if (widgetVersion(snapshot[key]) !== version) throw new HttpError(412, 'Interactive answer changed. Review it before branching.');
+      }
       const inheritedEventCount = SessionLogOffset(boundary === undefined ? 0 : boundary + 1);
       const child = await create({
         seed: boundary === undefined ? [] : buildForkSeed(cut.events, boundary),
@@ -1536,21 +1584,21 @@ export function apply(ctx: Context) {
         meta: { cwd, parentSession: state.agent.id, isSeeded: true },
       }, choice);
       if (boundary !== undefined) {
-        const inherited = Object.entries(widgets.read(state.agent.id) ?? {}).filter(([key]) =>
+        const inherited = Object.entries(snapshot).filter(([key]) =>
           Number(key.split(':')[0]) <= boundary);
         if (inherited.length) widgets.write(child.agent.id, Object.fromEntries(inherited));
       }
-      const newBranch: Branch = {
+      const newBranch: VersionBranch = {
         id: randomUUID(), sessionId: child.agent.id,
         title: newThread ? 'Original' : mode === 'edit' ? 'Edited branch' : 'Regenerated branch',
         ...(newThread ? {} : {
-          parentId: branch.id, mode, fromMessageId: messageId,
+          parentId: branch.id, mode, fromMessageId: messageId, turnReceipt: receipt,
           throughVersion: boundary === undefined ? 0 : boundary + 1,
         }),
       };
       const latest = getThread(threadId);
       if (newThread) {
-        const thread: Thread = { id: randomUUID(), title: threadTitle(latest) + ' (fork)', branches: [newBranch],
+        const thread: ForkThread = { id: randomUUID(), forkReceipt: receipt, title: threadTitle(latest) + ' (fork)', branches: [newBranch],
           membership: { source: 'fork', collectionId: latest.membership?.collectionId ?? null },
         };
         store.save(thread);
@@ -2038,15 +2086,19 @@ export function apply(ctx: Context) {
           const key = message + ':' + part;
           const records = widgets.read(state.agent.id) ?? {};
           if (!input) return records[key] ?? null;
-          const { values, createOnly } = input;
+          const { values, createOnly, expected } = input;
           if (!values || typeof values !== 'object' || Array.isArray(values) ||
               Buffer.byteLength(JSON.stringify(values)) > 16000 ||
-              (createOnly !== undefined && typeof createOnly !== 'boolean')) {
+              (createOnly !== undefined && typeof createOnly !== 'boolean') ||
+              (expected !== undefined && (createOnly || !expected || typeof expected !== 'object' || Array.isArray(expected) ||
+                Buffer.byteLength(JSON.stringify(expected)) > 16000))) {
             throw new HttpError(400, 'Invalid interactive answer state.');
           }
           // A browser that kept a state from before the server stored one creates the record with it. A record that
           // another device saved in the meantime is returned as it is, instead of being replaced.
           if (createOnly === true && Object.hasOwn(records, key)) return records[key];
+          // Compare and write synchronously in the same turn. Older clients may omit the precondition.
+          if (expected !== undefined && JSON.stringify(records[key]) !== JSON.stringify(expected)) return records[key] ?? null;
           records[key] = values as Record<string, unknown>;
           widgets.write(state.agent.id, records);
           return records[key];
