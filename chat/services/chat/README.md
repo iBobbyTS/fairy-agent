@@ -23,6 +23,24 @@ The standalone stack publishes Chat on host IPv4 loopback at 18781. The server v
 
 In standalone mode, Chat uses the catalog selected by `CHAT_MODEL_PROVIDER` (`opencode-go` by default, or `deepseek-official`). DeepSeek web search and fetch use the official key in either case.
 
+## Windows development (WSL 2 + Docker Desktop)
+
+For an isolated local session, use [test/windows-dev/dev.sh](test/windows-dev/dev.sh) instead of importing a provider. Run in a Linux checkout under WSL, with Node 24+, the Chat workspace dependencies (`npm ci` in `chat`), `openssl`, Docker Desktop (`docker.exe --context desktop-linux`) and the pinned local Chat image available. The Fairy development machine uses `~/.local/bin` for Node, `~/.local/replay/bin` for Python and `~/.agent-work/tooling/playwright/transfer` for the matching Chromium and WebKit builds. No global Docker context or WSL integration change is required.
+
+From the Windows project directory, pass its path as the second argument for the smoke test:
+
+```powershell
+$launcher = 'chat/services/chat/test/windows-dev/dev.sh'
+wsl.exe -d Fairy -u fairy --cd /home/fairy/fairy-work/agent --exec bash $launcher setup
+wsl.exe -d Fairy -u fairy --cd /home/fairy/fairy-work/agent --exec bash $launcher smoke $PWD.Path
+wsl.exe -d Fairy -u fairy --cd /home/fairy/fairy-work/agent --exec bash $launcher debug
+```
+
+- `setup` extracts just the profile dependency from the pinned image and builds a separate task image. A cold Docker build downloads dependencies. `doctor` checks dependencies and runs the image tests with networking off.
+- `start` serves [standalone Chat](http://127.0.0.1:18781/) with an empty temporary profile. Send `/demo` for an interactive slider. `debug` also starts the Node inspector on loopback port 9229 with inline source maps to the host TypeScript files. Restart to recompile changes. Stop with Ctrl+C. Never use personal data: this is a disposable development profile, not a live provider.
+- `build` builds and checks the UI, `test` runs the Chat and executor suites, `shell` opens a shell with the Linux toolchain on PATH. `bench` checks a sibling chat-dataset installation against its frozen offline evidence. Logs and exit codes are per invocation under `.agent-work/archive/`.
+- `smoke` uses ports 18783 and 18784 on loopback. The provider is a fixed local fixture. Browser interaction, upload, native tool calls, broker protocol, scheduler, Docker execution, file publication, download and fork are real. Only two fixed commands can run, on synthetic data. The test uses temporary certificates and a Windows scratch directory instead of production loopback quota disks. No daemon socket is mounted. This does not test the DSM virtual-machine pool, public networking or production credentials.
+
 ## Model management
 
 Fairy Web's Settings → Model is served by [Model Management](https://github.com/fairy-agent-system/model-management). The production Chat deployment mounts the Chat-specific published file read-only at `/run/fairy-models/models.json` and reads it via `CHAT_MODEL_PROJECTION`. Chat applies provider configuration and credentials to its local DSH profile, enforces its assigned model list, and talks to providers directly. Model Management may be offline while Chat continues using its published configuration.
