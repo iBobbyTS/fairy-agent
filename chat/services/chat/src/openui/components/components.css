@@ -36,6 +36,13 @@
   align-self: auto;
 }
 
+/* A wrapping form lays out lines before shrinking its inputs. Leave room for
+   the adjacent action rather than wrapping it onto a line of its own. */
+.ac-openui .openui-intelligent-row[style*="align-items: flex-end"][style*="flex-wrap: wrap"]
+  > .openui-intelligent-field:has(input):has(+ .openui-intelligent-button:not(.openui-intelligent-button--block)) {
+  max-width: 50%;
+}
+
 /* Keep groups of choices intact. A narrow row may wrap between controls instead
    of shrinking each group into a separate, undiscoverable horizontal scroller. */
 .ac-openui .openui-intelligent-row:has(> .openui-intelligent-segmented-control ~ .openui-intelligent-segmented-control) {

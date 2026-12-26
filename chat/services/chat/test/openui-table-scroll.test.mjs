@@ -178,7 +178,23 @@ test('a horizontally scrolled OpenUI table offers a way back to its first column
     await page.waitForFunction(() => document.querySelector('.openui-table-container').scrollLeft <= 1);
     await page.waitForFunction(() => !document.querySelector('.ac-openui-table-return'));
 
+    assert.equal(await container.evaluate(node => document.activeElement === node), true, 'return after a pan restores focus');
+
     if (full) {
+      // Finish the last pixel of the smooth return before starting a new gesture.
+      await page.waitForFunction(() => document.querySelector('.openui-table-container').scrollLeft === 0);
+      // A drag starting on the return control is not a tap. Keyboard activation still works.
+      await container.evaluate(node => { node.scrollLeft = 122; });
+      await returnButton.waitFor({ state: 'visible' });
+      const position = await returnButton.boundingBox();
+      await swipe(page, position.x + 20, position.x + position.width + 40, position.y + position.height / 2);
+      assert.equal((await geometry(container)).scrollLeft, 122, 'dragging off the button does not return the table');
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await returnButton.press('Enter');
+      await returnButton.waitFor({ state: 'detached' });
+      assert.equal((await geometry(container)).scrollLeft, 0, 'keyboard activation returns to the start');
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
+
       // Rows change (remove, then restore) without the fix forcibly resetting the user's horizontal position.
       await container.evaluate(node => { node.scrollLeft = 122; });
       await returnButton.waitFor({ state: 'visible' });

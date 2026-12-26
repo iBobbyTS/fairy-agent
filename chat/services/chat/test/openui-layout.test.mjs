@@ -77,7 +77,7 @@ async function renderedPage(browser, files, entry, css, width) {
 
 async function geometry(page) {
   return page.evaluate(() => [...document.querySelectorAll('.openui-intelligent-row')].map(row => {
-    const box = element => { const rect = element.getBoundingClientRect(); return { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right, height: rect.height }; };
+    const box = element => { const rect = element.getBoundingClientRect(); return { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right, width: rect.width, height: rect.height }; };
     const rowBox = box(row);
     const direct = [...row.children];
     const control = child => child.matches('input, button, .openui-select-trigger, .openui-intelligent-segmented-control')
@@ -147,6 +147,20 @@ test('Row align=end bottom-aligns labeled controls with unlabeled Button and Seg
     assert.ok(button && price, `${viewport}: add button and price input exist`);
     near(button.control.box.bottom, price.control.box.bottom, `${viewport}: add button aligns with price input bottom`);
     assert.ok(button.control.box.top < price.control.box.bottom && button.control.box.bottom > price.control.box.top, `${viewport}: add button shares a flex line with the price input`);
+
+    if (viewport === 'mobile') {
+      // The intrinsic width of the native input varies with the installed fonts.
+      for (const narrow of [320, 360, 393, width]) {
+        await page.setViewportSize({ width: narrow, height: 900 });
+        const row = (await geometry(page))[1];
+        const [name, price, action] = row.items.map(item => item.control.box);
+        near(price.bottom, action.bottom, `${narrow}: price and action share a baseline`);
+        assert.ok(price.right <= action.left && action.right <= row.box.right + 1, `${narrow}: controls fit without overlap`);
+        assert.ok(name.width > 0 && price.width >= 100, `${narrow}: controls remain usable`);
+      }
+      await page.getByText('Add row', { exact: true }).click();
+      await page.waitForFunction(() => document.querySelectorAll('.openui-intelligent-row')[1].querySelectorAll('input')[1].value === '1');
+    }
 
     // Other explicit alignments and the default Row keep upstream self alignment and are not stretched or shifted.
     for (const index of [2, 3, 4, 5]) {

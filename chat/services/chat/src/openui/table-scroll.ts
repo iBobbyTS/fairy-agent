@@ -18,6 +18,7 @@ export function withTableScroll<T extends { component: ComponentRenderer<any> }>
   function ScrollableTable(input: ComponentRenderProps) {
     const frameRef = useRef<HTMLDivElement | null>(null);
     const scrollerRef = useRef<HTMLElement | null>(null);
+    const tapping = useRef(false);
     const [overflow, setOverflow] = useState(false);
     const [scrolled, setScrolled] = useState(false);
 
@@ -64,6 +65,16 @@ export function withTableScroll<T extends { component: ComponentRenderer<any> }>
               ? createElement('button', {
                   type: 'button', className: 'ac-openui-table-return',
                   'aria-label': label, title: label, onClick: backToFirstColumn,
+                  // A tap during inertial scrolling can stop the fling without a click.
+                  // Handle only stationary, single-finger taps; leave pans and zoom to the browser.
+                  onTouchStart: event => { tapping.current = event.touches.length === 1; },
+                  onTouchMove: () => { tapping.current = false; },
+                  onTouchCancel: () => { tapping.current = false; },
+                  onTouchEnd: event => {
+                    if (!tapping.current || event.touches.length) return;
+                    event.preventDefault(); // Do not also synthesize a click.
+                    backToFirstColumn();
+                  },
                 },
                 createElement('svg', {
                   viewBox: '0 0 24 24', width: 14, height: 14, 'aria-hidden': true, focusable: 'false',
