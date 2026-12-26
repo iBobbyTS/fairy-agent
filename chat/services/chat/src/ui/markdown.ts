@@ -6,7 +6,7 @@ import { type ArtifactDirective, closedFence, parseArtifactDirective } from './a
 import { appendTableControls } from './table-controls';
 import 'katex/dist/katex.min.css';
 
-type Section = { code: string; language: string; html: string } | { html: string } | { artifact: ArtifactDirective };
+type Section = { code: string; language: string; html: string } | { html: string } | { artifact: ArtifactDirective } | { app: string };
 
 const blockMath = /^ {0,3}(?:\$\$(?!\$)([\s\S]+?)(?<!\\)\$\$|\\\[([\s\S]+?)(?<!\\)\\\])[ \t]*(?:\n|$)/m;
 const inlineMath = /^(?:\$(?![\s$])((?:\\[^\n]|[^\\\n$])+?)(?<!\s)\$(?![\d$])|\\\(((?:\\[^\n]|[^\\\n])+?)\\\))/;
@@ -95,7 +95,7 @@ function renderText(tokens: Token[]) {
   return body.innerHTML;
 }
 
-export function formatMarkdown(source: string): Section[] {
+export function formatMarkdown(source: string, apps = false): Section[] {
   const sections: Section[] = [];
   let buffer: Token[] = [];
   for (const token of markdown.lexer(source)) {
@@ -107,6 +107,8 @@ export function formatMarkdown(source: string): Section[] {
         // Only a finished block with an ID becomes a card; a streaming or incomplete one shows nothing.
         const artifact = closedFence(code.raw) ? parseArtifactDirective(code.text) : undefined;
         if (artifact) sections.push({ artifact });
+      } else if (apps && code.lang?.trim() === 'fairy-app-v1' && closedFence(code.raw) && code.text.trim()) {
+        sections.push({ app: code.text });
       } else {
         sections.push(formatCode(code));
       }

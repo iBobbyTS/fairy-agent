@@ -1,5 +1,6 @@
 import { previewKind, type createDocuments } from './documents.mjs';
 import { pipeline } from 'node:stream/promises';
+import { appPrompt, sandboxOrigin } from './html-app.mjs';
 import { personalizationPrompt, type Personalization } from './personalization.mjs';
 import type { loadModelSettings } from './model-settings.mjs';
 import type { createModelProviders } from './model-providers.mjs';
@@ -246,6 +247,9 @@ function admit(req: IncomingMessage) {
 }
 
 export function startHttp(ctx: Context, chat: ChatRoutes) {
+  const appOrigin = sandboxOrigin(process.env.CHAT_HTML_SANDBOX_ORIGIN);
+  if (process.env.CHAT_HTML_SANDBOX_ORIGIN && !appOrigin) throw new Error('Invalid Chat HTML sandbox origin.');
+  if (appOrigin) ctx.systemPrompt.section({ name: 'chat-html-app', order: 82, interpolate: false, text: appPrompt });
   const issuer = process.env.CHAT_ACCESS_ISSUER;
   const audience = process.env.CHAT_ACCESS_AUDIENCE;
   const owner = process.env.CHAT_ACCESS_OWNER_SUBJECT;
@@ -260,7 +264,8 @@ export function startHttp(ctx: Context, chat: ChatRoutes) {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-    res.setHeader('Content-Security-Policy', "default-src 'self'; media-src 'self'; img-src 'self' data: https:; connect-src 'self' https://tiles.openfreemap.org https://*.tile.openfreemap.org https://server.arcgisonline.com; style-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    res.setHeader('Content-Security-Policy', "default-src 'self'; media-src 'self'; img-src 'self' data: https:; connect-src 'self' https://tiles.openfreemap.org https://*.tile.openfreemap.org https://server.arcgisonline.com; style-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'" +
+      (appOrigin ? `; frame-src 'self' ${appOrigin}` : ''));
     try {
       const method = req.method;
       const artifacts = chat.artifacts;
@@ -388,6 +393,7 @@ export function startHttp(ctx: Context, chat: ChatRoutes) {
         if (!identity || identity.subject !== owner) throw new HttpError(403, 'Chat access is required.');
         uploadOwner = JSON.stringify([identity.issuer, identity.subject]);
       }
+      if (path === '/api/chat/html-sandbox' && method === 'GET') return json(res, 200, { origin: appOrigin });
       const uploads = chat.resourceUploads;
       const uploadBase = '/api/chat/resources/uploads';
       if (uploads && path === uploadBase + '/capabilities' && method === 'GET') return json(res, 200, uploads.capabilities);

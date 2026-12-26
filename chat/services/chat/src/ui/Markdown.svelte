@@ -2,14 +2,15 @@
   import { t } from './i18n';
   import { chatText } from './locale-text';
   import ArtifactCard from './ArtifactCard.svelte';
+  import HtmlApp from './HtmlApp.svelte';
   import Icon from './Icon.svelte';
   import { formatMarkdown } from './markdown';
   import { tableActions } from './table-controls';
 
-  let { text, streaming = false, apiBase = '/api/chat' }: { text: string; streaming?: boolean; apiBase?: string } = $props();
+  let { text, streaming = false, apiBase = '/api/chat', apps = false }: { text: string; streaming?: boolean; apiBase?: string; apps?: boolean } = $props();
   let copied = $state<number | null>(null);
   let copyError = $state<number | null>(null);
-  const sections = $derived(formatMarkdown(text));
+  const sections = $derived(formatMarkdown(text, apps && !streaming));
 
   $effect(() => {
     if (copied === null && copyError === null) return;
@@ -33,6 +34,8 @@
   {#each sections as section, index (index)}
     {#if 'artifact' in section}
       <ArtifactCard {...section.artifact} {streaming} {apiBase} />
+    {:else if 'app' in section}
+      {#key section.app}<HtmlApp source={section.app} {apiBase} />{/key}
     {:else if 'code' in section}
       <div class="ac-code-block">
         <div class="ac-code-bar"><span>{section.language}</span>

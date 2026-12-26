@@ -817,7 +817,7 @@
                     {/if}
                   </div>
                 {/if}
-               {:else if !placeholder}<AssistantContent text={row.text} {apiBase} {streaming} storageKey={'chat-openui:' + path + '/' + key} statePath={row.id >= 0 ? path + '/widgets/' + row.id : undefined}
+               {:else if !placeholder}<AssistantContent text={row.text} {apiBase} {streaming} partial={row.partial} storageKey={'chat-openui:' + path + '/' + key} statePath={row.id >= 0 ? path + '/widgets/' + row.id : undefined}
                  onFollowup={followup} />{/if}
               {#if files?.length}<FileCards {apiBase} {files} delivery onPreview={openPreview} />{/if}
               {#if row.role === 'assistant' && row.historySources?.length}

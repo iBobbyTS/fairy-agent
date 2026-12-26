@@ -1,4 +1,13 @@
 export const chatText = {
+  isolatedApp: { en: "Isolated app", 'zh-CN': "隔离应用" },
+  runApp: { en: "Run app", 'zh-CN': "运行应用" },
+  restartApp: { en: "Restart", 'zh-CN': "重新运行" },
+  appTooLarge: { en: "App exceeds 128 KiB. Source only.", 'zh-CN': "应用超过 128 KiB，仅显示源码。" },
+  appFailed: { en: "Could not start the isolated app. Check the sandbox configuration.", 'zh-CN': "无法启动隔离应用，请检查沙箱配置。" },
+  appDisabled: { en: "An independent sandbox site is required. Source only.", 'zh-CN': "未配置独立沙箱站点，仅显示源码。" },
+  appExpired: { en: "The app stopped after five minutes. Restart to use it again.", 'zh-CN': "应用已在五分钟后停止，可重新运行。" },
+  appWarning: { en: "Generated code. Do not enter sensitive data. Stops after five minutes or when hidden.", 'zh-CN': "由模型生成，请勿输入敏感信息。切到后台或五分钟后自动停止。" },
+  appSource: { en: "View HTML source", 'zh-CN': "查看 HTML 源码" },
   aiSearch: { en: "AI search", 'zh-CN': "AI 搜索" },
   aiSearchResults: { en: "AI search results", 'zh-CN': "AI 搜索结果" },
   searchingWithAi: { en: "Searching with AI…", 'zh-CN': "正在使用 AI 搜索…" },

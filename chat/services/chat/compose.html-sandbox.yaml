@@ -1,0 +1,24 @@
+# Add to a standalone Chat stack. Browse the parent at http://localhost:18781.
+services:
+  chat:
+    depends_on:
+      html-sandbox:
+        condition: service_started
+    environment:
+      CHAT_HTML_SANDBOX_ORIGIN: ${CHAT_HTML_SANDBOX_ORIGIN:-http://127.0.0.1:18782}
+  html-sandbox:
+    build:
+      context: ../..
+      dockerfile: services/chat/Dockerfile
+      target: html-sandbox
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 32
+    mem_limit: 128m
+    environment:
+      CHAT_PARENT_ORIGIN: ${CHAT_PARENT_ORIGIN:-http://localhost:18781}
+      BIND: 0.0.0.0
+    ports:
+      - "127.0.0.1:${CHAT_HTML_SANDBOX_PORT:-18782}:18782"
