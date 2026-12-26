@@ -216,7 +216,7 @@ The browser sends 16 MiB parts and can resume the same file after reselecting it
 
 ## Cross-conversation memory
 
-The Chat host uses a new local journal, not the previous fact store. Only new messages are collected. On an unfiled first send, complete automatic filing before model admission; a failure or timeout leaves the thread unfiled. A manual destination skips that wait. The next turn after a move uses the new scope. Recent excerpts are restricted to user messages on the active branches of other chats in that scope, refreshed independently of Dream generation.
+The Chat host uses a new local journal, not the previous fact store. Only new messages are collected. On an unfiled first send, complete automatic filing before model admission; a failure or timeout leaves the thread unfiled. A manual destination skips that wait. The next turn after a move uses the new scope. Recent excerpts are restricted to user messages on the active branches of other chats in that scope, refreshed independently of Dream generation. Within the 14-day window, Chat takes the last six requests per conversation, extending to ten for messages from the current UTC day so that recent corrections can bridge the next daily summary. The 40-conversation and total character limits still apply.
 
 For long-term memory, set `FAIRY_DREAM_URL` and a private `FAIRY_DREAM_TOKEN` matching the server’s `DREAM_CHAT_TOKEN` (the interop overlay maps this). Without that pair, Chat still works with local recency and history search. No old memory database is imported. New evidence and filing changes are retried while the service is unavailable. Explicit edits need confirmation from the service.
 

@@ -193,9 +193,29 @@ test('local recent requests follow live membership, branch prefixes and archival
   assert.equal(journal.recent(store.get('other')), '');
 });
 
+test('recent requests keep same-day corrections until the bounded UTC window rolls over', async t => {
+  const { create, store } = fixture(t);
+  const day = 86_400_000;
+  let now = day + 100;
+  const journal = dreamJournal(':memory:', store, undefined, () => now);
+  t.after(() => journal.close());
+  create('current'); create('chat');
+  const read = () => parseRecent(journal.recent(store.get('current'))).chat.messages.map(m => m.text);
+  journal.user(event('chat', 1, 'previous day', day - 1));
+  journal.user(event('chat', 2, 'corrected', day));
+  for (let i = 3; i <= 11; i++) journal.user(event('chat', i, `other ${i}`, day + i));
+  journal.user(event('chat', 12, 'not yet visible', now + 1));
+  assert.deepEqual(read(), ['corrected', ...Array.from({ length: 9 }, (_, i) => `other ${i + 3}`)]);
+  now++;
+  assert.equal(read().length, 10);
+  assert.equal(read()[0], 'other 3');
+  now = 2 * day;
+  assert.deepEqual(read(), ['other 7', 'other 8', 'other 9', 'other 10', 'other 11', 'not yet visible']);
+});
+
 test('the recent limit counts chats, not messages, and preserves the contiguous last requests', async t => {
   const { create, store } = fixture(t);
-  const journal = dreamJournal(':memory:', store, undefined, () => 999);
+  const journal = dreamJournal(':memory:', store, undefined, () => 86400_999);
   t.after(() => journal.close());
   create('current');
   for (let i = 1; i <= 41; i++) { create('item' + i); journal.user(event('item' + i, i, 'phrase')); }

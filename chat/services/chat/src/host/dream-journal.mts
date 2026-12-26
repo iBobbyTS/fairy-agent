@@ -43,7 +43,7 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
     ), chats AS (SELECT thread, max(at) AS latest FROM visible GROUP BY thread ORDER BY latest DESC, thread LIMIT 40),
     ranked AS (SELECT visible.*, latest, row_number() OVER (PARTITION BY thread ORDER BY at DESC, ordinal DESC) AS rank
       FROM visible JOIN chats USING(thread))
-    SELECT thread, branch, message, at, text FROM ranked WHERE rank <= 6 ORDER BY latest DESC, thread, rank`);
+    SELECT thread, branch, message, at, text FROM ranked WHERE rank <= 6 OR (rank <= 10 AND at >= ?) ORDER BY latest DESC, thread, rank`);
   const controller = new AbortController();
   let job: Promise<void> | undefined;
   let started = false;
@@ -166,7 +166,7 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
         }
       }
       const end = now();
-      const rows = recent.all(JSON.stringify(Object.fromEntries(active)), end - fortnight, end);
+      const rows = recent.all(JSON.stringify(Object.fromEntries(active)), end - fortnight, end, Math.floor(end / 86400_000) * 86400_000);
       if (!rows.length) return '';
       const chats = new Map<string, { title: string; messages: object[] }>();
       let budget = 16_000;
