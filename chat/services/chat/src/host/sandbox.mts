@@ -1,4 +1,4 @@
-import { artifactItems, checkOutput, outputDeclarations, outputItems, reference, type Output, type PublishedFile } from './execution-files.mjs';
+import { artifactItems, checkOutputs, outputDeclarations, outputItems, reference, type Output, type PublishedFile } from './execution-files.mjs';
 import { request } from 'node:http';
 import { Readable } from 'node:stream';
 import { DELIVERY_PREFIX, fileIdPattern } from './files.mjs';
@@ -108,16 +108,15 @@ export function pythonTool(socketPath: string, files?: {
         const declaration = declared.find(entry => entry.name === item.name)!;
         const title = files.validateOutput(declaration) ?? declaration.title ?? item.name;
         const data = Buffer.from(item.data, 'base64');
-        const check = await checkOutput(declaration, title, data.length, async () => Readable.from([data]),
-          signal, process.env.CHAT_DOCUMENT_SOCKET);
-        pending.push({ declaration, data, check });
+        pending.push({ declaration, title, data, bytes: data.length, open: async () => Readable.from([data]) });
       }
+      const checks = await checkOutputs(pending, signal, process.env.CHAT_DOCUMENT_SOCKET);
       const artifacts = [];
       const deliveries = [];
-      for (const { declaration, data, check } of pending) {
+      for (const [index, { declaration, data }] of pending.entries()) {
         signal.throwIfAborted();
         const saved = await files!.export(declaration, data, signal, agent?.id);
-        deliveries.push(check);
+        deliveries.push(checks[index]);
         artifacts.push(reference(saved));
         deliveries.push('Delivered ' + saved.name + ' (revision ' + saved.id + ').');
       }

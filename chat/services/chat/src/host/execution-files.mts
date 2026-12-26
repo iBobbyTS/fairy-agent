@@ -58,14 +58,38 @@ export function outputDeclarations(items: (Output | string)[], { pageLimits = fa
   });
 }
 
-export async function checkOutput(output: Output, title: string, bytes: number, open: () => Promise<AsyncIterable<Buffer>>,
+interface Candidate {
+  declaration: Output;
+  title: string;
+  bytes: number;
+  open: () => Promise<AsyncIterable<Buffer>>;
+}
+
+// A cheap failure rejects the batch. Only reorder checks, never reports or publication.
+export async function checkOutputs(files: Candidate[], signal: AbortSignal, socket: string | undefined,
+  authorize?: () => Promise<void>) {
+  const jobs = files.map((file, index) => {
+    const extensions = [file.title, file.declaration.name].map(value => extname(value.trim()).slice(1).toLowerCase());
+    const kind = extensions.find(ext => ['docx', 'xlsx', 'pdf'].includes(ext));
+    return { file, index, extensions, kind, render: Boolean(kind && file.bytes) };
+  });
+  const checks: string[] = [];
+  // Native execution authorizes the initial batch before resolving its titles.
+  // Recheck after each async check, before opening the next output.
+  jobs.sort((a, b) => Number(a.render) - Number(b.render));
+  for (const [position, job] of jobs.entries()) {
+    if (position > 0 && authorize) await authorize();
+    checks[job.index] = await checkOutput(job.file, job.extensions, job.kind, signal, socket);
+  }
+  return checks;
+}
+
+async function checkOutput({ declaration: output, bytes, open }: Candidate, extensions: string[], kind: string | undefined,
   signal: AbortSignal, socket: string | undefined) {
   signal.throwIfAborted();
   const { name, min_pages: min, max_pages: max } = output;
   try {
     if (!bytes) throw new Error('Empty file.');
-    const extensions = [title, name].map(value => extname(value.trim()).slice(1).toLowerCase());
-    const kind = extensions.find(ext => ['docx', 'xlsx', 'pdf'].includes(ext));
     if (kind) {
       const report = await verifyDocument(socket, kind, bytes, open, signal);
       const summary = JSON.stringify(report);

@@ -27,6 +27,7 @@ import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { convertTimeTool } from './convert-time.mjs';
 import { calculateTool } from './calculate.mjs';
 import { previewTool } from './preview.mjs';
+import { createInteractiveGuide } from './interactive-guide.mjs';
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import type { AskUserQuestionAnswer } from '@deepseek-ai/dsh-user-questions';
 import { loadPersonalization, personalizationPrompt, type Personalization } from './personalization.mjs';
@@ -160,17 +161,19 @@ function notify(state: BranchState) {
 // DSH snapshots the tool registry before agent/pre-step. Do not also register these
 // tools unconditionally: an inherited definition would survive a revoked permission.
 export function registerTurnTools(ctx: Context, connectors: ReturnType<typeof createConnectorTools>['tools'],
-  native?: ToolDefinition, delegate?: ToolDefinition) {
+  native?: ToolDefinition, delegate?: ToolDefinition, guide?: ReturnType<typeof createInteractiveGuide>) {
   const registry = new AgentToolRegistry();
+  if (guide) registry.register(withToolDescription(guide.tool));
   for (const { definition } of connectors) registry.register(withToolDescription(definition));
   if (native) registry.register(withToolDescription(native));
   if (delegate) registry.register(withToolDescription(delegate));
   ctx.tools.include(registry);
   return {
     has: (name: string) => Boolean(registry.get(name)),
-    set(agent: AgentHandle['agent'], turn?: Pick<BranchState, 'connectorRun' | 'delegationAllowed' | 'nativeReady'>) {
+    set(agent: AgentHandle['agent'], turn?: Pick<BranchState, 'connectorRun' | 'delegationAllowed' | 'nativeReady' | 'personalization'>) {
       const run = turn?.connectorRun;
       const names = run ? connectors.filter(entry => entry.when(run)).map(entry => entry.definition.name) : [];
+      if (turn?.personalization && guide?.enabled(agent, turn.personalization.visualization)) names.push(guide.tool.name);
       if (native && turn?.nativeReady) names.push(native.name);
       if (delegate && turn?.delegationAllowed) names.push(delegate.name);
       registry.set(agent, names);
@@ -790,6 +793,8 @@ export function apply(ctx: Context) {
 
   const answerTimes = new Map<SessionId, Promise<number | null>>();
   const openUiPrompt = readFileSync(new URL('../openui-prompt.txt', import.meta.url), 'utf8');
+  const guide = createInteractiveGuide(openUiPrompt, Boolean(previewSocket), process.env.CHAT_ON_DEMAND_UI === '1');
+  allowedTools.push(guide.tool.name);
 
   function answerTime(sessionId: SessionId) {
     const existing = answerTimes.get(sessionId);
@@ -866,15 +871,14 @@ export function apply(ctx: Context) {
     });
     if (artifacts) agentCtx.systemPrompt.section({
       name: 'chat-artifact-cards', order: 84, interpolate: false,
-      text: 'To show a shared artifact card inside your answer, write a fenced code block whose info string is exactly artifact, ' +
+      text: 'Document artifacts support saved edits and download; file artifacts can be downloaded but are not necessarily editable in place. ' +
+        'To show a shared artifact card inside your answer, write a fenced code block whose info string is exactly artifact, ' +
         'with a line id: <artifact ID> and optionally open: true to open it immediately for a user following this conversation. ' +
         'Use only IDs returned by artifact_search or artifact_read. Do not call artifact tools just to show a card. Read files, project sources and documents with artifact_read and their ID. Edit a document with artifact_edit: make the edits of the task and save the version with the last one.',
     });
     agentCtx.systemPrompt.section({
       name: 'chat-intelligent-ui', order: 85, interpolate: false,
-      text: ({ agent }) => preferences(agent?.id).visualization === 'Simple' ? '' : openUiPrompt + (previewSocket
-        ? '\nBefore delivering an interactive widget, unless tools are forbidden, use preview_ui on its complete program. Check the sampled outputs against the requested behavior, including invalid ranges and zero denominators. Fix problems and preview the revision. Return the exact checked program inside the openui-v1 fence. If preview fails, do not claim it was verified.'
-        : ''),
+      text: ({ agent }) => guide.text(agent, preferences(agent?.id).visualization),
     });
     agentCtx.systemPrompt.section({
       name: 'chat-scheduled-run', order: 87, interpolate: false,
@@ -1904,7 +1908,7 @@ export function apply(ctx: Context) {
       else ctx.tools.register(tool);
     }
   }
-  const turnTools = registerTurnTools(ctx, connectors?.tools ?? [], nativeExecution?.tool, delegateTool);
+  const turnTools = registerTurnTools(ctx, connectors?.tools ?? [], nativeExecution?.tool, delegateTool, guide);
   // The message history of the Ambient assistants is searched by Ambient itself, through its internal route.
   if (delegations?.ambient) {
     const search = ambientMessageSearch(delegations);

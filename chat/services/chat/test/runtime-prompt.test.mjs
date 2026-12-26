@@ -39,4 +39,7 @@ test('the Chat runtime prompt asks for clickable citations beside external-sourc
   const section = assembly.sections.find(section => section.name === 'deployment:persona-prefix');
   assert.ok(section);
   assert.match(section.text, /clickable Markdown link immediately after each key claim/);
+  assert.match(section.text, /read-only, with built-in copy and CSV\/XLSX/);
+  assert.match(section.text, /fenced CSV block is plain text/);
+  assert.match(section.text, /version-sensitive troubleshooting/);
 });

@@ -1,4 +1,4 @@
-import { artifactItems, checkOutput, outputDeclarations, outputItems, reference, type Output, type PublishedFile } from './execution-files.mjs';
+import { artifactItems, checkOutputs, outputDeclarations, outputItems, reference, type Output, type PublishedFile } from './execution-files.mjs';
 import { addAbortListener } from 'node:events';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import {
@@ -180,7 +180,7 @@ export function createNativeExecution(options: {
       'Check the system context for the active network mode. Do not send private inputs or conversation data externally unless the user authorized the transfer.',
       'Check the system context for the workspace lifetime. Use exact input revision IDs from this chat or the shared Fairy library, mapped to the ASCII aliases under /input.',
       '/out starts empty on every call. Keep drafts and verification files in /work. Copy final files to /out and list them in outputs in that same call.',
-      'A separate service automatically renders declared DOCX, XLSX and PDF outputs before publication and returns pageCount. No need to locate or install a renderer just to count pages. Set outputs[].min_pages and/or max_pages for requested or promised page counts; use both for an exact count. On failure, fix the draft and resubmit with the same limits.',
+      'Declared DOCX/XLSX/PDF outputs are rendered separately before publication. For exact pagination set outputs[].min_pages = max_pages; use the returned pageCount, not manual estimates or renderer probes. For new Chinese layouts Noto Sans CJK SC is available. Allow space for font differences; verified pagination applies only to that renderer. On rejection fix the reported issue and retain the limits.',
       'Every published output is visible to the user. Do not publish intermediate previews as deliverables. Refer to the returned files, never sandbox: or internal filesystem links.',
       'For persistent workspaces, use recreate=true after a destroyed-workspace notice. Turn-scoped VMs start clean automatically. Use run_python for small standard-library calculations when available.',
     ].join(' '),
@@ -334,12 +334,10 @@ export function createNativeExecution(options: {
           const pendingFiles = deliveries.map(delivery => ({
             ...delivery, declaration: declarations.find(item => item.name === delivery.name)!,
           }));
-          const checks = [];
-          for (const file of pendingFiles) {
-            await authorize();
-            const title = options.outputTitle?.(file.declaration) ?? file.declaration.title ?? file.name;
-            checks.push(await checkOutput(file.declaration, title, file.bytes, file.open, operationSignal, env.CHAT_DOCUMENT_SOCKET));
-          }
+          if (pendingFiles.length) await authorize();
+          const checks = await checkOutputs(pendingFiles.map(file => ({
+            ...file, title: options.outputTitle?.(file.declaration) ?? file.declaration.title ?? file.name,
+          })), operationSignal, env.CHAT_DOCUMENT_SOCKET, authorize);
           // Reopen from the same immutable operation: the broker checks the same digest for both reads.
           const saved = await options.publish(session, pendingFiles, authorize, operationSignal);
           return {

@@ -38,6 +38,7 @@ const toolDescriptions = new Map<string, [ToolActivity, string]>([
   ['calculate', ['calculate', 'Check arithmetic']],
   ['convert_time', ['calculate', 'Convert time zone']],
   ['preview_ui', ['browse', 'Test interactive preview']],
+  ['openui_reference', ['reading', 'Read interactive component reference']],
   [NATIVE_TOOL, ['terminal', 'Run in native workspace']],
   [SEARCH_TOOL, ['lookup', 'Search the web']],
   ['web_run', ['lookup', 'Search the web with Codex']],

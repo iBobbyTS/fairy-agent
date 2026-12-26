@@ -431,7 +431,7 @@ export function calculate(expression: string, options: CalculateOptions = {}): s
 
 export const calculateTool = defineTool({
   name: 'calculate',
-  description: 'Evaluate an arithmetic expression exactly without executing code. Supports decimals and scientific notation, + - * /, unary signs, parentheses, ^ or ** powers, and ceil(...) or floor(...). Pass only the expression, without an equals sign or prose. Use this for calculations instead of doing arithmetic yourself. Omit precision for 12 significant digits (exact integers are shown in full); non-integer powers without a rational root are approximated to 15 significant digits. The optional unit is only appended as an output label and performs no conversion.',
+  description: 'Evaluate an arithmetic expression exactly without executing code. Supports decimals and scientific notation, + - * /, unary signs, parentheses, ^ or ** powers, and ceil(...) or floor(...). Pass only the expression, without an equals sign or prose. Use this instead of mental arithmetic. Check assumptions first. For a minimum whole count meeting a threshold, use ceil(required/gain) only for positive gain. Omit precision for 12 significant digits (exact integers are shown in full); non-integer powers without a rational root are approximated to 15 significant digits. The optional unit is only appended as an output label and performs no conversion.',
   parameters: {
     expression: { type: 'string', required: true, description: 'Arithmetic expression of at most 512 characters, such as (1200*1.05^8 - 500)/3 or ceil(0.07*100).' },
     precision: { type: 'number', description: 'Optional number of decimal places to round to, from 0 through 12.' },

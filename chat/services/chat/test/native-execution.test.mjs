@@ -178,6 +178,19 @@ async function harness(t, options = {}) {
   return { ...applied, applied, execution, run, published };
 }
 
+test('a malformed local output blocks a preceding document before requesting any render', async t => {
+  const document = { kind: 'pdf', pageCount: 1, renderedPages: [1], structure: {}, errors: [] };
+  const { execution, run, published, applied } = await harness(t, { document });
+  const native = execution();
+  const outputs = [{ name: 'print.pdf' }, { name: 'metadata.bin', title: 'data.JSON' }];
+  await assert.rejects(run(native, { outputs }), /Invalid JSON.*No files published/);
+  assert.equal(applied.requests.some(([, path]) => path === '/document'), false);
+  assert.equal(published.size, 0);
+  const result = await run(native, { outputs: [outputs[0], { name: 'notes.txt' }] }, 'first-session', 'fixed');
+  assert.match(result.text, /Document check print.pdf:.*\nNonempty file: notes.txt/);
+  assert.deepEqual(result.artifacts.map(a => a.title), ['print.pdf', 'notes.txt']);
+});
+
 test('rendered page constraints gate the whole batch before publication and allow a corrected retry', async t => {
   const document = { kind: 'docx', pageCount: 2, renderedPages: [1, 2], structure: { paragraphs: 9 }, errors: [] };
   const { execution, run, published, applied } = await harness(t, { document });

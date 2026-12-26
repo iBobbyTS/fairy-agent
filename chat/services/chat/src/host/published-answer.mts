@@ -10,7 +10,7 @@ function validPart(text: string) {
 
 export const publishAnswerPart = defineTool({
   name: PUBLISH_PART,
-  description: 'First call for mixed requests: publish the portion you can answer independently before web_search or other work. This becomes the opening of the final answer, not a separate introduction or outline.',
+  description: 'For mixed requests, publish an independently useful portion before other work only if it needs no verification. For a single lookup or version-sensitive fix, check first. This becomes the opening of the final answer, not a separate introduction or outline.',
   parameters: {
     markdown: { type: 'string', required: true, description: 'A concise opening (one or two paragraphs, aim for 100–250 Chinese characters or 60–130 English words). Use prose or bullets unless the user needs numbering. Include needed citations. No progress, promises, unverified claims, or OpenUI.' },
   },

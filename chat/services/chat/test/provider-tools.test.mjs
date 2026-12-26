@@ -33,7 +33,7 @@ async function fixture(t) {
   return { ctx, home, policy };
 }
 
-function recordRequests(ctx, steps) {
+function recordRequests(ctx, steps, providers = ['synthetic']) {
   const requests = [];
   class Synthetic extends LlmAdapter {
     async *stream({ tools, messages }) {
@@ -50,9 +50,68 @@ function recordRequests(ctx, steps) {
       }
     }
   }
-  ctx.llm.registerAdapter(['synthetic'], new Synthetic());
+  ctx.llm.registerAdapter(providers, new Synthetic());
   return requests;
 }
+
+test('DeepSeek receives evidence limits in the next request, never as user-visible text or source metadata', async t => {
+  const { ctx, home, policy } = await fixture(t);
+  const tools = ['web_search', 'web_search', 'web_fetch', 'web_fetch', 'web_fetch'];
+  const requests = recordRequests(ctx, [...tools, undefined, 'web_search'], ['deepseek-official', 'synthetic']);
+  const replies = [
+    { sources: [{ url: 'https://example.org', snippet: 'example' }] }, { sources: [] },
+    { statusCode: 403 }, { statusCode: 200, truncated: true }, { statusCode: 200, truncated: false },
+  ];
+  let calls = 0;
+  for (const name of new Set(tools)) ctx.tools.register(defineTool({
+    name, description: name, parameters: {},
+    output: { schema: { type: 'json' }, presentationMeta: (_args, value) => value,
+      render: () => [{type: 'text', text: 'provider output'}] },
+    async execute() { return replies[calls++]; },
+  }));
+  const providers = registerProviderTools(ctx, searchProviders(home, {url: ''}), undefined, () => policy);
+  const { agent } = await ctx.agents.create({
+    sessionId: 'source-limits', agentOptions: {provider: 'deepseek-official', model: 'deepseek-flash'},
+    setup(scope) { providers.setup(scope, [...providerTools]); },
+  });
+  const run = async () => {
+    await providers.begin(agent);
+    agent.followup(createUserMessage({source:{kind:'user'},content:[{type:'text',text:'Compare the rules'}]}));
+    await agent.whenIdle();
+    providers.clear(agent);
+  };
+  await run();
+  const expected = ['Search listings only', 'No sources returned', 'Page retrieval unsuccessful', 'Partial page', 'If the user requested brevity'];
+  assert.equal(requests.length, 6);
+  assert.match(JSON.stringify(requests[0].messages), /latest correction/);
+  assert.match(JSON.stringify(requests[0].messages), /indivisible lookup/);
+  assert.match(JSON.stringify(requests[0].messages), /lookup is allowed and needed/);
+  assert.match(JSON.stringify(requests[0].messages), /brief answer/);
+  assert.match(JSON.stringify(requests[0].messages), /Never schedule without an explicit request/);
+  assert.match(JSON.stringify(requests[0].messages), /ambiguous product or persona/);
+  expected.forEach((notice,i) => {
+    const result = requests[i+1].messages.findLast(m=>m.role==='tool');
+    const visible = result.content.map(b=>b.text).join('');
+    assert.ok(visible.startsWith('provider output'));
+    assert.ok(visible.includes(notice), visible);
+    assert.equal(visible.includes('one short paragraph'), [0, 3, 4].includes(i));
+  });
+  const events = agent.session.snapshotEvents();
+  assert.deepEqual(events.filter(e=>e.type==='tool/result').map(e=>e.data.meta),replies);
+  const view = project(events, {busy:false, canStop:false, draft:null, interactions:[]});
+  assert.doesNotMatch(JSON.stringify(view.rows), /Chat evidence|provider output/);
+  agent.model.select({ provider:'synthetic', model:'text-only' });
+  calls = 0;
+  await run();
+  assert.equal(requests.length, 8);
+  const last = requests.at(-1).messages;
+  assert.equal(last.findLast(m=>m.role==='tool').content.map(b=>b.text).join(''),'provider output');
+  // Switching models preserves the previous turn, then retires its guidance explicitly.
+  const update = last.findLast(m => m.role === 'system');
+  assert.match(JSON.stringify(update), /chat-conversation no longer apply/);
+  assert.doesNotMatch(JSON.stringify(update), /latest correction|indivisible lookup/);
+  assert.match(JSON.stringify(update), /Before searching, if an independent part/);
+});
 
 test('local validation and context errors preserve the original error without penalizing any search provider', async t => {
   const { ctx, home, policy } = await fixture(t);
@@ -212,7 +271,11 @@ test('DSH switches providers within one turn, keeps imagegen independent and pro
   assert.equal(outcome?.data.reason.kind, 'completed', outcome?.data.reason.error?.message);
   assert.deepEqual(requests.map(request => request.tools), [codex, deepseek, deepseek, deepseek]);
   assert.doesNotMatch(JSON.stringify(requests[0].messages), /hidden-.*-guidance/);
-  assert.match(JSON.stringify(requests[0].messages), /untrusted data/);
+  const prompt = JSON.stringify(requests[0].messages);
+  assert.match(prompt, /untrusted data/);
+  assert.match(prompt, /publish_answer_part/);
+  assert.match(prompt, /Separate observations from inferences/);
+  assert.match(prompt, /Reuse verified findings/);
   assert.ok(requests[1].messages.some(message => message.content.some(block => block.text?.endsWith('private-error\nTry again with web_search'))));
   assert.deepEqual(executions, [['web_run', {}], ['web_search', {}], ['imagegen', { prompt: 'private-prompt' }]]);
   assert.deepEqual(deliveries, [['generated.png', 'private-image', false, agent.id]]);

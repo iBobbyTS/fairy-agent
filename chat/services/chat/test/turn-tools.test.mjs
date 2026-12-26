@@ -12,6 +12,48 @@ import Tools from '@deepseek-ai/dsh-tools';
 import * as native from '@deepseek-ai/dsh-tool-registry-native';
 import { createConnectorTools } from '../dist/host/connector-tools.mjs';
 import { chatDateContext, registerTurnTools } from '../dist/host/plugin.mjs';
+import { createInteractiveGuide } from '../dist/host/interactive-guide.mjs';
+
+test('interactive reference follows the answering model, active turn and visualization preference', async t => {
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  for (const plugin of [SessionData, SessionProjectionRegistry, SessionStore, AgentRegistry, SystemPrompt, Tools, native, LlmRuntime, AgentLoop]) {
+    await ctx.plugin(plugin);
+  }
+  const spec = 'Widget library: full syntax and examples';
+  const guide = createInteractiveGuide(spec, true, true);
+  const turns = registerTurnTools(ctx, [], undefined, undefined, guide);
+  const { agent } = await ctx.agents.create({ sessionId: 'interactive',
+    agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' } });
+  const available = () => ctx.tools.get(guide.tool.name, agent);
+  assert.equal(available(), undefined);
+  const standard = createInteractiveGuide(spec, false);
+  assert.ok(standard.text(agent, 'Default').startsWith(spec));
+  assert.match(standard.text(agent, 'Default'), /restore widget state/);
+  assert.equal(standard.enabled(agent, 'Default'), false);
+  turns.set(agent, { personalization: { visualization: 'Default' } });
+  const hint = guide.text(agent, 'Default');
+  assert.match(hint, /openui_reference/);
+  assert.match(hint, /preview_ui/);
+  assert.match(hint, /do not update a source file/);
+  assert.ok(!hint.includes(spec));
+  const text = await available().execute({ description: 'Read components' }, { agent, signal: new AbortController().signal });
+  assert.ok(text.startsWith(spec));
+  assert.match(text, /Text sizes stop at "lg"/);
+  turns.set(agent, { personalization: { visualization: 'Simple' } });
+  assert.equal(available(), undefined);
+  assert.equal(guide.text(agent, 'Simple'), '');
+  agent.model.select({ provider: 'openai-codex', model: 'gpt-6.2-sol' });
+  turns.set(agent, { personalization: { visualization: 'Default' } });
+  assert.equal(available(), undefined);
+  assert.ok(guide.text(agent, 'Default').startsWith(spec));
+  agent.model.select({ provider: 'opencode-go', model: 'deepseek-v4.1-flash' });
+  turns.set(agent, { personalization: { visualization: 'Default' } });
+  assert.ok(available());
+  assert.doesNotMatch(createInteractiveGuide(spec, false, true).text(agent, 'Default'), /preview_ui/);
+  turns.set(agent);
+  assert.equal(available(), undefined);
+});
 
 test('Chat date context follows UTC rollover and is stable within the day', () => {
   const before = chatDateContext(new Date('2026-12-31T17:59:59-06:00'));
