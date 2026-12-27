@@ -637,8 +637,13 @@ class DreamStore:
                         if not unit:
                             return False
                         correction = "\n上次缺少有效证据。务必输出 quotes，逐字复制对应 ref 的连续原文，一一对应。"
-                        result = self.generate(UNIT_SYSTEM + correction, payload)
-                        updates = list(_validate_output(result, changes, unit))
+                        # Some providers collapse non-breaking spaces. Give the retry and its
+                        # exact substring check the same one-to-one projection; never edit stored sources.
+                        spaces = str.maketrans("\u00a0\u202f", "  ")
+                        retry = [dict(row, user=row["user"].translate(spaces),
+                                      assistant=row["assistant"].translate(spaces)) for row in changes]
+                        result = self.generate(UNIT_SYSTEM + correction, dict(payload, changes=retry))
+                        updates = list(_validate_output(result, retry, unit))
                     if not unit:
                         # A correction invalidates the old projection immediately. A model
                         # omission is not a request to forget its still-active replacement.

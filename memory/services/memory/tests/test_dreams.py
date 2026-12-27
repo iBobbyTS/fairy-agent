@@ -209,6 +209,25 @@ class DreamStoreTest(unittest.TestCase):
         self.run_now()
         self.assertEqual(self.context()[0]["text"], "喜欢纯色")
 
+    def test_retry_projects_nonbreaking_spaces_only_and_keeps_sources(self):
+        self.ingest("Use blue\u00a0ink for proofs")
+        self.ingest("", assistant="Completed blue\u202fink proofs")
+        item = dict(key="proofs", text="Blue ink", refs=["1", "2"], quotes=["blue ink", "blue ink"])
+        for unsupported in ("blue\nink", "blue  ink", "Blue ink", "blueink", "black ink"):
+            invalid = dict(item, quotes=["blue ink", unsupported])
+            self.model.side_effect = [{"items": [item]}, {"items": [invalid]}]
+            self.assertEqual(self.store.run_due(DAY), 1)
+            self.assertFalse(self.context())
+        self.model.side_effect = [{"items": [item]}, {"items": [item]}, {"items": []}]
+        self.assertEqual(self.store.run_due(DAY), 0)
+        original, retried, _ = self.model.call_args_list[-3:]
+        self.assertEqual(original.args[1]["changes"][0]["user"], "Use blue\u00a0ink for proofs")
+        self.assertEqual(original.args[1]["changes"][1]["assistant"], "Completed blue\u202fink proofs")
+        self.assertEqual(retried.args[1]["changes"][0]["user"], "Use blue ink for proofs")
+        self.assertEqual(retried.args[1]["changes"][1]["assistant"], "Completed blue ink proofs")
+        self.assertEqual(self.context()[0]["text"], "Blue ink")
+        self.assertEqual(len(self.search("Blue ink")[0]["sources"]), 2)
+
     def test_manual_unfiled_global_and_aggregate_management_roundtrip(self):
         self.update("save", "chat:unit:unfiled", key="theme", text="mint", threadId="t", branchId="b", messageId=1)
         view, = self.context(scope="unfiled")
