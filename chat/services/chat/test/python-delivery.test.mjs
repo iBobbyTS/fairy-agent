@@ -89,3 +89,35 @@ test('Python checks the batch including PDF page limits before exporting even th
   await assert.rejects(tool.execute({ ...args, outputs }, { signal: AbortSignal.timeout(5000) }), /Font substitution produced 2 pages/);
   assert.equal(exports, 0);
 });
+
+test('Chat Python accepts explicitly empty text lists without changing Ambient declarations', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'py-'));
+  const socket = join(home, 'py.sock');
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { code, outputs } = JSON.parse(Buffer.concat(chunks));
+    const files = outputs.map(name => ({ name, data: code === 'corrupt' ? '!' : '' }));
+    res.end(JSON.stringify({ ok: true, stdout: '', stderr: '', files }));
+  });
+  t.after(async () => { server.close(); await rm(home, { recursive: true, force: true }); });
+  await once(server.listen(socket), 'listening');
+  const saved = [];
+  const tool = pythonTool(socket, {
+    validateOutput() {},
+    async export({ name }, data) {
+      saved.push(name);
+      return { id: randomUUID(), resourceId: randomUUID(), version: 1, name, bytes: data.length };
+    },
+  });
+  const signal = AbortSignal.timeout(5000);
+  const outputs = ['errors.txt', 'issues.log', 'failures.jsonl'].map(name => ({ name, allow_empty: true }));
+  const args = { code: 'generate', outputs };
+  await assert.rejects(tool.execute({ ...args, outputs: [...outputs, { name: 'blank.txt' }] }, { signal }), /Empty file/);
+  await assert.rejects(tool.execute({ ...args, code: 'corrupt' }, { signal }), /Invalid Python output/);
+  await assert.rejects(pythonStep(socket, { ...args, inputs: [] }, signal), { status: 400 });
+  assert.deepEqual(saved, []);
+  const result = await tool.execute(args, { signal });
+  assert.deepEqual(result.artifacts.map(a => a.bytes), [0, 0, 0]);
+  assert.deepEqual(saved, outputs.map(o => o.name));
+});

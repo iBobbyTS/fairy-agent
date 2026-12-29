@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { Context } from '@deepseek-ai/cordis';
 import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local';
 import { createFiles } from '../dist/host/files.mjs';
-import { executionPublisher } from '../dist/host/execution-files.mjs';
+import { checkOutputs, executionPublisher } from '../dist/host/execution-files.mjs';
 import { test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -16,13 +16,16 @@ test('execution display names survive reloading without changing immutable file 
   const open=()=>createFiles(join(home,'files'),store);
   const files=open();
   const publisher=executionPublisher(files,{revisions:()=>({files:[{}]}),replaceable() {}});
-  const data=Buffer.from('delivery sample');
+  const sample=Buffer.from('delivery sample');
   const server=createServer((req,res)=>open().serve(req,res,req.url.slice(1),false).catch(e=>{res.writeHead(e.status??500);res.end()}));
   await new Promise(r=>server.listen(0,'127.0.0.1',r));
   t.after(async()=>{server.close();await ctx.fiber.dispose();await rm(home,{recursive:true,force:true})});
-  for(const title of ['result.xlsx','报告.xlsx']){
-    const ref=await files.stageOutput('result.xlsx',[data],new AbortController().signal);
-    const saved=publisher.publish(ref,{name:'result.xlsx',title},'chat','run_container');
+  for(const [title, data] of [['result.xlsx', sample], ['报告.xlsx', sample], ['错误清单.txt', Buffer.alloc(0)]]){
+    const declaration = data.length ? {name:'result.xlsx',title} : {name:'errors.log',title,allow_empty:true};
+    const signal = new AbortController().signal;
+    if (!data.length) await checkOutputs([{declaration, title, bytes: data.length}], signal);
+    const ref=await files.stageOutput(declaration.name,[data],signal);
+    const saved=publisher.publish(ref,declaration,'chat','run_container');
     assert.equal(open().info(saved.id).name,title);
     const res=await fetch('http://127.0.0.1:'+server.address().port+'/'+saved.id);
     assert.equal(res.status,200,title);

@@ -221,7 +221,7 @@ export function createNativeExecution(options: {
           new Set(outputs.map(item => item.name)).size !== outputs.length) {
         throw new Error('Choose up to six available input files and six outputs with unique ASCII basenames.');
       }
-      const declarations = outputDeclarations(outputs, { pageLimits: true });
+      const declarations = outputDeclarations(outputs, { checks: true });
       const session = agent.id;
       if (suspended(session)) throw new Error('Native execution paused for this turn. Do not retry; report the unconfirmed result.');
       const scope = scopeId(session);

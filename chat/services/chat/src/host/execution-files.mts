@@ -6,13 +6,14 @@ import { HttpError } from './http.mjs';
 import type { createResourceLibrary } from './resource-library.mjs';
 import type { Producer } from './resource-catalog.mjs';
 
-export type Output = { name: string; title?: string; base_revision_id?: string; min_pages?: number; max_pages?: number };
+export type Output = { name: string; title?: string; base_revision_id?: string; allow_empty?: boolean; min_pages?: number; max_pages?: number };
 export type PublishedFile = ChatFile & { version: number };
 export const outputItems = {
   type: 'object', additionalProperties: false, properties: {
     name: { type: 'string', required: true, description: 'ASCII basename in the execution directory.' },
     title: { type: 'string', description: 'Display filename with extension. Defaults to the previous filename or name.' },
     base_revision_id: { type: 'string', description: 'Current file revision to update. Omit to create a separate file. A stale base is refused.' },
+    allow_empty: { type: 'boolean', description: 'Only for user-requested lists that may be empty. Name and title must both use .txt, .log or .jsonl.' },
     min_pages: { type: 'integer', description: 'Minimum rendered pages (DOCX, XLSX or PDF). For an exact count set both page limits.' },
     max_pages: { type: 'integer', description: 'Maximum rendered pages (DOCX, XLSX or PDF). Set when the user requests a page limit.' },
   },
@@ -29,9 +30,9 @@ export function reference(file: PublishedFile) {
   return { resource_id: file.resourceId!, revision_id: file.id, title: file.name, version: file.version, bytes: file.bytes };
 }
 
-export function outputDeclarations(items: (Output | string)[], { pageLimits = false } = {}) {
+export function outputDeclarations(items: (Output | string)[], { checks = false } = {}) {
   const fields = ['name', 'title', 'base_revision_id'];
-  if (pageLimits) fields.push('min_pages', 'max_pages');
+  if (checks) fields.push('allow_empty', 'min_pages', 'max_pages');
   const names = new Set<string>();
   const bases = new Set<string>();
   return items.map(item => {
@@ -89,7 +90,13 @@ async function checkOutput({ declaration: output, bytes, open }: Candidate, exte
   signal.throwIfAborted();
   const { name, min_pages: min, max_pages: max } = output;
   try {
-    if (!bytes) throw new Error('Empty file.');
+    if (!bytes) {
+      if (output.allow_empty === true && min === undefined && max === undefined &&
+          extensions.every(ext => ['txt', 'log', 'jsonl'].includes(ext))) {
+        return `Empty text file: ${name}.`;
+      }
+      throw new Error('Empty file.');
+    }
     if (kind) {
       const report = await verifyDocument(socket, kind, bytes, open, signal);
       const summary = JSON.stringify(report);

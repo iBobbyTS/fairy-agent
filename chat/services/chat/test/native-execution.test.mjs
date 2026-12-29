@@ -20,6 +20,7 @@ const newGeneration = '4d05b617-3ee8-45e0-8c64-8e8bce5200c3';
 async function harness(t, options = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'chat-native-'));
   const socket = join(directory, 'test.sock');
+  const content = name => options.emptyOutputs?.includes(name) ? Buffer.alloc(0) : outcome;
   const applied = { scopes: new Map(), operations: new Map(), requests: [], ran: 0, uploads: 0,
     deliveries: 0, authorized: true, renewals: 0, deliveryRenewals: 0 };
   const server = createServer((req, res) => {
@@ -108,7 +109,8 @@ async function harness(t, options = {}) {
             exitCode: typeof options.exitCode === 'function' ? options.exitCode(applied) : options.exitCode ?? 0,
             stdout: options.stdout ?? 'Task stdout', stderr: '',
             outputs: options.declaredOutputs?.(applied, operation) ?? operation.request.outputs.map(item => ({
-              ...item, bytes: outcome.length, sha256: options.outputSha256 ?? outcomeSha256,
+              ...item, bytes: content(item.name).length,
+              sha256: options.outputSha256 ?? createHash('sha256').update(content(item.name)).digest('hex'),
             })) });
         }
         applied.deliveries++;
@@ -116,8 +118,9 @@ async function harness(t, options = {}) {
           await new Promise(resolve => { applied.releaseDelivery = resolve; });
           applied.releaseDelivery = undefined;
         }
-        res.setHeader('Content-Length', String(outcome.length));
-        res.end(options.outputBytes ?? outcome);
+        const data = content(op[3]);
+        res.setHeader('Content-Length', String(data.length));
+        res.end(options.outputBytes ?? data);
         return;
       }
       res.statusCode = 404;
@@ -153,7 +156,7 @@ async function harness(t, options = {}) {
           }
           const received = [];
           for await (const chunk of await file.open()) received.push(chunk);
-          assert.deepEqual(Buffer.concat(received), outcome);
+          assert.deepEqual(Buffer.concat(received), content(file.name));
           verified.push({ id: file.id, name: file.declaration.title ?? file.name, bytes: file.bytes, mediaType: 'application/octet-stream',
             resourceId: originalGeneration, version: file.declaration.base_revision_id === revision ? 2 : 1 });
         }
@@ -240,6 +243,38 @@ test('a missing or empty output is not reported as a successful delivery', async
   const args = { outputs: [{ name: 'empty.txt' }] };
   await assert.rejects(run(native, args), /Missing declared output/);
   await assert.rejects(run(native, args, 'first-session', 'empty'), /Empty file/);
+  assert.equal(published.size, 0);
+});
+
+test('explicit empty text outputs are delivered and verified alongside ordinary files', async t => {
+  const errors = { name: 'errors.log', title: '错误清单.TXT', allow_empty: true };
+  const options = { emptyOutputs: [errors.name] };
+  const { execution, run, published } = await harness(t, options);
+  const native = execution();
+  const result = await run(native, { outputs: [{ name: 'report.txt' }, errors] });
+  assert.deepEqual(result.artifacts.map(a => [a.title, a.bytes]), [['report.txt', outcome.length], [errors.title, 0]]);
+  assert.match(result.text, /Empty text file: errors.log/);
+  options.outputSha256 = outcomeSha256;
+  await assert.rejects(run(native, { outputs: [errors] }, 'first-session', 'corrupt'), /failed SHA-256 verification/);
+  assert.equal(published.size, 2);
+});
+
+test('an empty output needs its own opt-in and plain text names on both sides', async t => {
+  const { execution, run, published } = await harness(t, {
+    emptyOutputs: ['empty.txt', 'a.pdf', 'a.bin', 'a.json', 'a.jsonl'],
+    outputTitle: item => item.base_revision_id ? 'current.xlsx' : item.title ?? item.name,
+  });
+  const native = execution();
+  const errors = { name: 'a.jsonl', allow_empty: true };
+  for (const [index, item] of [
+    { name: 'empty.txt', allow_empty: false }, { name: 'empty.txt', title: 'a.docx' },
+    { name: 'empty.txt', base_revision_id: revision }, { name: 'a.pdf', title: 'empty.txt' },
+    { name: 'a.bin' }, { name: 'a.json' }, { name: 'empty.txt', min_pages: 1 },
+  ].entries()) {
+    const outputs = [errors, { allow_empty: true, ...item }];
+    await assert.rejects(run(native, { outputs }, 'first-session', 'empty-' + index), error =>
+      error.message.startsWith(`Output check failed for ${item.name}: Empty file. No files published.`));
+  }
   assert.equal(published.size, 0);
 });
 

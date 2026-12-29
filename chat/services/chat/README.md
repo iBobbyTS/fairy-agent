@@ -177,6 +177,8 @@ Each run is limited to 32 KiB of Python source, 3 seconds of guest execution, 12
 
 Chat and Ambient use `inputs: [{revision_id, alias}]` and `outputs: [{name, title?, base_revision_id?}]` for both execution tools. Only declared outputs are published (`/work` for Python, `/out` for Container). Use ASCII basenames in the workspace and `title` for a localized filename. Without a base, even a matching filename creates a separate file. To revise a library file, supply its current revision; stale bases fail rather than overwrite newer work. Project-only sources use their own replacement flow. Results include `artifacts` with stable resource IDs and pinned revision IDs. Use `artifact_read` with `list_revisions: true` and `offset` to browse file or document history, newest first.
 
+In Chat, a requested text list that can legitimately have no rows (for example, a list of errors) may set `allow_empty: true` on that output. Its workspace name and final title must both have a `.txt`, `.log` or `.jsonl` extension. Other empty or missing files still fail the batch. ANSI color sequences are stripped from text previews and paged reads; offsets still refer to bytes in the original file.
+
 Use the built-in `dsh_display` module in `run_python` to show computed results in the conversation:
 
 ```python

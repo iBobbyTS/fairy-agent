@@ -92,7 +92,7 @@ export function pythonTool(socketPath: string, files?: {
         throw new Error('Enter Python source up to 32 KiB without null bytes.');
       }
       if (inputs.length > 6 || outputs.length > 6) throw new Error('Select up to six input and six output files.');
-      const declared = outputDeclarations(outputs, { pageLimits: true });
+      const declared = outputDeclarations(outputs, { checks: true });
       const ids = inputs.map(item => item.revision_id);
       if (ids.some(id => !fileIdPattern.test(id)) || (ids.length && (!files || !agent))) throw new Error('Choose valid file revision IDs.');
       const transferred = ids.length && files && agent ? await files.input(agent.id, ids) : [];
@@ -108,6 +108,8 @@ export function pythonTool(socketPath: string, files?: {
         const declaration = declared.find(entry => entry.name === item.name)!;
         const title = files.validateOutput(declaration) ?? declaration.title ?? item.name;
         const data = Buffer.from(item.data, 'base64');
+        // Buffer tolerates invalid base64. Only the empty string represents a zero-byte output.
+        if (!data.length && item.data !== '') throw new Error('Invalid Python output. No files published.');
         pending.push({ declaration, title, data, bytes: data.length, open: async () => Readable.from([data]) });
       }
       const checks = await checkOutputs(pending, signal, process.env.CHAT_DOCUMENT_SOCKET);

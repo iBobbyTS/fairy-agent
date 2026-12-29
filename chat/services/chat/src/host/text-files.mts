@@ -15,10 +15,14 @@ function formatOf(bytes: Buffer): TextFormat {
   return { encoding: 'utf-8', bom };
 }
 
-function decode(bytes: Buffer, format: TextFormat, more: boolean) {
+function decode(bytes: Buffer, format: TextFormat, offset: number, more: boolean) {
   try {
     const value = new TextDecoder(format.encoding, { fatal: true, ignoreBOM: true }).decode(bytes, { stream: more });
-    if (!binaryControls.test(value)) return value;
+    // Leave an incomplete SGR sequence for the next page. Offsets count original bytes, not visible text.
+    const source = more ? value.replace(/\x1b(?:\[[0-9;:]*)?$/u, '') : value;
+    const text = source.replace(/\x1b\[[0-9;:]*m/gu, '');
+    if (binaryControls.test(text) || (more && !source)) return;
+    return { text, nextOffset: more ? endOffset(source, format, offset) : null };
   } catch {
     // Invalid byte sequences are not treated as text.
   }
@@ -36,7 +40,7 @@ async function readAt(file: FileHandle, position: number, length: number) {
 }
 
 async function withTextFile<T>(path: string, size: number,
-  use: (file: FileHandle, format: TextFormat, sample: Buffer, text: string) => Promise<T> | T) {
+  use: (file: FileHandle, format: TextFormat, sample: Buffer, page: { text: string; nextOffset: number | null }) => Promise<T> | T) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const entry = await file.stat();
@@ -45,19 +49,17 @@ async function withTextFile<T>(path: string, size: number,
     // PDFs may start with several kilobytes of ASCII before their binary streams.
     if (sample.subarray(0, 5).toString('latin1') === '%PDF-') return;
     const format = formatOf(sample);
-    const text = decode(sample.subarray(format.bom), format, size > sample.length);
-    if (text !== undefined) return await use(file, format, sample, text);
+    const page = decode(sample.subarray(format.bom), format, format.bom, size > sample.length);
+    if (page) return await use(file, format, sample, page);
   } finally {
     await file.close();
   }
 }
 
 export function textPreview(path: string, size: number) {
-  return withTextFile(path, size, (_file, format, sample, text) => {
-    if (size < fullTextThreshold) return { text, nextOffset: null };
-    const start = sample.subarray(format.bom, previewBytes);
-    const preview = decode(start, format, true);
-    if (preview !== undefined) return { text: preview, nextOffset: endOffset(preview, format, format.bom) };
+  return withTextFile(path, size, (_file, format, sample, page) => {
+    if (size < fullTextThreshold) return page;
+    return decode(sample.subarray(format.bom, previewBytes), format, format.bom, true);
   });
 }
 
@@ -66,12 +68,10 @@ function endOffset(text: string, format: TextFormat, offset: number) {
 }
 
 export function readTextPage(path: string, size: number, offset: number) {
-  return withTextFile(path, size, async (file, format, _sample, text) => {
+  return withTextFile(path, size, async (file, format, _sample, page) => {
+    if (offset === 0) return page;
     const start = Math.max(offset, format.bom);
-    const page = offset === 0 ? text : decode(
-      await readAt(file, start, Math.min(size - start, readBytes)), format, start + readBytes < size);
-    if (page === undefined) return;
-    const end = endOffset(page, format, start);
-    return { text: page, nextOffset: end < size ? end : null };
+    const bytes = await readAt(file, start, Math.min(size - start, readBytes));
+    return decode(bytes, format, start, start + bytes.length < size);
   });
 }
