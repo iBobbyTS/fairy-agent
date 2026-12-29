@@ -1,6 +1,6 @@
-// Optional Desktop compatibility check. Never opens a profile or a persisted session.
+// Optional Desktop compatibility check. Uses only temporary data, never a profile.
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -12,9 +12,9 @@ const load = name => requireDSH('@deepseek-ai/' + name);
 const { Context } = load('cordis');
 const { createUserMessage, createAssistantMessage } = load('dsh-llm');
 console.log('DSH', load('dsh/package.json').version, 'Node', process.version, 'Electron', process.versions.electron);
-const root = await mkdtemp(join(tmpdir(), 'code-dream-dsh-'));
+const root = await realpath(await mkdtemp(join(tmpdir(), 'code-dream-dsh-')));
 const ctx = new Context();
-const collected = [];
+const collected = [], projects = [];
 const queries = [];
 let version = 1, value = '项目约定 {{literal}}';
 const server = createServer(async (req, res) => {
@@ -23,6 +23,11 @@ const server = createServer(async (req, res) => {
   const payload = JSON.parse(body);
   if (req.url === '/v1/dream/ingest') {
     collected.push(payload);
+    return res.end(JSON.stringify({ ok: true }));
+  }
+  if (req.url === '/v1/dream/project-claim') return res.end(JSON.stringify({ task: 'a'.repeat(32) }));
+  if (req.url === '/v1/dream/project-complete') {
+    projects.push(payload);
     return res.end(JSON.stringify({ ok: true }));
   }
   assert.equal(req.url, '/v1/dream/context');
@@ -36,6 +41,10 @@ try {
   process.env.DSH_BRIDGE_REGISTRY = join(root, 'host.json');
   process.env.FAIRY_DREAM_URL = `http://127.0.0.1:${server.address().port}`;
   process.env.FAIRY_DREAM_TOKEN = 'isolated-fixture';
+  await ctx.plugin(load('dsh-session-persistence-jsonl'), { root: join(root, 'sessions') });
+  await ctx.plugin(load('dsh-storage').default);
+  await ctx.plugin(load('dsh-storage-json'), { root: join(root, 'storage') });
+  await ctx.plugin(load('dsh-storage-domain'), { backend: 'json' });
   for (const name of ['dsh-session-data-persisted', 'dsh-session-store', 'dsh-session-projection', 'dsh-system-prompt']) {
     await ctx.plugin(load(name).default);
   }
@@ -56,12 +65,16 @@ try {
     await ctx.plugin(plugin.default ?? plugin);
   }
   const plugin = await import('../integrations/dsh/plugin/index.js');
-  await ctx.plugin(plugin);
   data = await ctx.sessionData.create('dream-fixture', { cwd: root });
   const session = ctx.sessions.prepare(data, { mode: 'create' });
   await data.flush();
   detach = ctx.sessions.enter(session);
   ctx.sessions.announce(session);
+  await ctx.plugin(load('dsh-workspace').default);
+  const project = await ctx.workspaceRegistry.create(root);
+  await project.attachSession(session.id);
+  await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'dream-desktop' }));
+  await ctx.plugin(plugin);
   async function admit() {
     const assembly = await ctx.systemPrompt.assemble({ session });
     const updates = assembly.systemUpdates(false);
@@ -104,7 +117,12 @@ try {
   assert(invalidated.includes('失效') && !invalidated.includes('项目约定'));
   assert.deepEqual(await admit(), []);
   for (let n = 0; n < 200 && collected.length < 2; n++) await delay(10);
-  assert.deepEqual(collected.map(e => [e.messageId, e.user, e.assistant]), [[owned.seq, '新消息', ''], [answer.seq, '', '任务结果']]);
+  assert.deepEqual(collected.map(e => [e.threadId, e.user, e.assistant]), [[session.id, '新消息', ''], [session.id, '', '任务结果']]);
+  assert(!collected.some(e => 'messageId' in e));
+  for (let n = 0; n < 200 && !projects.length; n++) await delay(10);
+  assert.equal(projects.length, 1);
+  assert.equal(projects[0].scope, collected[0].scope);
+  assert.match(projects[0].overview, /dream-desktop/);
   version = 1;
   ctx.systemPrompt.section({ name: 'fixture', order: 899, text: 'unrelated section' });
   const handle = await ctx.agents.create({ sessionId: 'dream-first-step', meta: { cwd: root },
@@ -115,6 +133,22 @@ try {
     assert.deepEqual(queries, [{ scope: collected[0].scope, query: '当前目标' }]);
     assert.equal(calls.length, 1);
     assert.match(JSON.stringify(calls[0].messages), /项目约定/);
+    const parent = handle.agent.session;
+    const at = parent.seq - 1;
+    const child = await parent.readonlyView().fork('dream-fork', { at });
+    const branch = await ctx.agents.createFromData(child, { agentOptions: { provider: 'test', model: 'mock' } });
+    try {
+      const fork = branch.agent.session;
+      assert.equal(fork.header.origin, undefined);
+      assert.equal(fork.inheritedEventCount, at + 1);
+      assert(fork.firstLiveSeq > at);
+      branch.agent.followup(createUserMessage({ source: { kind: 'user' }, content: blocks('分支新增') }));
+      await branch.agent.whenIdle();
+      const delta = () => collected.filter(e => e.threadId === fork.id);
+      for (let n = 0; n < 200 && delta().length < 2; n++) await delay(10);
+      assert.deepEqual(delta().map(e => [e.user, e.assistant]), [['分支新增', ''], ['', '完成']]);
+      assert(!JSON.stringify(delta()).includes(parent.id));
+    } finally { await branch.dispose(); }
     const visible = () => JSON.stringify(calls.at(-1).messages);
     const ask = async text => {
       handle.agent.followup(createUserMessage({ source: { kind: 'user' }, content: blocks(text) }));
@@ -150,7 +184,7 @@ try {
     assert.match(visible(), /恢复项目记忆/);
     assert.doesNotMatch(visible(), /项目约定|实验分支仅本地/);
   } finally { await handle.dispose(); }
-  console.log('PASS: Desktop plugin loaded, first-step query, real session events, version admission, compaction rebuild and withdrawal');
+  console.log('PASS: Desktop plugin loaded, registered workspace dispatch, fork delta, first-step query, real session events, version admission, compaction rebuild and withdrawal');
 } finally {
   detach?.();
   await data?.close();

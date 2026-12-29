@@ -15,7 +15,7 @@ try {
     '--outDir', output,
   ], { stdio: 'inherit' });
   // The Desktop package includes the compiled plugin and needs no compiler.
-  for (const file of ['index', 'notifications', 'delegations', 'dreams', 'dream-project', 'dream-input', 'client']) {
+  for (const file of ['index', 'notifications', 'delegations', 'dreams', 'dream-project', 'dream-notes', 'dream-input', 'client']) {
     const source = await readFile(join(output, file + '.js'), 'utf8');
     const generated = '// Generated from ' + file + '.ts by npm run build:plugin.\n' + source;
     const target = join(directory, file + '.js');

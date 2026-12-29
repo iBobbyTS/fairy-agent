@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { digest, projectScope, repository } from '../integrations/dsh/plugin/dream-project.js';
+import { projectNotes } from '../integrations/dsh/plugin/dream-notes.js';
 import { input } from '../integrations/dsh/plugin/dream-input.js';
 import { installDreams } from '../integrations/dsh/plugin/dreams.js';
 import { timers } from './plugin-timers.mjs';
@@ -94,7 +95,7 @@ test('only live, append-origin, visible prose reaches the outbox', () => {
   ]) assert.equal(take(e), undefined);
 });
 
-test('only the final result carries safe relative navigation, without source or copied sections', () => {
+test('the final result carries prose without deriving navigation from links or source', () => {
   const session = { id: 'main', header: { cwd: '/work/project' } };
   const answer = (...parts) => input(session, result(5, ...parts), token, '项目目标：整理接口');
   const report = [
@@ -103,26 +104,27 @@ test('only the final result carries safe relative navigation, without source or 
     '`/work/project-other/outside/`', '`../outside`', '`src/.env`', '`runTask()`',
   ].join('\n');
   assert.equal(answer({ type: 'reasoning', text: 'private' }, text(report)).assistant,
-    '修复完成，测试通过。\n目录 src/routes/，入口 lib/server.ts。');
+    '修复完成，测试通过。\n目录  ，入口 server。');
   const cwd = '/home/user/projects/a-very-long-project-directory';
   const link = '[入口](<' + cwd + '/routes/server.ts#L8>)';
-  assert.equal(input({ ...session, header: { cwd } }, result(5, text(link)), token).assistant, 'routes/server.ts');
+  assert.equal(input({ ...session, header: { cwd } }, result(5, text(link)), token).assistant, '入口');
   assert.equal(answer(text('🌙'.repeat(12_001))).assistant, '🌙'.repeat(12_001));
   for (const value of ['<analysis>hidden', '<tool_result>private', 'Ambient Dream evidence: prior',
     'code:unit:git:fixture', 'invalid\0payload', '项目目标：整理接口']) assert.equal(answer(text(value)), undefined);
   assert.equal(answer(text('done'), { type: 'tool-call' }), undefined);
 });
 
-function host(t, dir, env) {
+function host(t, dir, env, workspaceRegistry) {
   const listeners = new Map();
   const vars = {}, sections = [];
-  let cleanup;
+  const cleanup = [];
   installDreams({
     on(name, fn) { listeners.set(name, fn); },
-    effect(fn) { cleanup = fn(); },
+    effect(fn) { cleanup.push(fn()); },
+    inject(names, setup) { if (workspaceRegistry) setup({ workspaceRegistry, effect: this.effect }); },
     systemPrompt: { variable(name, fn) { vars[name] = fn(); }, section(section) { sections.push(section); } },
   }, dir, env);
-  const stop = async () => { await cleanup?.(); cleanup = undefined; };
+  const stop = async () => { await Promise.all(cleanup.splice(0).map(dispose => dispose())); };
   t.after(stop);
   return { listeners, sections, stop, send: listeners.get('session/event'), async prompt(session) {
     const presentation = { variables: { ...vars, untouched: 'yes' }, sections };
@@ -172,6 +174,119 @@ async function eventually(predicate) {
   for (let count = 0; count < 300; count++) { if (await predicate()) return; await delay(10); }
   assert.fail('expected local state not observed');
 }
+
+function registry(...rows) {
+  const list = rows.map(([root, ...headers], i) => ({
+    id: String(i), defaultEnvironmentId: root, getSessionHeaders: () => headers,
+  }));
+  return { list: () => list, get: id => list[Number(id)], environments: { mainDirectory: root => root } };
+}
+
+test('only active registered scopes claim work; a lost completion replays the exact local notes before claiming again', async t => {
+  const base = await sandbox(t), root = join(base, 'one'), other = join(base, 'two'), spool = join(base, 'device');
+  await checkout(root, 'https://git.example/org/demo');
+  await checkout(other, 'git@git.example:org/demo.git');
+  await mkdir(join(root, 'packages', 'reader'), { recursive: true });
+  await mkdir(join(root, 'packages', 'ghp_syntheticvalue'));
+  await mkdir(join(root, 'src'));
+  await writeFile(join(root, 'src', 'main.ts'), 'const hiddenCode = 12');
+  await writeFile(join(root, 'README.md'), 'never upload this README');
+  await writeFile(join(root, 'package.json'), JSON.stringify({ name: '@org/demo-reader', description: 'Reads offline archives.', scripts: { test: 'unsafe' } }));
+  await writeFile(join(other, 'package.json'), JSON.stringify({ name: 'wrong-checkout' }));
+  const workspaces = registry([base], [base, { cwd: base, origin: 'side' }], [base, { cwd: root }],
+    [base, { cwd: base, origin: 'subagent' }], [root, { cwd: root }], [other, { cwd: other }]);
+  const task = 'a'.repeat(32), claims = [], results = [];
+  let status = 0;
+  const env = await service(t, (url, body, res) => {
+    if (url === '/v1/dream/project-claim') {
+      claims.push(body);
+      return { task, root: other }; // Untrusted extra fields cannot select the checkout.
+    }
+    assert.equal(url, '/v1/dream/project-complete');
+    results.push(body);
+    if (!status) res.destroy();
+    else res.statusCode = status;
+    return { ok: true };
+  });
+  const boot = () => host(t, spool, env, workspaces);
+  const pending = async () => (await readdir(spool)).filter(name => name.startsWith('project-'));
+  const first = boot();
+  await eventually(() => results.length === 1);
+  await first.stop();
+  const device = await readFile(join(spool, 'device'), 'utf8');
+  const scope = await projectScope(root, device);
+  assert.deepEqual(claims, [{ scope, device }]);
+  assert.equal((await pending()).length, 1);
+  const { overview, navigation } = results[0];
+  assert.deepEqual(results[0], { scope, device, task, overview, navigation });
+  assert.match(overview, /demo-reader.*Reads offline archives.*TypeScript/);
+  assert.doesNotMatch(overview, /[.\/\\]/);
+  assert.match(navigation, /src\/main.ts/);
+  assert.match(navigation, /packages\/reader/);
+  assert.doesNotMatch(JSON.stringify(results), /ghp_|syntheticvalue|hiddenCode|unsafe|never upload|wrong-checkout|git.example/);
+  assert(!JSON.stringify(results).includes(root));
+  await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'changed' }));
+  status = 200;
+  const retry = boot();
+  await eventually(async () => results.length === 2 && !(await pending()).length);
+  await retry.stop();
+  assert.deepEqual(results[0], results[1]);
+  assert.equal(claims.length, 1);
+  for (status of [409, 400]) {
+    const before = results.length;
+    const next = boot();
+    await eventually(async () => results.length === before + 1 && !(await pending()).length);
+    await next.stop();
+    assert.match(results.at(-1).overview, /changed/);
+  }
+});
+
+test('polls discover new sessions, ignore invalid tasks and recheck changed checkouts before local generation', async t => {
+  const base = await sandbox(t), root = join(base, 'work');
+  await checkout(root, 'git@git.example:org/demo');
+  await mkdir(join(root, 'src'));
+  await writeFile(join(root, 'src', 'main.py'), 'print(123)');
+  const workspaces = registry([root]);
+  const wakes = timers(t), claims = [], completed = [];
+  t.mock.method(globalThis, 'fetch', async (url, { body }) => {
+    if (url.endsWith('/project-claim')) {
+      claims.push(JSON.parse(body));
+      if (claims.length === 1) return Response.json({ task: null });
+      if (claims.length === 2) return Response.json({ task: '../bad' });
+      if (claims.length === 3) await checkout(root, 'git@git.example:org/new');
+      return Response.json({ task: 'a'.repeat(32) });
+    }
+    completed.push(JSON.parse(body));
+    return Response.json({ ok: true });
+  });
+  const h = host(t, join(base, 'device'), { FAIRY_DREAM_URL: 'http://localhost', FAIRY_DREAM_TOKEN: token }, workspaces);
+  const idle = () => eventually(() => wakes.delays.length > 0);
+  await idle();
+  assert.equal(claims.length, 0);
+  workspaces.list()[0].getSessionHeaders = () => [{ cwd: root }];
+  for (let i = 0; i < 4; i++) { wakes.fire(60_000); await idle(); }
+  assert.equal(claims.length, 4);
+  assert.notEqual(claims[2].scope, claims[3].scope);
+  assert.equal(completed.length, 1);
+  assert.equal(completed[0].scope, claims[3].scope);
+  assert.match(completed[0].overview, /Python/);
+  assert.match(completed[0].navigation, /src\/main.py/);
+  await h.stop();
+  assert.deepEqual(wakes.delays, []);
+});
+
+test('unsafe metadata, links and empty checkouts cannot replace a project with raw text or placeholders', async t => {
+  const base = await sandbox(t), root = join(base, 'empty');
+  await mkdir(root);
+  await writeFile(join(base, 'package.json'), JSON.stringify({ name: 'outside' }));
+  if (process.platform !== 'win32') await symlink(base, join(root, 'src'));
+  assert.equal(await projectNotes(root, token), undefined);
+  for (const description of ['src/server.py', 'password is hidden', 'const x = 3', 'Read /home/user', token]) {
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'sk-hiddenvalue', description }));
+    const notes = await projectNotes(root, token);
+    assert.deepEqual(notes, { overview: '技术栈：JavaScript', navigation: '构建配置：package.json' });
+  }
+});
 
 test('a cold notebook ignores old deliveries, strips injected echoes and withdraws old tagged sections', async t => {
   const root = await sandbox(t);

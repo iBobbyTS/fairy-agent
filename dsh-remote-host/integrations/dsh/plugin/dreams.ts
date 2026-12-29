@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { lstat, readFile, readdir, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { isIP } from 'node:net';
+import { projectNotes } from './dream-notes.js';
 import { digest, projectScope } from './dream-project.js';
 import { envelope, input, visibleProse, type LiveEvent, type Message } from './dream-input.js';
 import type { Session } from './host-types.js';
@@ -17,6 +18,7 @@ interface DreamSession extends Session {
   append(type: 'system/message' | 'user/message', data: unknown, intent: unknown): void;
 }
 interface DreamContext {
+  inject?(names: ['workspaceRegistry'], setup: (ctx: ProjectContext) => void): void;
   on(name: 'agent/pre-step', listener: (payload: { agent: { session: DreamSession } }, next: () => Promise<unknown>) => Promise<unknown>,
     options: { prepend: true }): void;
   systemPrompt: {
@@ -30,10 +32,13 @@ interface DreamContext {
     next: () => Promise<Assembly>) => Promise<Assembly>): void;
 }
 
-function topLevel(session?: Session): session is Session & { header: { cwd: string } } {
-  const header = session?.header;
+function ordinary(header: Session['header']): header is { cwd: string } {
   return !!header?.cwd && isAbsolute(header.cwd) && !header.delegationDepth &&
     (header.origin === undefined || header.origin === 'rewind');
+}
+
+function topLevel(session?: Session): session is Session & { header: { cwd: string } } {
+  return ordinary(session?.header);
 }
 
 function settings(env: NodeJS.ProcessEnv) {
@@ -58,7 +63,88 @@ function deviceIdentity(dir: string) {
 }
 
 type Ingest = ReturnType<typeof envelope>;
-type Post = (operation: 'ingest' | 'context', payload: Omit<Ingest, 'messageId'> | { scope: string; query?: string }, signal?: AbortSignal) => Promise<unknown>;
+type Post = (operation: 'ingest' | 'context' | 'project-claim' | 'project-complete',
+  payload: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
+const rejected = Symbol('invalid or superseded task');
+
+type Workspace = {
+  id: string; defaultEnvironmentId: string;
+  getSessionHeaders(): readonly NonNullable<Session['header']>[];
+};
+interface ProjectContext {
+  workspaceRegistry: {
+    list(): readonly Workspace[];
+    get(id: string): Workspace | undefined;
+    environments: { mainDirectory(id: string): string };
+  };
+  effect(setup: () => () => Promise<void>, label: string): void;
+}
+
+async function persist(dest: string, value: unknown) {
+  const temp = dest + '.' + randomUUID() + '.tmp';
+  await writeFile(temp, JSON.stringify(value), { flag: 'wx', mode: 0o600, flush: true });
+  await rename(temp, dest);
+}
+
+// DSH owns the durable registry. A claim never supplies a workspace or path.
+function dispatch(ctx: ProjectContext, dir: string, device: string, config: { origin: string; token: string }, post: Post) {
+  const registry = ctx.workspaceRegistry;
+  const controller = new AbortController();
+  const { signal } = controller;
+  function directory(workspace?: Workspace) {
+    if (!workspace) return;
+    const root = registry.environments.mainDirectory(workspace.defaultEnvironmentId);
+    if (workspace.getSessionHeaders().some(header => header.cwd === root && ordinary(header))) return root;
+  }
+  async function run(workspace: Workspace, seen: Set<string>) {
+    const root = directory(workspace);
+    if (!root) return;
+    const current = async () => {
+      if (signal.aborted || directory(registry.get(workspace.id)) !== root ||
+          await realpath(root) !== root || !(await lstat(root)).isDirectory()) return;
+      return projectScope(root, device);
+    };
+    const scope = await current();
+    if (!scope || seen.has(scope)) return;
+    seen.add(scope);
+    const dest = join(dir, 'project-' + digest(JSON.stringify([config.origin, device, scope])) + '.json');
+    let result: { task: string; overview: string; navigation: string };
+    try {
+      result = JSON.parse(await readFile(dest, 'utf8'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      const claim = await post('project-claim', { scope, device }, signal);
+      const task = claim && typeof claim === 'object' && 'task' in claim ? claim.task : undefined;
+      if (typeof task !== 'string' || !/^[a-f0-9]{32}$/.test(task) || await current() !== scope) return;
+      const notes = await projectNotes(root, config.token);
+      if (!notes || await current() !== scope) return;
+      result = { task, ...notes };
+      await persist(dest, result);
+    }
+    const { task, overview, navigation } = result;
+    const reply = await post('project-complete', { scope, device, task, overview, navigation }, signal);
+    if (reply === rejected || (reply && typeof reply === 'object' && 'ok' in reply && reply.ok === true)) await unlink(dest);
+  }
+  async function poll() {
+    const seen = new Set<string>();
+    for (const workspace of registry.list()) {
+      if (signal.aborted) return;
+      try { await run(workspace, seen); }
+      catch { /* Inaccessible workspace or offline service. Retry independently next pass. */ }
+    }
+  }
+  ctx.effect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pending: Promise<void>;
+    function start() {
+      pending = poll().catch(() => console.warn('[fairy-dream] Workspace registry unavailable.')).then(() => {
+        if (!signal.aborted) { timer = setTimeout(start, 60_000); timer.unref(); }
+      });
+    }
+    start();
+    return async () => { controller.abort(); clearTimeout(timer); await pending; };
+  }, 'fairy: Code Dream project dispatch');
+}
 
 // One atomic file per sanitized message. Delivery never holds up the write
 // chain; a lost acknowledgement replays the same eventId after restart.
@@ -110,9 +196,7 @@ function outbox(ctx: DreamContext, path: string, post: Post, controller: AbortCo
     pending = pending.then(async () => {
       const event = await build();
       const dest = join(path, `${event.at}-${String(event.messageId).padStart(12, '0')}-${event.eventId}.json`);
-      const temp = dest + '.' + randomUUID() + '.tmp';
-      await writeFile(temp, JSON.stringify(event), { flag: 'wx', mode: 0o600, flush: true });
-      await rename(temp, dest);
+      await persist(dest, event);
       flush();
     }).catch(warn);
   };
@@ -173,10 +257,14 @@ export function installDreams(ctx: DreamContext, dir: string, env = process.env)
       headers: { 'content-type': 'application/json', authorization: `Bearer ${config.token}` },
       body: JSON.stringify(payload),
     });
-    if (response.status !== 200) { await response.body?.cancel(); return; }
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      return operation === 'project-complete' && [400, 409].includes(response.status) ? rejected : undefined;
+    }
     return response.json();
   };
   const enqueue = outbox(ctx, path, post, controller);
+  ctx.inject?.(['workspaceRegistry'], scope => dispatch(scope, dir, device, config, post));
   const scopes = new WeakMap<Session, Promise<string>>();
   function scopeFor(session: Session & { header: { cwd: string } }) {
     const scope = scopes.get(session) ?? projectScope(session.header.cwd, device);

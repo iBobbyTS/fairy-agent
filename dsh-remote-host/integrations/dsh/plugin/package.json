@@ -1,6 +1,6 @@
 {
   "name": "dsh-cloudflare-registry",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "description": "Publishes the Desktop Host's loopback port and authenticated URL to a private registry file so a Cloudflare bridge can reach this computer, and reports on-screen conversations so completion pushes stay quiet.",
   "type": "module",
@@ -13,6 +13,6 @@
     "./package.json": "./package.json"
   },
   "dsh": {"bundle": {"patch": "./cordis.patch.yml"}, "client": {"platform": "web"}},
-  "files": ["index.js", "notifications.js", "delegations.js", "dreams.js", "dream-project.js", "dream-input.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
+  "files": ["index.js", "notifications.js", "delegations.js", "dreams.js", "dream-project.js", "dream-notes.js", "dream-input.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
   "engines": {"node": ">=22"}
 }
