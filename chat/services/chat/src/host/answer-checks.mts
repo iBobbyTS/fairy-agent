@@ -73,26 +73,26 @@ function unitRange(line: string, n: number): AnswerCheck | undefined {
   return { kind: 'range', line: n, actual: `${m[1]}${a}–${b}`, expected: `${m[1]}${low}–${high}` };
 }
 
-// A single explicit hourly rate interval can be compared with a single hours/price pair.
-// Multi-tier tables and ambiguous currencies are deliberately skipped.
+// Require the full subject, including any model or other qualifiers. A shared
+// currency or category alone cannot identify the item being budgeted.
 function rateEstimate(lines: string[]): AnswerCheck | undefined {
-  let rate: [string, number, number] | undefined;
+  let rate: { subject: string; currency: string; low: number; high: number } | undefined;
   for (const line of lines) {
-    const m = /(?:GPU|算力|租用|时薪|工时费|小时费率)[^。；|]{0,12}?(US\$|\$|¥|￥) *(\d{1,6}(?:\.\d{1,4})?) *[–~～-] *(\d{1,6}(?:\.\d{1,4})?) *\/ *(?:小时|h\b)/i.exec(line);
-    if (m) {
-      if (rate || !(+m[2] > 0 && +m[3] >= +m[2])) return;
-      rate = [m[1],+m[2],+m[3]];
-    }
+    const m = /^(?:[-*] +)?([^。；|$¥￥]+?)(US\$|\$|¥|￥) *(\d{1,6}(?:\.\d{1,4})?) *[–~～-] *(\d{1,6}(?:\.\d{1,4})?) *\/ *(?:小时|h)[。.]?$/i.exec(line);
+    if (!m || !/(?:GPU|算力|租用|时薪|工时费|小时费率)/i.test(m[1])) continue;
+    const label = m[1].trim().replace(/[：:]$/, '').trimEnd();
+    const subject = label.replace(/(?:单价|小时费率|费率)$/, '').trimEnd().replace(/租用$/, '').trimEnd();
+    if (rate || !subject || !(+m[3] > 0 && +m[4] >= +m[3])) return;
+    rate = { subject: subject.toLowerCase(), currency: m[2], low: +m[3], high: +m[4] };
   }
   if (!rate) return;
-  for (const [i,line] of lines.entries()) {
-    if (!/^\s*\|[^|]*(GPU|算力|工时费|时薪)/i.test(line) || /套餐|赠|折扣|抵扣|分档|免费|折算|最多|不同|仅需/.test(line)) continue;
-    const cells=line.split('|').slice(2);
-    if (cells.filter(c=>/[$¥￥]/.test(c)).length!==1) continue;
-    const m=/^\s*(US\$|\$|¥|￥) *(\d{1,7}) *[–~～-] *(\d{1,7}) *[（(] *(\d{1,7}) *[–~～-] *(\d{1,7}) *(?:小时|h)[）)]\s*$/i.exec(cells.find(c=>/[$¥￥]/.test(c)) ?? '');
-    if (!m || m[1]!==rate[0] || !(+m[5] >= +m[4] && +m[4] > 0)) continue;
-    const low=rate[1]*+m[4], high=rate[2]*+m[5];
-    if (Math.abs(+m[2]-low)>Math.max(1,low*.05) || Math.abs(+m[3]-high)>Math.max(1,high*.05)) {
+  for (const [i, line] of lines.entries()) {
+    const row = /^\|([^|]+)\|([^|]+)\|?$/.exec(line);
+    if (!row || row[1].trim().toLowerCase() !== rate.subject || /套餐|赠|折扣|抵扣|分档|免费|折算|最多|不同|仅需/.test(line)) continue;
+    const m = /^\s*(US\$|\$|¥|￥) *(\d{1,7}) *[–~～-] *(\d{1,7}) *[（(] *(\d{1,7}) *[–~～-] *(\d{1,7}) *(?:小时|h)[）)]\s*$/i.exec(row[2]);
+    if (!m || m[1] !== rate.currency || !(+m[5] >= +m[4] && +m[4] > 0)) continue;
+    const low = rate.low * +m[4], high = rate.high * +m[5];
+    if (Math.abs(+m[2] - low) > Math.max(1, low * .05) || Math.abs(+m[3] - high) > Math.max(1, high * .05)) {
       return { kind: 'range', line: i + 1, actual: `${m[1]}${m[2]}–${m[3]}`, expected: `${m[1]}${+low.toFixed(2)}–${+high.toFixed(2)}` };
     }
   }

@@ -301,6 +301,15 @@ test('a memory withdrawal before history closure also withdraws the retry contex
   assert.match(JSON.stringify(requests[2].messages), /kept-preference/);
 });
 
+test('history closure keeps JSON examples as text, not calls', async t => {
+  for (const text of ['{"tool_calls":[]}', '示例：\n```json\n{"function_call":{"name":"search_chats","arguments":"{}"}}\n```']) {
+    const { requests, view } = await runLookup(t, [block(rawLookup), stop], [block(text), stop]);
+    assert.equal(requests.length, 3);
+    assert.equal(view.outcome, 'completed');
+    assert.equal(view.rows.find(r => r.role === 'assistant')?.text, text);
+  }
+});
+
 test('history closure rejects tool calls, markup, partial text and transport failures without retrying', async t => {
   for (const closure of [
     [lookup, stop],

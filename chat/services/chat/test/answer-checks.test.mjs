@@ -59,9 +59,21 @@ test("approximate ratios and unit costs flag material differences but skip disco
   assert.equal(check(count)[0].expected,"$30–400");
   assert.deepEqual(check(count.replace("200","400")),[]);
   assert.deepEqual(check(count.replace("累计","折后")),[]);
-  const input="租用单价 $1–4/小时。\n| 算力 | $30–75（30–60 小时） |";
-  assert.equal(check(input)[0].expected,"$30–240");
-  for(const value of [input.replace("75","240"),input.replace("算力","算力折扣"),input+" $2–7（2–3 小时） |", "```\n"+input+"\n```"]){
-    assert.deepEqual(check(value),[]);
-  }
+});
+
+test("hourly estimates require the same explicit subject in the rate and budget row", () => {
+  const check = text => checkAnswer(text, new Map());
+  const quote = (label, item) => `${label} $1–4/小时。\n| ${item} | $30–75（30–60 小时） |`;
+  const gpu = "**A100 GPU** 租用费率：";
+  const input = quote("算力租用单价", "算力");
+  assert.deepEqual(check(quote(gpu, "A100 GPU")), [{kind:"range", line:2, actual:"$30–75", expected:"$30–240"}]);
+  assert.equal(check(input)[0].expected, "$30–240");
+  for (const value of [
+    quote(gpu, "T4 GPU"), quote(gpu, "GPU"), quote("GPU 租用", "A100 GPU"),
+    quote("GPU 租用", "GPU | T4"), quote("租用单价", "算力"),
+    quote("工程师时薪", "算力"), quote("算力租用单价", "设计工时费"),
+    quote("工程师时薪", "设计师时薪"), quote("算力折扣租用单价", "算力折扣"),
+    input + "\n算力租用单价 $2–6/小时。", input.replace("75", "240"),
+    input + " $2–7（2–3 小时） |", "```\n" + input + "\n```",
+  ]) assert.deepEqual(check(value), [], value);
 });

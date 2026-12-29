@@ -151,7 +151,8 @@ async function* answerOnly(stream: AsyncIterable<StreamChunk>): AsyncIterable<St
   }
   if (!stopped || rejected) throw invalid();
   const answer = assembler.blocks().map(b => b.type === 'text' ? b.text : '').join('');
-  if (!answer.trim() || /<\/?[｜|]|<\/?(?:tool_calls?|function_calls?|invoke)\b|"(?:tool_calls|function_call)"\s*:/i.test(answer)) throw invalid();
+  // JSON keys in an explanation are text. Structured calls were rejected above.
+  if (!answer.trim() || /<\/?[｜|]|<\/?(?:tool_calls?|function_calls?|invoke)\b/i.test(answer)) throw invalid();
   yield { type: 'block-end', index: 0, block: { type: 'text', text: answer } };
   yield { type: 'finish', reason: { kind: 'stop' } };
 }
