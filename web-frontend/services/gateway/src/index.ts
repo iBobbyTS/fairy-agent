@@ -1,4 +1,5 @@
 import type {WorkerEnv} from './types.ts';
+import {isJsonContentType} from './content-type.ts';
 import {DEVICES, DEVICE_BY_ID, HEADERS, TARGET, json, probe, codeResponse} from './code-proxy.ts';
 import {directDirectory, issueTicket} from './direct.ts';
 import {CompactEncrypt, importJWK} from 'jose';
@@ -93,7 +94,7 @@ export default {
       if(!env.NOTIFICATIONS)return json({error:'not_configured'},503);
       const action=url.pathname.slice('/api/notifications/'.length);
       if(!((action==='key'&&request.method==='GET')||(['subscribe','unsubscribe','language','test'].includes(action)&&request.method==='POST')))return json({error:'not_found'},404);
-      if(request.method==='POST'&&(request.headers.get('origin')!==url.origin||request.headers.get('content-type')?.split(';')[0]!=='application/json'))return json({error:'csrf_rejected'},403);
+      if(request.method==='POST'&&(request.headers.get('origin')!==url.origin||!isJsonContentType(request.headers.get('content-type'))))return json({error:'csrf_rejected'},403);
       if(Number(request.headers.get('content-length')||0)>8192)return json({error:'too_large'},413);
       const body=request.method==='POST'?await request.text():undefined;
       if(body && body.length>8192)return json({error:'too_large'},413);
@@ -108,7 +109,7 @@ export default {
     }
     const m=/^\/api\/devices\/([a-z0-9-]+)\/start$/.exec(url.pathname);
     if(request.method==='POST' && m){
-      if(request.headers.get('origin')!==url.origin || request.headers.get('content-type')?.split(';')[0]!=='application/json')return json({ok:false,code:'csrf_rejected'},403);
+      if(request.headers.get('origin')!==url.origin || !isJsonContentType(request.headers.get('content-type')))return json({ok:false,code:'csrf_rejected'},403);
       const d=DEVICE_BY_ID.get(m[1]);
       const bridge=d && env[d.binding], key=d && env[d.key];
       if(!bridge||!key)return json({ok:false,code:'not_configured'},503);

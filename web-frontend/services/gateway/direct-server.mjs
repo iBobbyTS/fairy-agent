@@ -6,6 +6,7 @@ import {pipeline} from 'node:stream/promises';
 import {codeResponse, DEVICE_BY_ID, HEADERS, json, probe} from './src/code-proxy.ts';
 import {deviceActivity} from './src/device-activity.ts';
 import {ticketVerifier} from './src/direct.ts';
+import {isJsonContentType} from './src/content-type.ts';
 
 const token = () => randomBytes(32).toString('base64url');
 export function cookie(request, name) {
@@ -120,7 +121,7 @@ export async function privateControls({origin, portal, publicKey, target, tls, l
     if (session && session.expiresAt > Date.now()) return session;
   }
   async function exchange(request, req) {
-    if (request.method !== 'POST' || req.headers['content-type']?.split(';')[0] !== 'application/json' ||
+    if (request.method !== 'POST' || !isJsonContentType(req.headers['content-type']) ||
         !(Number(req.headers['content-length']) <= (open ? 32768 : 4096))) return json({},400);
     const body = await request.json().catch(() => null);
     const identity = await verifier.redeem(body?.ticket);
@@ -183,7 +184,7 @@ export async function directServer({id, route, origin, portal, publicKey, bridge
   async function control(request,url,req) {
     const path = url.pathname;
     if (path === api+'/status' && request.method === 'GET') return json(await probe(device, env, origin));
-    if (path === api+'/start' && request.method === 'POST' && req.headers['content-type']?.split(';')[0] === 'application/json') {
+    if (path === api+'/start' && request.method === 'POST' && isJsonContentType(req.headers['content-type'])) {
       const response = await env[device.binding].fetch('http://localhost/bridge/start', {method:'POST',
         headers:{'x-dsh-bridge-key':bridgeKey,'content-type':'application/json'},body:'{}',signal:AbortSignal.timeout(8000)});
       return json(await response.json(),response.status);

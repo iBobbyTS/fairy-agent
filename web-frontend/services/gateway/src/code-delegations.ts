@@ -1,4 +1,5 @@
 import type {DeviceConfig, WorkerEnv} from './types.ts';
+import {isJsonContentType} from './content-type.ts';
 
 const dispatchPath = '/internal/v1/delegations';
 const targetsPath = '/internal/v1/code-targets';
@@ -20,7 +21,7 @@ async function bearerMatches(header: string | null, token: string | undefined) {
 }
 
 async function boundedPayload(request: Request) {
-  if (request.headers.get('content-type')?.split(';')[0] !== 'application/json' || !request.body) throw new Error('invalid payload');
+  if (!isJsonContentType(request.headers.get('content-type')) || !request.body) throw new Error('invalid payload');
   let size = 0;
   const chunks: Uint8Array[] = [];
   const reader = request.body.getReader();

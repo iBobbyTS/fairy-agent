@@ -1,4 +1,5 @@
 import type {DeviceConfig, WorkerEnv} from './types.ts';
+import {isJsonContentType} from './content-type.ts';
 
 const route = /^\/api\/devices\/([a-z0-9-]+)\/activity\/(list|events)$/;
 
@@ -44,7 +45,7 @@ export async function deviceActivity(request: Request, url: URL, env: WorkerEnv,
       redirect: 'manual',
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(10000)]),
     });
-    if (!response.ok || !response.headers.get('content-type')?.startsWith('application/json')) {
+    if (!response.ok || !isJsonContentType(response.headers.get('content-type'))) {
       void response.body?.cancel().catch(() => {});
       return reply(502);
     }

@@ -1,4 +1,5 @@
 import type { WorkerEnv } from './types.ts';
+import {isJsonContentType} from './content-type.ts';
 
 const prefix = '/api/platform/models';
 const panel = '/__portal/model-settings.js';
@@ -52,7 +53,7 @@ export async function modelManagement(request: Request, portal: URL, env: Worker
   if (env.MODEL_ADMIN_TOKEN) upstream.set('authorization', 'Bearer ' + env.MODEL_ADMIN_TOKEN);
   if (!readOnly) {
     const type = request.headers.get('content-type');
-    if (type?.split(';')[0] !== 'application/json') return error('json_required', 415);
+    if (!type || !isJsonContentType(type)) return error('json_required', 415);
     upstream.set('content-type', type);
   }
   target.pathname = asset ? '/panel.js' : '/v1/settings';
@@ -64,7 +65,7 @@ export async function modelManagement(request: Request, portal: URL, env: Worker
     const response = await (binding ? binding.fetch(target, options) : fetch(target, options));
     const type = response.headers.get('content-type') ?? '';
     if (response.status >= 300 && response.status < 400 ||
-        (asset ? !response.ok || !type.startsWith('text/javascript') : !type.startsWith('application/json'))) {
+        (asset ? !response.ok || !type.startsWith('text/javascript') : !isJsonContentType(type))) {
       void response.body?.cancel();
       return error('upstream_unavailable', 502);
     }

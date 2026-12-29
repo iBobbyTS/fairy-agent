@@ -23,7 +23,7 @@ const env = {
 };
 function sign(nonce,context=ctx,target='code:pc1',origin=portal) {
   return worker.fetch(new Request(portal+'/api/direct/ticket',{method:'POST',
-    headers:{origin,'content-type':'application/json'},body:JSON.stringify({target,nonce}),
+    headers:{origin,'content-type':'Application/JSON ; charset=UTF-8'},body:JSON.stringify({target,nonce}),
   }),env,context);
 }
 
@@ -90,6 +90,7 @@ test('verified HTTPS listener isolates the Portal controls, Code, WebSocket and 
   const seen = [];
   const bridge = http.createServer((req,res)=>{
     seen.push({url:req.url,headers:req.headers});
+    if (req.url === '/bridge/start') return res.end(JSON.stringify({ok:true}));
     if (req.url === '/bridge/status') return res.end(JSON.stringify({ok:true,profile:'desktop',state:'ready'}));
     res.writeHead(200,{'content-type':'text/html','set-cookie':'host-secret=hidden','x-frame-options':'deny'});
     res.end('<html><head></head><body>Code</body></html>');
@@ -104,7 +105,7 @@ test('verified HTTPS listener isolates the Portal controls, Code, WebSocket and 
   function call(path,headers={},body) {
     return new Promise((resolve,reject)=>{
       const req = https.request({hostname:'127.0.0.1',servername:host,port,path,ca:cert,method:body?'POST':'GET',
-        headers:{host,origin:portal,...headers,...(body && {'content-type':'application/json'})}},res=>{
+        headers:{host,origin:portal,...headers,...(body && {'content-type':'Application/JSON ; charset=UTF-8'})}},res=>{
         let text='';res.on('data',chunk=>{text+=chunk;});
         res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,text}));
       });
@@ -132,6 +133,7 @@ test('verified HTTPS listener isolates the Portal controls, Code, WebSocket and 
   assert.equal((await call(path+'bridge/status',{cookie,origin:direct})).status,404);
   assert.equal((await call('/api/devices/mac1/status',{cookie})).status,404);
   assert.equal(seen.length,0);
+  assert.equal((await call('/api/devices/pc1/start',{cookie},{})).status,200);
   const status = await call('/api/devices/pc1/status',{cookie});
   assert.equal(JSON.parse(status.text).ui,direct+path);
   const code = await call(path,{cookie,origin:direct,authorization:'private','x-dsh-bridge-key':'bad'});
@@ -139,7 +141,7 @@ test('verified HTTPS listener isolates the Portal controls, Code, WebSocket and 
   assert.ok(code.text.includes(path.slice(0,-1)));
   assert.equal(code.headers['set-cookie'],undefined);
   assert.ok(code.headers['content-security-policy'].includes(portal));
-  assert.deepEqual(seen.map(s=>s.url),['/bridge/status','/']);
+  assert.deepEqual(seen.map(s=>s.url),['/bridge/start','/bridge/status','/']);
   for (const {headers} of seen) {
     assert.equal(headers['x-dsh-bridge-key'],'private-bridge');
     assert.equal(headers.cookie,undefined);assert.equal(headers.authorization,undefined);

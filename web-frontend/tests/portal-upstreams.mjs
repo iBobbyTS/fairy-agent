@@ -135,12 +135,12 @@ test('model settings go directly to their private service with a Worker-owned cr
       if (options.method === 'PATCH') settingsChanges.push(await new Response(options.body).json());
       return url.pathname === '/panel.js'
         ? new Response('export {};', {headers: {'content-type': 'text/javascript'}})
-        : Response.json({catalog: []});
+        : Response.json({catalog: []}, {headers: {'content-type': 'APPLICATION/JSON ; charset=utf-8'}});
     }},
   };
-  const call = (path, method = 'GET', requestOrigin = origin, ctx = access, body) => worker.fetch(new Request(origin + path, {
+  const call = (path, method = 'GET', requestOrigin = origin, ctx = access, body, type = 'application/json') => worker.fetch(new Request(origin + path, {
     method, body, headers: {origin: requestOrigin, cookie: 'session', authorization: 'untrusted',
-      'cf-access-jwt-assertion': 'browser-assertion', 'content-type': 'application/json'},
+      'cf-access-jwt-assertion': 'browser-assertion', 'content-type': type},
   }), env, ctx);
   assert.equal((await call(prefix, 'GET', origin, {})).status, 403);
   assert.equal((await call(prefix + '/internal/v1/runtime')).status, 404);
@@ -153,7 +153,8 @@ test('model settings go directly to their private service with a Worker-owned cr
     },
     searchProviders: {order: ['go']},
   };
-  assert.equal((await call(prefix, 'PATCH', origin, access, JSON.stringify(change))).status, 200);
+  assert.equal((await call(prefix, 'PATCH', origin, access, '{}', 'application/jsonp')).status, 415);
+  assert.equal((await call(prefix, 'PATCH', origin, access, JSON.stringify(change), 'Application/JSON ; charset=utf-8')).status, 200);
   assert.equal((await call(prefix + '/providers', 'POST')).status, 404);
   assert.equal(await (await call('/__portal/model-settings.js')).text(), 'export {};');
   assert.deepEqual(settingsChanges, [change]);

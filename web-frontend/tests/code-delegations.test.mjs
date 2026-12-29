@@ -27,7 +27,7 @@ function fixture(fetch) {
     calls,
     call(relative, { origin = portal, headers, body, context = access, ...options } = {}) {
       const incoming = new Headers({ authorization: `Bearer ${token}`, ...headers });
-      if (body !== undefined) incoming.set('content-type', 'application/json');
+      if (body !== undefined && !incoming.has('content-type')) incoming.set('content-type', 'application/json');
       return worker.fetch(new Request(origin + relative, { ...options, headers: incoming,
         ...(body !== undefined && { body: JSON.stringify(body) }) }), env, context);
     },
@@ -57,6 +57,7 @@ test('valid requests use the configured bridge key, return the exact Code sessio
   assert.deepEqual(await (await f.call('/internal/v1/code-targets')).json(), { devices: [{ id: 'mac1', label: 'Mac 1' }] });
   assert.deepEqual(await (await f.call('/internal/v1/code-targets/mac1')).json(), { workspaces: [{ id: 'work', label: 'Work' }] });
   const posted = await f.call(path, { method: 'POST', body: request, headers: {
+    'content-type': 'Application/JSON ; charset=utf-8',
     'x-dsh-bridge-key': 'forge', 'x-fairy-local-dispatch': 'forge', 'cf-access-client-secret': 'edge-secret', cookie: 'browser-secret',
   } });
   assert.equal(posted.status, 202);
@@ -81,6 +82,7 @@ test('gateway reports offline and invalid replies without forwarding an unknown 
   assert.equal((await send({ ...request, target: { ...request.target, deviceId: 'missing-device' } })).status, 404);
   assert.equal((await send({ ...request, source: { module: 'unknown' } })).status, 400);
   assert.equal((await send({ ...request, requestId: 'bad id' })).status, 400);
+  assert.equal((await f.call(path, { method: 'POST', body: request, headers: { 'content-type': 'text/json' } })).status, 400);
   assert.equal((await send({ ...request, instruction: 'x'.repeat(33_000) })).status, 400);
   assert.equal(f.calls.length, 0);
   const offline = await send({ ...request, instruction: 'offline' });

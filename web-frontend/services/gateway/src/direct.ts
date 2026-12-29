@@ -1,4 +1,5 @@
 import type {DeviceConfig, WorkerEnv} from './types.ts';
+import {isJsonContentType} from './content-type.ts';
 
 export type Directory = Map<string, string>;
 const algorithm = {name: 'ECDSA', namedCurve: 'P-256'};
@@ -42,7 +43,7 @@ export async function issueTicket(request: Request, directory: Directory,
   const issuer = new URL(request.url).origin;
   const deny = () => Response.json({error:'direct_denied'}, {status:403, headers:{'cache-control':'no-store'}});
   if (request.method !== 'POST' || request.headers.get('origin') !== issuer ||
-      request.headers.get('content-type')?.split(';')[0] !== 'application/json' ||
+      !isJsonContentType(request.headers.get('content-type')) ||
       Number(request.headers.get('content-length')) > 1024) return deny();
   try {
     const body = await request.text();

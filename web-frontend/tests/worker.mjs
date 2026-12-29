@@ -82,8 +82,17 @@ const noAuth=await worker.fetch(new Request('https://agent.example.com/'),env,{}
 
 const csrf=await worker.fetch(new Request('https://agent.example.com/api/devices/pc1/start',{method:'POST',headers:{origin:'https://attacker.com','content-type':'application/json'},body:'{}'}),env,context);assert.equal(csrf.status,403);
 
-const runPc=await worker.fetch(new Request('https://agent.example.com/api/devices/pc1/start',{method:'POST',headers:{origin:'https://agent.example.com','content-type':'application/json'},body:'{}'}),env,context);
-assert.equal(runPc.status,202);
+const jsonType='Application/JSON ; charset=UTF-8';
+const post=(path,type,body='{}',bindings=env)=>worker.fetch(new Request('https://agent.example.com'+path,{
+  method:'POST',headers:{origin:'https://agent.example.com','content-type':type},body,
+}),bindings,context);
+for(const type of ['application/json',jsonType])assert.equal((await post('/api/devices/pc1/start',type)).status,202);
+assert.equal((await post('/api/devices/pc1/start','application/jsonp')).status,403);
+const notifications={...env,NOTIFICATIONS:{idFromName:name=>name,get:()=>({fetch:()=>Response.json({ok:true})})}};
+const notify=(type,body)=>post('/api/notifications/test',type,body,notifications);
+assert.equal((await notify(jsonType)).status,200);
+assert.equal((await notify('text/plain; charset=utf-8')).status,403);
+assert.equal((await notify(jsonType,'x'.repeat(8193))).status,413);
 
 // A device with no binding yet is not listed, and its start route reports not_configured.
 const missing=await worker.fetch(new Request('https://agent.example.com/api/devices/pc1/start',{method:'POST',headers:{origin:'https://agent.example.com','content-type':'application/json'},body:'{}'}),{...origins,MAC1:env.MAC1,BRIDGE_KEY_MAC1:'secret'},context);
@@ -100,7 +109,7 @@ for(const host of ['ibobby.app','mac1.ibobby.app','pc1.ibobby.app','dsh.ibobby.a
 let forwarded;
 const proxyEnv={...origins,MAC1:{async fetch(url,init){
   forwarded={url:String(url),init};
-  if(String(url).includes('/api/session/'))return Response.json({result:{ok:true,value:{items:[]}}});
+  if(String(url).includes('/api/session/'))return Response.json({result:{ok:true,value:{items:[]}}},{headers:{'content-type':jsonType}});
   if(init.headers.get?.('upgrade'))return {status:101};
   return new Response('asset',{headers:{'set-cookie':'private=token','location':'/next'}});
 }},BRIDGE_KEY_MAC1:'secret'};
