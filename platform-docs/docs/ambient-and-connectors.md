@@ -13,7 +13,7 @@ Ambient owns the Assistant conversation, trigger rules, runs and outgoing task r
 - Scheduled tasks saved from a conversation take effect at once and the conversation shows their card. A task runs in a fresh chat for every occurrence, in an existing chat, or in an Ambient assistant. The scheduler of the creating product keeps the task. Chat hands an occurrence for Ambient to the Assistant as a message that carries the origin of the task: an idle Assistant starts it and a running conversation takes it as an inserted message. Ambient hands an occurrence for Chat over the delegation route, and the run of the rule ends with the receipt of Chat. A new chat uses the title and the filing fixed when the task was created, so nothing asks about them later. An occurrence for an existing chat never changes which branch the user prefers. Lists and cards name the project, group or chat a task runs in, and show what remains of its ID when the name can no longer be read, so that two tasks filed apart do not read the same.
 - In Ambient the model asks with `ask_user_question` and keeps working on what does not depend on the answer. The answer arrives as a new user message in the same conversation: it joins the run that asked while that run still works, and otherwise starts a new turn. Nothing that needs the answer or an approval proceeds before it arrives.
 - The personalization of the user is one setting. Ambient reads the prompt text that Chat applies from `GET /internal/v1/personalization` for each run, under the standing instructions of the Assistant.
-- Ambient searches the web and reads pages with the same DSH plugins and limits as Chat. It takes its credentials and search policy from the Model Management Ambient projection and shares Chat's global provider order, same-turn failover and one-hour cooldown; the container's `DEEPSEEK_API_KEY` environment variable is only a fallback. Without an available search provider no web tool is offered.
+- Ambient and Chat use the same [Fairy search tools](../../chat/packages/runtime/providers.mjs). With `AMBIENT_MODEL_PROJECTION` set, Ambient uses the assigned credentials and search policy, not environment keys. Both services honor the global provider order, same-turn failover and one-hour cooldown. Without an available provider the tools are hidden.
 - Both products use `search_chats` for chat history. Combine `semantic` (titles, user messages and assistant summaries) with `exact_text` (titles and full visible messages via ripgrep), then use `read_chat_excerpt` to verify the original. `chat_list_project` supplies IDs. Respect project, chat, date and frozen branch bounds. Ambient uses the same index via `/internal/v1/chats/*`.
 - [Dream](dream-interface.md) sends automatic authorized context to Ambient. There is no separate memory search tool. Preferences are distinct from topics. Cross-space settings use Chat’s management role, never the Ambient credential.
 - Both products run `run_container` and `run_python` against the same execution broker and the same Python sandbox. A workspace is isolated per Chat branch or per Ambient Assistant, and each file of `/work` lives for 24 hours after it was last read or written. Ambient has no file store of its own: it reads an input from the shared library and stores a delivered file there, through `/internal/v1/execution/*` and `/internal/v1/python`. Set `AMBIENT_EXEC_ENABLED=1` and apply `ambient/compose.executor.yaml` beside `compose.nas.yaml`.
@@ -31,26 +31,29 @@ Receipt states are `queued`, `accepted`, `running`, `waiting_input`, `completed`
 
 ## NAS and devices
 
-Use the [release gates](release.md) first. Run the builds from the multi-repository workspace with a clean `ambient`, `connector` and matching `chat` checkout. Set `DSH_BASE_IMAGE` to the **verified** `fairy-dsh-base:<chat-release>` from the Chat bundle and `OUT` to a new private directory. The named build context must come from that Chat revision, not a newer checkout.
+Use the [release gates](release.md) first. Run from a clean monorepo root. Set `OUT` to a new private directory. The named `chat` context must come from the same revision as Ambient: it supplies the Fairy runtime, locked dependencies and executor client. There is no Chat image prerequisite for the build.
 
 ```sh
 set -eu
 umask 077
-: "${OUT:?private release directory}" "${DSH_BASE_IMAGE:?verified Chat base}"
+: "${OUT:?private release directory}"
+./fairy sync
+node tools/shared.mjs check
 mkdir -m 700 "$OUT"
-ambient="fairy/ambient:$(git -C ambient rev-parse --short=12 HEAD)-$(git -C chat rev-parse --short=12 HEAD)"
-connector="fairy/connector:$(git -C connector rev-parse --short=12 HEAD)"
-docker buildx build --platform linux/amd64 --load --provenance=false --build-arg "DSH_BASE_IMAGE=$DSH_BASE_IMAGE" \
-  --build-context chat-executor=chat/services/chat/executor --label "org.opencontainers.image.revision=$(git -C ambient rev-parse HEAD)" -t "$ambient" ambient
+revision=$(git rev-parse HEAD)
+ambient="fairy/ambient:$(git rev-parse --short=12 HEAD)"
+connector="fairy/connector:$(git rev-parse --short=12 HEAD)"
 docker buildx build --platform linux/amd64 --load --provenance=false \
-  --label "org.opencontainers.image.revision=$(git -C connector rev-parse HEAD)" -t "$connector" connector
+  --build-context chat=chat --label "org.opencontainers.image.revision=$revision" -t "$ambient" ambient
+docker buildx build --platform linux/amd64 --load --provenance=false \
+  --label "org.opencontainers.image.revision=$revision" -t "$connector" connector
 docker image save -o "$OUT/services.tar" "$ambient" "$connector"
 (cd "$OUT" && shasum -a 256 services.tar > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
 ```
 
-For an Ambient-only change with a new Chat base, include the Chat revision in the release tag to avoid reusing a tag for different content. For each image record the SHA-256 of the configuration bytes referenced by `manifest.json` inside the archive. Check `linux/amd64` and revision labels. After approval, load over SSH (`sudo -n /usr/local/bin/docker image load` on DSM), refusing tag collisions. Compare NAS configuration IDs before cutover; keep the previous bundle, Compose files, env files and volumes private and available for rollback.
+Rebuild Ambient when the shared runtime, its dependencies or the executor client change. For each image record the SHA-256 of the configuration bytes referenced by `manifest.json` inside the archive. Check `linux/amd64` and revision labels. After approval, load over SSH (`sudo -n /usr/local/bin/docker image load` on DSM), refusing tag collisions. Compare NAS configuration IDs before cutover; keep the previous bundle, Compose files, env files and volumes private and available for rollback.
 
-1. Provision the `fairy-services` external bridge once before enabling Chat interop. Keep the dedicated Chat and service tokens separate. See the [Chat installer](https://github.com/fairy-agent-system/chat/blob/main/services/chat/executor/deploy/README.md) for `.env.interop`. Install model management first and verify the Ambient model assignment. Chat supplies `agent-chat_document-socket`; check it before Connector. Do not publish host ports.
+1. Provision the `fairy-services` external bridge once before enabling Chat interop. Keep the dedicated Chat and service tokens separate. See the [Chat installer](../../chat/services/chat/executor/deploy/README.md) for `.env.interop`. Install model management first and verify the Ambient model assignment. Chat supplies `agent-chat_document-socket`; check it before Connector. Do not publish host ports.
 2. Use `/volume1/docker/fairy-connector` and `/volume1/docker/fairy-ambient` respectively. Keep each project directory at 0700 and `.env` at 0600; verify actual permissions under DSM ACLs **before writing secrets**. Keep `CONNECTOR_ENCRYPTION_KEY` stable. Set `CONNECTOR_IMAGE` / `AMBIENT_IMAGE` to verified tags, `FAIRY_INTEROP_TOKEN` on all peers and Worker, `FAIRY_CHAT_CONNECTOR_TOKEN` on Chat and Connector. Never copy whole development env files. For Ambient keep `AMBIENT_EXEC_ENABLED=1`, the same VMM and pool URLs and read-only Chat TLS directory as the current Chat release.
 3. Stage the matching `compose.nas.yaml` for each service and `compose.executor.yaml` for Ambient. Check `config --images` and review the change without logging expanded env values. With no active work, apply **Connector then Ambient** in the respective project directories on DSM. Pin the previous files and image first; on failure restore them with the same invocation, then repeat the probes. First installs have no previous release: stop the failed new service only after approval and retain data.
 

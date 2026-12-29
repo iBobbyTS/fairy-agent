@@ -4,11 +4,11 @@
 >
 > 配套文档 [Agent Platform — 架构与设计](agent-platform-architecture.md)
 >
-> 范围包括 DSH Chat、统一 WebApp、iOS 客户端及未来的 Ambient / Code 互联。
+> 范围包括 Fairy Chat、统一 WebApp、iOS 客户端及 Ambient / Code 互联。
 
 ## 1. 产品目标与范围
 
-构建一个自托管的个人 AI 工作平台。以 ChatGPT Chat 的交互体验为参考，以 DeepSeek Harness（DSH）为 Chat 的执行底层，沿用现有 Portal 和 Gateway，使 Chat、Code、Ambient 在同一入口中协作。
+构建一个自托管的个人 AI 工作平台。以 ChatGPT Chat 的交互体验为参考，由 Fairy 运行时执行服务端 Agent 任务，沿用现有 Portal 和 Gateway，使 Chat、Code、Ambient 在同一入口中协作。
 
 目标不只是复刻 ChatGPT 的外观，还包括完整的会话组织、双搜索、历史消息编辑和重新生成、第一方记忆、精简的 Agent 执行过程，以及跨工作模式的任务委派与资源引用。
 
@@ -16,9 +16,9 @@
 
 | 入口 | 定位 | 运行位置 |
 | --- | --- | --- |
-| Chat | 用户主动发起的问答、讨论、分析和通用 Agent 任务 | 群晖 NAS Docker，DSH Host |
+| Chat | 用户主动发起的问答、讨论、分析和通用 Agent 任务 | 群晖 NAS Docker，Chat Host |
 | Code | 各电脑上的原生 DSH Desktop，处理本地开发任务 | macOS / Windows 等各自的电脑 |
-| Ambient | 多个面向不同用途的常驻 Assistant，处理持续性、主动性和定时任务 | 群晖 NAS Docker，运行时待定 |
+| Ambient | 多个面向不同用途的常驻 Assistant，处理持续性、主动性和定时任务 | 群晖 NAS Docker，独立 Fairy 运行时实例 |
 | Port Forward | 访问各电脑上选定的 Web 服务 | 现有远程代理与电脑端连接 |
 | WebApp Shell | 上述入口的统一导航、访问和跨模块界面 | Cloudflare / 浏览器 PWA |
 | iOS | 通过同一 Portal 提供移动入口，原生系统能力按需增加 | SwiftUI / SideStore |
@@ -32,7 +32,7 @@ Chat、Code、Ambient 是平级工作环境，而不是某一模式内部的子�
 - **未来范围**：现在需要考虑接口及架构边界，但不要求完成整套功能。
 - **待定事项**：没有足够信息确定的具体技术或产品策略，不能作为已完成的能力。
 
-平台包括 Portal、Chat DSH Host 及前端、Ambient、独立 Memory 服务、设备 Bridge 和最小 iOS 客户端。Code 项目记忆不是将指定 Chat Thread 原文提供给 Code 的 Reference 客户端。
+平台包括 Portal、Chat Host 及前端、Ambient、独立 Memory 服务、设备 Bridge 和最小 iOS 客户端。Code 项目记忆不是将指定 Chat Thread 原文提供给 Code 的 Reference 客户端。
 
 ## 2. Chat 核心体验
 
@@ -115,7 +115,7 @@ Intelligent UI 是消息内容的一种正式类型，不是聊天界面之外�
 设计基线：
 
 - 多行文本输入、发送、停止生成、键盘快捷键、会话草稿。
-- 模型选择和推理强度。模型执行复用 DSH 底层模型路由。
+- 模型选择和推理强度。Fairy 运行时按服务的模型分配与能力选择供应商路由。
 - 选择、粘贴、拖拽附件，展示上传状态、移除、重试和预览。
 - 模型运行中可继续输入。排队的消息在下一轮发送，插入的消息在当前运行的可用步骤边界交给模型。保留停止生成操作。
 - 支持跨系统 Assistant 引用及任务委派入口（例如 `@江浙上海`）。
@@ -124,7 +124,7 @@ Intelligent UI 是消息内容的一种正式类型，不是聊天界面之外�
 
 ### 2.7 编辑与重新生成（CHAT-BRANCH）
 
-**明确需求：** 自行实现历史用户消息编辑和 Assistant 回复重新生成；当前不能依赖 DSH 提供完整的 ChatGPT 式原生功能。
+**明确需求：** Chat 支持编辑历史用户消息和重新生成 Assistant 回复。
 
 - 编辑某条历史用户消息，需要从该位置建立新的后续上下文，而不是只修改 UI 显示。
 - 重新生成某次回复，需要在对应父上下文重新执行模型/Agent；不能把它当成普通的追加消息。
@@ -132,7 +132,7 @@ Intelligent UI 是消息内容的一种正式类型，不是聊天界面之外�
 - 消息和分支必须有稳定标识，使外部引用能定位到明确的版本。
 - 重新生成或编辑不会自动撤销此前已经执行的外部工具副作用，例如文件修改、发送消息或外部 API 写操作；危险的重复执行需要明确处理。
 
-技术待验证：DSH 能否从指定历史位置重建上下文、创建 Fork 或导入所需消息和运行记录；如需额外 Host 适配，则由 Chat 插件实现，不能只靠前端伪造分支。
+Chat Host 应在指定历史位置创建独立会话分支，保留可见的消息、工具结果及适用的压缩记录，不重放继承的外部操作，不能只在前端改写消息。
 
 ### 2.8 执行过程与详情（CHAT-EXEC）
 
@@ -154,7 +154,7 @@ Intelligent UI 是消息内容的一种正式类型，不是聊天界面之外�
 - 展开一条事件时，Host 按需返回该事件的详情。折叠、未展开、预加载历史列表时不应提前传输详情。
 - 可以将多个工具调用或 Subagent 事件适当聚合，避免时间线被低层事件淹没。
 - 用户审批等必要交互不能因精简模式而消失。审批所需内容属于独立交互数据，而不是默认工具详情泄露。
-- 只能展示 DSH / Provider 实际记录、允许访问的思考数据；不要求重建不可获得的内部推理。
+- 只能展示 运行时或供应商实际记录、允许访问的思考数据；不要求重建不可获得的内部推理。
 
 验收应检查真实网络数据，而不只是检查页面是否隐藏了文字。
 
@@ -181,7 +181,7 @@ Intelligent UI 是消息内容的一种正式类型，不是聊天界面之外�
 
 ## 4. Ambient 的产品方向（AMBIENT）
 
-**明确需求：** Ambient 是规划中的常驻 Agent 工作环境，复用 Chat 所用的 DSH 基础镜像，采用独立 profile、进程、数据和由 Model Management 发布的只读凭据投影。具体调度机制留待实现。
+**明确需求：** Ambient 是常驻 Agent 工作环境。它与 Chat 共享 Fairy 运行时源码，独立维护进程、数据和任务权限，只读消费 Model Management 向 Ambient 发布的投影。
 
 - 支持多个用途独立的 Assistant，而不是只有一个全局常驻 Assistant。
 - 预期用途包括江浙上海事务、APS 工作、游戏信息整合、日常事务处理等。
@@ -189,11 +189,11 @@ Intelligent UI 是消息内容的一种正式类型，不是聊天界面之外�
 - 用户可以与某个 Ambient Assistant 聊天，并把 Chat 和 Ambient 之间的任务委派作为自然交互的一部分。
 - Ambient 与 Chat 部署在同一 NAS 上的 Docker 环境中，但生命周期及业务数据相互独立。
 
-未来详细设计才确定定时任务、事件驱动、自主任务循环、Assistant 的创建与配置、Worker 管理、运行状态展示、通知、任务权限和执行框架适配。当前阶段只需让 Chat 不阻碍这些能力的接入。
+每个 Assistant 的会话、定时任务与事件处理由 Ambient 调度。每轮按当前任务授权，不因复用会话而沿用上轮权限。具体契约见 [Ambient 与 Connector](ambient-and-connectors.md)。
 
 ## 5. Chat ↔ Ambient 任务委派（INTEROP-DELEGATION）
 
-双向委派是当前明确的跨产品交互需求。它不是两个产品之间无条件同步消息，也不是共享一个 DSH Session。
+双向委派是当前明确的跨产品交互需求。它不是两个产品之间无条件同步消息，也不是共享一个会话。
 
 ### 5.1 Ambient → Chat：委派复杂问题并等待结果
 
@@ -235,7 +235,7 @@ Intelligent UI 是消息内容的一种正式类型，不是聊天界面之外�
 | 工具调用、参数及工具结果 | 完全不进入 Code |
 | 系统提示词、内部记忆注入及运行时执行记录 | 不提供 |
 
-- 通过 Chat 的受限资源接口获取内容，而非读取 DSH 内部 Session 全量记录或整个数据库。
+- 通过 Chat 的受限资源接口获取内容，而非读取 Chat 内部 Session 全量记录或整个数据库。
 - 需要明确用户所引用的是哪个 Thread、分支及消息范围；支持稳定版本的引用是设计基线，避免历史编辑影响既有引用的可追溯性。
 - Reference 不是把 Chat Agent 的执行状态导入 Code，也不意味着 Code 自动拥有访问全部 Chat 的权限。
 - 先在 Chat 侧准备接口和内容边界。完整 Code 端工具插件与记忆接入留待后续设计。
@@ -258,22 +258,22 @@ Fairy 在 [fairy-agent-system](https://github.com/fairy-agent-system) 下按组�
 - Chat 与 Ambient 的 UI 作为原生模块集成到统一 SPA，而非用 iframe 作为主要集成方式；仍保留独立构建和局域网运行的能力。
 - Code 继续采用 iframe 嵌入原生 DSH Desktop UI；Port Forward 保留代理和直接页面打开方式。
 - Worker 发布 Portal 壳，经 NAS Tunnel/VPC 访问生产 Chat 的浏览器模块、API 和实时连接。
-- NAS 上 Chat 与 Ambient 使用同一 DSH 基础镜像，各自启动原生 profile 并使用独立数据卷。两者可通过内部网络协作。
-- NAS 镜像由操作机按目标架构构建，通过 SSH 或私有传输上传，生产应用由操作者触发。Worker 由 Web 仓 `main` 自动发布。DSH 插件手动更新。
+- NAS 上 Chat 与 Ambient 分别构建镜像、运行 Node 服务并使用独立数据卷。两者通过内部网络协作。
+- NAS 镜像由操作机按目标架构构建，通过 SSH 或私有传输上传，生产应用由操作者触发。Worker 由 Web 仓 `main` 自动发布。设备端 DSH 插件手动更新。
 - 后端服务间使用独立服务身份和访问权限；与浏览器登录认证分开。
 - Code、Port Forward 与含有记忆/Chat 数据的 WebApp 需要明确 Origin 和信任边界；iframe 本身不能充当安全隔离的保证。
 
 ## 8. 工程与架构约束（ENG）
 
-**明确需求：** Chat 的开发以 DSH 插件为基础，内部最好拆分为解耦模块，而不是一个庞大的插件或直接修改 DSH Core。
+**明确需求：** Chat、Ambient 和模型管理的开发、构建、运行与回归不依赖设备端宿主、其插件或兼容层。Code Desktop 插件保留。
 
 设计基线：
 
-- 复用 DSH Agent Loop、模型路由、工具、Session、插件生态等适合复用的能力。
-- Chat 后端以 Host Plugin 实现自身服务及专用 API；独立前端消费 Chat 的精简数据投影。
+- Chat 和 Ambient 在进程内直接组合 Fairy 的 Agent 循环、模型适配、工具、附件和会话模块。模型管理独立负责凭据刷新与模型投影，不代理模型请求。
+- Chat 后端以独立的 Node Host 实现自身服务及专用 API；独立前端消费 Chat 的精简数据投影。
 - UI 与业务服务分离；所有核心业务功能应可在无 UI 的情况下运行。
 - 支持局域网本地访问和经 Cloudflare 的远程访问，Cloudflare 不是 Chat 或 Ambient 的强制运行依赖。
-- 逻辑模块、DSH 插件包、仓库和 Docker 容器不强制一一对应。优先模块化，避免过早微服务化。
+- 逻辑模块、组件目录和 Docker 容器不强制一一对应。优先模块化，避免过早微服务化。
 - Chat、Ambient、Portal 和独立 Memory 通过公开接口协作，各自管理内部状态和数据库。
 - 记忆、远程接入及未来的其他公共服务应有明确所有者；共享服务不变成所有产品都依赖的万能业务中心。
 

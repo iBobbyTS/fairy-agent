@@ -1,6 +1,6 @@
 # Fairy 的组件发布
 
-> 本文中的独立远端、触发器和历史 SHA 指原生产链路。新单仓未绑定生产，也不随本地提交切换。单仓构建前在根目录运行 `./fairy sync`，用 `node tools/shared.mjs check` 核对共享来源；组件目录独立构建，记录单仓提交和各自产物身份。改动根 `packages/` 需连同所有相关消费者一起验证。旧提交仍在原仓查找，不能把单仓 SHA 当作已发布版本。
+> 本文中的独立远端、触发器和历史 SHA 指原生产链路。新单仓未绑定生产，也不随本地提交切换。单仓构建前在根目录运行 `./fairy sync`，用 `node tools/shared.mjs check` 核对共享来源；组件目录独立构建，记录单仓提交和各自产物身份。改动根 `packages/` 需连同所有相关消费者一起验证。改动 `chat/packages/runtime/`、其依赖或执行客户端时，需重新构建并验证 Chat 和 Ambient。旧提交仍在原仓查找，不能把单仓 SHA 当作已发布版本。
 
 Fairy 只有一套长期开着的生产环境，允许在空闲时短暂停机。本机开发环境也用来联调需要同时验证的组件。
 
@@ -8,10 +8,10 @@ Fairy 只有一套长期开着的生产环境，允许在空闲时短暂停机�
 | --- | --- | --- |
 | Web 与 Gateway | `web-frontend` 的 `main` 触发已有 Cloudflare Worker 自动构建及发布。 | Cloudflare Worker 的上一可用部署。 |
 | Chat | 在操作机从已提交的源码构建 `linux/amd64` 镜像和校验清单，手动上传并在 NAS 应用。Chat UI、API 和 NAS sidecar 使用同一个 Chat 发布版本。 | Chat 仓的 NAS rollback。涉及数据格式时，按备份恢复步骤单独处理数据。 |
-| Model Management | 从独立仓跨机构建 `linux/amd64` 镜像，手动上传后通过该仓的发布脚本应用。它持有并刷新凭据，向 `fairy-models_chat`、`fairy-models_ambient` 与 `fairy-models_memory` 发布只读投影；Web 通过现有 NAS Tunnel 的独立 VPC Service 加载只管理 Model access 与 Search Provider 的面板。 | 使用已保存的上一发布产物重新应用，保留凭据与模型分配数据卷。Chat、Ambient 与 Memory 只读消费各自最后一次投影，模型调用仍由各服务直连供应商。 |
+| Model Management | 以 `model-management/` 为上下文跨机构建 `linux/amd64` 镜像，手动上传后通过[模型管理发布脚本](../../model-management/deploy/README.md)应用。它持有并刷新凭据，向 `fairy-models_chat`、`fairy-models_ambient` 与 `fairy-models_memory` 发布只读投影；Web 通过现有 NAS Tunnel 的独立 VPC Service 加载只管理 Model access 与 Search Provider 的面板。 | 使用已保存的上一发布产物重新应用，保留凭据与模型分配数据卷。Chat、Ambient 与 Memory 只读消费各自最后一次投影，模型调用仍由各服务直连供应商。 |
 | 执行池和文档解析 | 按需从 Chat 仓发布，分别记录模板、控制器和解析器版本。改动执行池时先等已有执行回合结束。 | 从 Chat 仓的运行手册选择对应控制器、模板或解析器发布。 |
 | Connector | 私网 NAS Compose、独立数据卷和稳定加密密钥，见[接入手册](ambient-and-connectors.md#nas-and-devices)。 | 恢复上一镜像和 Compose 配置，沿用原卷与密钥。 |
-| Ambient | 使用指定 Chat 基础镜像及其执行客户端，在 NAS 独立部署。 | 恢复上版镜像和覆盖配置，核对模型投影、执行池与互联契约。 |
+| Ambient | 从相同提交的 `chat/` 命名上下文取用运行时、锁定依赖和执行客户端，在 NAS 独立部署。 | 恢复上版镜像和覆盖配置，核对模型投影、执行池与互联契约。 |
 | DSH Remote Host | 从该仓构建插件压缩包，在 Mac 和 PC 的 DSH 插件管理器手动安装。Bridge 与插件记录各自的版本。 | 手动安装前一插件包或恢复前一 Bridge 发布。 |
 | iOS | 在 Mac 构建 SideStore IPA，在 iPhone 上手动安装，沿用现有 Bundle ID。 | 保存上一版 IPA，按 SideStore 的安装流程切回。 |
 | Memory | 启用 Dream 时，异机构建 `linux/amd64` Python 服务镜像，手动应用；记忆设置随 Chat 发布。 | 核对服务、客户端及库格式，按兼容组合回退。回退镜像不恢复数据，见 [NAS 恢复手册](nas-recovery.md)。 |
@@ -66,7 +66,7 @@ python3 -B platform-docs/deploy/check.py preflight --nas agent-nas --repo web-fr
 ### 2. 冻结、构建与切换
 
 1. 记录各仓 HEAD、Git 差异及当前运行摘要。用 Colima 在操作机从干净提交构建 `linux/amd64` 包，验证 Docker 输入、镜像 ID、架构、SHA-256 和 Compose。仅通过本机 UI 测试不能证明镜像可构建。Chat 先运行 `python3 -B chat/services/chat/executor/deploy/build_nas.py check-context` 及[发布测试][ChatDeploy]。
-2. 若有 Chat 候选，在上传前追加 `preflight --chat-bundle "$bundle"` 核对包清单与 HEAD。检查候选相对当前生产的变更，尤其是网络、连接器、卷、功能开关、资源限制和数据迁移；脚本不会推断业务兼容性。
+2. 若有 Chat 候选，在上传前追加 `preflight --chat-bundle "$bundle"` 核对包清单与 HEAD。检查候选相对当前生产的变更，尤其是网络、连接器、卷、功能开关、资源限制和数据迁移；脚本不会推断业务兼容性。首次切换到 Fairy 运行时时，先用隔离数据卷验证。Chat 与 Ambient 不导入旧宿主会话；保留旧卷、镜像和配置，并独立核对既有索引与会话的关联。未确认数据处置方案和回退点时不要切换。
 3. 只切换本次需要的组件：模型管理和 VMM 协议依赖先就绪 → Memory（启用 Dream 时）→ Chat、沙箱、文档代理与 Tunnel → Connector → Ambient → Worker。Chat 用 [NAS 发布入口][ChatDeploy]，不从 `.env` 的旧 `CHAT_RELEASE` 推断当前版本。等待最终退出码和发布后探针，不能在 `Healthy` 时提前宣布成功。
 4. [Ambient 与 Connector 发布步骤](ambient-and-connectors.md#nas-and-devices)包含首次配置、构建依赖和私网地址。逐项验证再继续。Web 用 `WORKERS_CI=1 npm run deploy -- --dry-run` 验证生产契约，检查 `origin/main..HEAD` 全量范围；获得推送授权后才快进推送 Web main。Workers Builds 与 GitHub Actions 独立，分别检查同一 SHA 的结果；不能把一次 Secret Change 或 dry-run 当作代码上线。
 
@@ -92,10 +92,11 @@ python3 -B platform-docs/deploy/check.py smoke --nas agent-nas \
 新 NAS 先应用 Model Management，让它创建独立的私有卷、内部网络和 `fairy-models_chat`、`fairy-models_ambient`、`fairy-models_memory` 三个投影卷。模型设置只经部署配置与部署机登录：
 
 1. 在仅 root 可读的 `/volume1/docker/fairy-model-management/.env` 设置 `OPENCODE_GO_API_KEY`、`DEEPSEEK_API_KEY`（可只配置需要的来源）以及随机 `MODEL_SERVICE_TOKEN`（Chat、Ambient 共用同一值）；需要指定 Dream 初始模型时设 `MODEL_DEFAULT_MEMORY_MODEL`。重新应用 Model Management 发布使 env 生效；留空不会抹掉已保存的 key。
-2. 在已安装该仓锁定依赖（Node `^24.22.3 || >=26.13.1`）的部署机执行 Codex 登录。脚本在临时 `DSH_HOME` 中调用 `dsh-codex` CLI 的浏览器 OAuth，校验临时状态，经 SSH/stdin 把凭据写入运行中的 Model Management 容器（`$DSH_HOME/.openai-codex-auth.json`，0600），在容器内再次核验 `status --json`，并删除临时登录目录。默认已登录时跳过，`--force` 重新授权。操作者在部署机上的浏览器完成登录（本地回环地址），不把授权 URL 或凭据写入日志或发布包。
+2. 在部署机使用 Node `^24.22.3 || >=26.13.1` 和模型管理的锁定依赖。从单仓根目录执行下面的命令。脚本在临时 `FAIRY_HOME` 中运行[模型管理登录工具](../../model-management/src/codex-cli.mjs)，校验临时状态，经 SSH/stdin 把凭据导入运行中的 Model Management 容器（`$FAIRY_HOME/.openai-codex-auth.json`，0600），在容器内再次核验 `status --json`，并删除临时登录目录。默认已登录时跳过，`--force` 重新授权。操作者在部署机上的浏览器完成登录（本地回环地址），不把授权 URL 或凭据写入日志或发布包。
 
    ```sh
-   model-management/deploy/release.sh codex-login <ssh-host>
+   npm ci --prefix model-management  # 已执行 ./fairy install 时可跳过
+   model-management/deploy/release.sh codex-login "${NAS_HOST:?SSH host alias}"
    ```
 
 3. 从 Web 的 Model 面板配置 Chat、Ambient、Memory 的模型权限、默认模型与 Search Provider 顺序；面板不再提供供应商密钥或 Codex 登录。按 Chat 发布手册引导 Chat，配置与 NAS 的 Worker 绑定。Chat 与 Ambient 的部署环境都设同一个 `MODEL_SERVICE_TOKEN`，并分别使用 `CHAT_MODEL_MANAGEMENT_URL` 与 `AMBIENT_MODEL_MANAGEMENT_URL`（NAS 默认均为 `http://model-management:8782`）向 Model Management 上报搜索冷却。
@@ -113,9 +114,9 @@ python3 -B platform-docs/deploy/check.py smoke --nas agent-nas \
 [Web] · [Chat] · [Model Management] · [DSH Remote Host] · [iOS] · [Memory]
 
 [Web]: https://github.com/fairy-agent-system/web-frontend
-[Chat]: https://github.com/fairy-agent-system/chat
-[ChatDeploy]: https://github.com/fairy-agent-system/chat/blob/main/services/chat/executor/deploy/README.md
-[Model Management]: https://github.com/fairy-agent-system/model-management
+[Chat]: ../../chat/README.md
+[ChatDeploy]: ../../chat/services/chat/executor/deploy/README.md
+[Model Management]: ../../model-management/README.md
 [DSH Remote Host]: https://github.com/fairy-agent-system/dsh-remote-host
 [iOS]: https://github.com/fairy-agent-system/ios-app
 [Memory]: https://github.com/fairy-agent-system/memory

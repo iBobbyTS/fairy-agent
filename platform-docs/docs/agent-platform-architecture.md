@@ -10,9 +10,9 @@
 
 构建统一入口、独立运行、按需互联、选择性共享的个人 AI 工作平台：
 
-- Chat 以 ChatGPT 的用户体验为参考，采用 DSH 作为 Agent 执行底层。
+- Chat 以 ChatGPT 的用户体验为参考，在服务进程内运行 Fairy Agent。
 - Code 保留各电脑已有的 DSH Desktop 及本地工作环境。
-- Ambient 与 Chat 共用 DSH 基础镜像，各自运行一个原生 profile。
+- Ambient 与 Chat 共用 Fairy 运行时源码，各自运行和持久化会话。
 - 独立 Python Memory 按产品角色提供 Dream。Chat 管理近期摘录及长期记忆的用户入口。
 - Portal 提供统一 WebApp、认证、远程连接与跨模块导航。iOS 客户端通过同一个 Portal 提供这些入口。
 
@@ -20,7 +20,7 @@
 
 | 原则 | 设计约束 |
 | --- | --- |
-| DSH Native First | 优先复用 DSH Runtime、Session、工具、模型路由和插件生命周期；尽量不修改 DSH Core。 |
+| Fairy Runtime | Chat 和 Ambient 在进程内直接组合会话、Agent 循环、工具和模型适配器。设备运行时不参与服务端构建、启动或测试。 |
 | Headless First | Chat 和 Ambient 的业务操作不依赖浏览器页面或前端组件存活。 |
 | Product Independence | Chat、Ambient、Code 各有数据所有权、独立生命周期与配置。 |
 | Runtime-agnostic services | 公共服务使用明确的接口，独立于具体运行时和产品。 |
@@ -31,7 +31,7 @@
 | Single Source of Truth | 每类业务数据有唯一权威所有者；不创建相互竞争的状态系统。 |
 | Modular, Not Microservices | 逻辑解耦优先，仓库、插件、进程、容器边界不强制一一对应。 |
 | Demand-driven Extraction | 新公共服务只有存在实际跨产品需求才提取，不提前搭建通用调度中心或消息总线。 |
-| Future Integration | 现在定义足以支持未来接入的边界，而不提前锁定尚未设计的 Ambient 与记忆模型。 |
+| Future Integration | 通过明确的产品接口扩展能力，不共享进程内状态或凭据库。 |
 
 ## 2. 整体架构
 
@@ -39,8 +39,8 @@
 flowchart TB
     Browser["Browser / PWA"] --> Portal["Portal · Cloudflare Access + Worker"]
     iOS["iOS · SwiftUI / WebKit"] --> Portal
-    Portal -->|Chat API / Stream| Chat["Chat · NAS Docker · DSH Host Plugins"]
-    Portal -->|Ambient API| Ambient["Ambient · NAS Docker"]
+    Portal -->|Chat API / Stream| Chat["Chat · NAS Docker · Fairy Runtime"]
+    Portal -->|Ambient API| Ambient["Ambient · NAS Docker · Fairy Runtime"]
     Portal -->|Connector API| Connector["Connector · NAS Docker"]
     Ambient -->|fairy-services| Connector
     Portal -->|Code iframe via Tunnel| Code["Code · DSH Desktop on each computer"]
@@ -63,30 +63,30 @@ Chat、Gateway 和设备 Bridge 各自运行。虚线标出可选本地路径和
 | --- | --- |
 | [`web-frontend`](../../web-frontend) | Svelte Portal、Cloudflare Worker、路由、通知 |
 | [`ios-app`](../../ios-app) | SwiftUI 壳、WKWebView、Cloudflare Access 登录 |
-| [`chat`](../../chat) | Chat UI、Host、资源与记忆接入、NAS 环境、文档解析、执行器及 DSH 基础镜像 |
+| [`chat`](../../chat) | Chat UI、Host、资源与记忆接入、NAS 环境、文档解析、执行器及服务端共享运行时 |
 | [`memory`](../../memory) | 独立构建的 Python Dream 服务及 SQLite 持久化 |
 | [`model-management`](../../model-management) | Fairy 全系统唯一的模型与搜索凭据持有者、Codex OAuth 刷新者与分发者：持有部署时写入的 provider key、Codex 登录、模型分配和搜索顺序，向 Chat、Ambient、Memory 发布只读投影。Model 面板只管理 Model access 与 Search Provider。 |
 | [`dsh-remote-host`](../../dsh-remote-host) | Mac 和 Windows 设备桥接、DSH 插件及平台安装工具 |
 | `platform-docs`、`organization` | 平台需求、架构与发布说明，以及组织入口 |
 | `ambient`、`connector` | 独立的助理与触发器服务、外部账号与事件服务。文件和交付继续由 Chat 管理。 |
 
-Ambient 使用 Chat 构建的固定版本 DSH 基础镜像和同一提交的执行客户端。Chat 和 Ambient 各自启动原生 DSH profile，使用独立进程和数据卷。
+[Chat 入口](../../chat/services/chat/src/host/main.mts) 与 [Ambient 入口](../../ambient/src/main.mjs) 分别调用 [`createRuntime`](../../chat/packages/runtime/index.mjs)。两个镜像独立构建；Ambient 以同一提交的 `chat/` 为命名构建上下文，取用运行时源码、依赖清单、锁文件和执行客户端，不依赖 Chat 镜像。
 
 ### 2.2 技术栈和发布边界
 
-JS/TS 组件使用各自的 npm 锁文件。Web 与 Chat 使用 Svelte、TypeScript 与 Vite。DSH 插件按现有宿主的 ESM 装载方式构建。独立 Memory 保留 Python 与 SQLite。iOS 使用 XcodeGen 生成 Xcode 工程，由独立脚本构建 SideStore IPA。
+单仓开发使用 Node `^24.22.3 || >=26.13.1`。Chat 和 Ambient 要求 Node 24+，共享运行时是无需单独构建的 ESM，依赖由 [Chat](../../chat/package.json) 锁定（`@earendil-works/pi-ai`、`ajv`）。[模型管理](../../model-management/package.json) 单独锁定 `@earendil-works/pi-ai`、`proper-lockfile` 和 `yaml`。Web 与 Chat 使用 Svelte、TypeScript 与 Vite。设备端 DSH 插件按现有宿主的 ESM 装载方式构建。独立 Memory 保留 Python 与 SQLite。iOS 使用 XcodeGen 生成 Xcode 工程，由独立脚本构建 SideStore IPA。
 
-Gateway 与 Portal 壳由 Cloudflare Worker 发布。生产 Chat API、Chat 浏览器模块和模型设置通过各自的 NAS 绑定访问。Chat、文档与执行器、模型管理分别使用 NAS Compose 或其控制器的版本化发布。独立 Memory 使用自己的镜像和数据卷。DSH 插件由用户手动更新。参见[发布手册](release.md)。
+Gateway 与 Portal 壳由 Cloudflare Worker 发布。生产 Chat API、Chat 浏览器模块和模型设置通过各自的 NAS 绑定访问。Chat、文档与执行器、模型管理分别使用 NAS Compose 或其控制器的版本化发布。独立 Memory 使用自己的镜像和数据卷。设备端 DSH 插件由用户手动更新。参见[发布手册](release.md)。
 
-Model Management 是 Fairy 全系统唯一的模型与搜索凭据持有者、刷新者和分发者。部署时把 provider key 写入它的 DSH 凭据库并持有 Codex OAuth 凭据；它每 60 秒检查 Codex 登录，在 access token 距过期不足 20 分钟时刷新。它向 `fairy-models_chat`、`fairy-models_ambient` 和 `fairy-models_memory` 三个卷发布只读投影：前两份（0600，uid 1000）包含模型目录、provider 配置、Search Provider 顺序与冷却状态以及只含短期 access token 的 `codex-auth.json`（不可用时删除），第三份（0640，Memory 通过专用组只读）只发布 Dream 选用的模型、上下文窗口、推理档位和调用所需配置，使用完整的模型端点和 API 密钥或短期 Codex 授权。Chat、Ambient 与 Memory 各自只读挂载对应卷，直连供应商；消费者拿不到 Codex refresh token，也不经过模型网关。Model Management 停机时，各服务沿用最后一次投影继续工作，Codex 能力在 access token 过期后等待它恢复。
+[Model Management](../../model-management/src/main.mjs) 独立启动，在自己的 `FAIRY_HOME` 中管理 provider key 和 Codex OAuth 凭据；它每 60 秒检查 Codex 登录，在 access token 距过期不足 20 分钟时刷新。它向 `fairy-models_chat`、`fairy-models_ambient` 和 `fairy-models_memory` 三个卷发布只读投影：前两份（0600，uid 1000）包含模型目录、provider 配置、Search Provider 顺序与冷却状态以及只含短期 access token 的 `codex-auth.json`（不可用时删除），第三份（0640，Memory 通过专用组只读）只发布 Dream 选用的模型、上下文窗口、推理档位和调用所需配置，使用完整的模型端点和 API 密钥或短期 Codex 授权。Chat、Ambient 与 Memory 各自只读挂载对应卷，直连供应商；消费者拿不到 Codex refresh token，也不经过模型网关。Model Management 停机时，各服务沿用最后一次投影继续工作，Codex 能力在 access token 过期后等待它恢复。
 
-Chat 与 Ambient 在每个新轮次和每个模型步前，按全局顺序选择首个可用的 Search Provider；首选请求失败时在同一轮切到下一选项并冷却一小时，到期后下一步直接换回。Codex 登录有效时，`imagegen` 对所有 Chat 与 Ambient 模型开放并作为会话附件交付，不写工作区；`audio_understanding` 与 `video_understanding` 不开放。Chat、Ambient 与 Model Management 固定使用 DSH `0.3.0-rc.2`（Cordis ~4.2.0），运行时要求 Node `^24.22.3 || >=26.13.1`。Chat 与 Ambient 通过 `AgentToolRegistry` 按轮次设置受限工具并在步骤或轮次结束时清空（`0.3.0-rc.2` 不再按旧式 `tools.register({when})` 过滤）；`web-deepseek-api` 使用 `searchApiKeyEnv` 与 `fetchApiKeyEnv` 读取搜索凭据，`apiKeyEnv` 会被忽略。Codex 模型、Codex Search 与 `imagegen` 由 `dsh-codex` fork 提供，其中 `credentialRefresh: external`、`searchPolicy: external` 与 `imagegenOutput: attachment` 为 opt-in，默认行为保持不变；fork 导出 `refreshOpenAICodexCredential()` 与 `refresh --json` 供所有者刷新，并用 `searchEnabled()`、`searchReady()` 暴露当前搜索偏好与就绪状态。
+Chat 与 Ambient 在每个新轮次和每个模型步前，按全局顺序选择首个可用的 Search Provider；首选请求失败时在同一轮切到下一选项并冷却一小时，到期后下一步直接换回。Codex 登录有效时，`imagegen` 对所有 Chat 与 Ambient 模型开放并作为会话附件交付，不写工作区；`audio_understanding` 与 `video_understanding` 不开放。[Fairy 模型模块](../../chat/packages/runtime/llm.mjs) 负责路由；[搜索与图像工具](../../chat/packages/runtime/providers.mjs)使用相应服务的投影，工具可见性和实际调用还要通过当前任务的权限检查。
 
 ### Agent 运行时选择
 
-当前保留固定版本的 DSH，不把 Desktop 的升级节奏绑定到服务端。Fairy 已拥有任务调度、项目归属、授权决策、检索和记忆，但替换 DSH 不只是更换推理 SDK。Chat 的分叉依赖会话日志边界和继承事件，记忆撤回与压缩依赖可见事件面；Ambient 的常驻会话按轮次装载授权工具。设备的工作区、委派和通知还依赖 Desktop 的服务。为消除插件接口变动而同时替换它们，会把一次适配变成历史数据、权限和副作用重放问题。
+服务端不再以固定版本的外部插件宿主为基础。Fairy 直接管理模型步、流式事件、工具权限、附件、提示和压缩；Chat 管理线程、分支和可见内容，Ambient 管理 Assistant、调度和每轮授权。服务间只通过明确的接口和投影共享信息，不引入插件兼容层。独立 Memory 直接消费模型投影，不需要 Agent 循环。设备工作区、Code 委派和通知仍使用各电脑的 DSH Desktop 插件。
 
-Memory 直接消费模型投影，不需要 Agent 循环。模型接口或设备插件需单独升级时，以各自版本上的实际调用和隔离会话验证为准。如果固定版本阻塞必要功能或不能满足安全要求，再评估切换。替代实现的关键对照是历史会话恢复与精确分叉、工具权限按轮撤回、压缩后不复活已移除内容、恢复时不重放外部写入。
+Chat、Ambient 分别使用自己的 `FAIRY_HOME` 和数据卷。[会话日志](../../chat/packages/runtime/session.mjs)存放在各自的 `runtime/sessions.sqlite` 中。恢复和分叉针对 Fairy 记录，不导入旧宿主会话，也不自动清理旧目录。切换前应隔离旧卷并核实备份和回退组合，不能把保留卷名当成历史兼容或上线证据。
 
 提示词优先稳定不随任务改变的规则，随后是模型、助手、授权和任务相关内容。Chat 的日期、资料可用状态与自动记忆属于运行时快照。Ambient 的普通任务只在输入中出现；处理 Connector 事件或子任务结果时，可信任务单独放在系统段，外部内容只作证据。Code 在固定规则及工具说明之后单独注入本项目笔记。缓存复用不得以保留失效材料为代价，实际命中量以供应商回执为准。
 
@@ -98,7 +98,7 @@ Memory 直接消费模型投影，不需要 Agent 循环。模型接口或设备
 - [Portal–Chat 契约](../../packages/contracts/chat.ts) 定义挂载、语言及导航类型；生产者、消费者独立构建，仍需验证混版本行为。
 - Portal 注入导航能力并装载 Chat 构建的浏览器模块。Chat 自己维护会话和渲染，独立运行时使用自己的导航；各服务通过公开 API 访问同伴服务的数据。
 - 共享契约保持低依赖。产品组件通过 Portal 注入的导航完成跨界面交互；各运行时的内部类型、持久化模型和会话控制器由对应产品维护。
-- 规划中的 Ambient 自己管理 Assistant、调度和任务状态。它使用共用 DSH 基础镜像并挂载自己的数据卷；Chat 与 Ambient 可以通过各自的 API 委派任务。
+- Ambient 自己管理 Assistant、调度和任务状态；Chat 与 Ambient 可通过各自的 API 委派任务，不共享会话或运行中的 Agent。
 - Wrangler 配置由 `web-frontend` 维护。设备安装入口由 `dsh-remote-host` 维护。
 
 ### 3.2 iOS 客户端
@@ -111,39 +111,34 @@ Memory 直接消费模型投影，不需要 Agent 循环。模型接口或设备
 
 ## 4. Chat 的架构选型
 
-### 4.1 最终基线：独立前端 + DSH Host Plugin
+### 4.1 独立前端与 Chat Host
 
-早期方案曾考虑通过 DSH Client Slot 替换现有 UI。考虑到最终需求包括精简数据传输、历史分支、第一方记忆、独立会话组织以及跨产品 Thread 弹窗，当前推荐基线更新为：
+Chat Host 在服务端调用 Fairy 运行时，浏览器只消费 Chat API、精简事件及经授权的详情：
 
 ```mermaid
 flowchart TD
     UI["Chat UI · Svelte / TypeScript"]
     Client["Chat Client API / State Store"]
-    Host["Chat Host Plugin"]
+    Host["Chat Host · Node / TypeScript"]
     Core["Conversation / Branch / Organizer / Search / Reference / Delegation"]
     Stream["Compact Stream Projection + Completed Detail API"]
-    Adapter["DSH Adapter"]
-    DSH["DSH Runtime · Agent Loop / Session / Tools / Model Routing"]
+    Runtime["Fairy Runtime · Agent Loop / Session / Tools / Model Routing"]
     UI --> Client --> Host
     Host --> Core
     Host --> Stream
-    Core --> Adapter
-    Stream --> Adapter
-    Adapter --> DSH
+    Core --> Runtime
+    Runtime --> Stream
 ```
 
-Chat 服务通过 DSH 插件接入 DSH 生命周期。Chat UI 可独立运行，也可作为浏览器模块挂载到 Portal。
-
-可以复用 DSH 原有客户端中适合独立使用的模型、会话和流式状态逻辑，但不能无条件依赖会向浏览器广播完整事件的原生数据流。是否能直接复用某些 Client Service，必须通过实际源码和网络协议验证。
+Chat UI 可独立运行，也可作为浏览器模块挂载到 Portal。关闭或重开页面不改变服务端会话的生命周期。
 
 参考项目（仅作为组件/实现参考，并非既定依赖）：
 
 - [`assistant-ui`](https://github.com/assistant-ui/assistant-ui)：参考 Composer、Thread、消息操作和外部状态适配。
 - [`vercel/chatbot`](https://github.com/vercel/chatbot)：完整轻量 Chat UI、流式及结构化渲染的参考。
 - [`LibreChat`](https://github.com/LibreChat-AI/LibreChat)：完整聊天产品功能参考，不默认整体 fork 其服务器及数据模型。
-- DSH 原生客户端、客户端插件示例，以及早期讨论过的 `dsh-focus-chat`、`dsh-better-sidebar` 等：研究会话投影、插件生命周期、渲染与交互扩展。
 
-不预先锁定整仓 fork 或某个组件库。选择时需验证许可证、可独立嵌入、状态适配、流式渲染及第三方工具卡片支持，不假定原生 Slot 注册的组件可以无损迁移。
+不预先锁定整仓 fork 或某个组件库。选择时需验证许可证、可独立嵌入、状态适配、流式渲染及第三方工具卡片支持。
 
 ### 4.2 前端模块
 
@@ -166,18 +161,18 @@ UI 应输出可单独嵌入的组件，例如 `ChatApp`、`ChatThread`、`ChatSi
 | 模块 | 职责与依赖 |
 | --- | --- |
 | `conversation` | Chat Thread 的生命周期、权威会话映射及消息定位 |
-| `dsh-adapter` | 与 DSH Session、Agent、模型路由、工具、事件和附件交互 |
+| `runtime` | 直接使用进程内的 Session、Agent、模型路由、工具、事件和附件服务 |
 | `branching` | 历史编辑、重新生成、分支及版本关联 |
 | `streaming` | 向 UI 提供精简历史及实时数据投影；仅允许按需读已完成事件详情 |
 | `organizer` | Collection、自动命名/归类、人工覆盖策略 |
 | `search` | Chat 普通匹配与语义索引、检索、来源定位 |
-| `attachments` | 附件管理与访问控制，必要时复用 DSH 已有能力 |
+| `attachments` | 资源身份与访问控制；文件字节使用 Fairy 附件存储 |
 | `reference` | 提供内容受限的 Chat Thread 读取接口 |
 | `delegation` | 提交任务、接收委派及状态跟踪 |
 | `contracts` | Chat 维护自己的内部数据定义，并从 `packages/contracts` 使用公共契约 |
 | Chat Memory | Chat Host 选择单元、维护近期上下文、提交证据及代理管理 |
 
-产品模块通过明确的服务接口交互，可利用 DSH/Cordis 的 Service 注册与注入机制（具体可行性待验证）。不通过读取其他模块私有数据库表来实现协作。
+服务入口直接组合各模块，显式传入所需依赖。不通过读取其他模块私有数据库表来实现协作。
 
 ## 5. 数据所有权与会话模型
 
@@ -185,7 +180,7 @@ UI 应输出可单独嵌入的组件，例如 `ChatApp`、`ChatThread`、`ChatSi
 
 | 数据 | 所有者 |
 | --- | --- |
-| DSH 原生运行记录、Session 执行状态 | DSH Runtime，由 Chat Adapter 使用 |
+| 会话事件、当前可见上下文、Session 执行状态 | 各服务进程内的 Fairy 运行时 |
 | Chat Thread、版本树、Thread 与 Session 的映射 | Chat |
 | Project、Group、成员关系、人工分类策略 | Chat |
 | Chat 普通及 AI 搜索索引 | Chat（派生数据） |
@@ -195,7 +190,7 @@ UI 应输出可单独嵌入的组件，例如 `ChatApp`、`ChatThread`、`ChatSi
 | 浏览器导航、设备代理、远程访问及推送接入状态 | Portal |
 | 电脑本地开发文件与 Code 会话 | 各电脑 DSH |
 
-Chat 的数据投影、搜索索引及必要的分支记录可以持久化，但不能让前端、Chat 自有存储和 DSH Session 同时各自无约束地决定同一个运行状态。必须明确每个字段和状态的权威来源，并通过事件/快照恢复派生视图。
+Chat 的数据投影、搜索索引及必要的分支记录可以持久化，但不能让前端、Chat 自有存储和 Fairy Session 同时各自无约束地决定同一个运行状态。必须明确每个字段和状态的权威来源，并通过事件/快照恢复派生视图。
 
 ### 5.2 Thread 与 Branch
 
@@ -235,11 +230,11 @@ ExecutionEvent
   detail_ref
 ```
 
-这些实体用于表达 Chat 的产品语义，不要求把所有 DSH 原始事件复制到自建数据库。DSH 的 Turn、Step、Tool Call、Subagent 等语义通过 Adapter 和投影保留，不应强行压缩成普通 user/assistant 字符串。
+这些实体表达 Chat 的产品语义。Host 从会话日志派生视图，保留 Turn、Step 和 Tool Call 的关联，不把运行记录压缩成普通 user/assistant 字符串。
 
 历史编辑和重新生成均建立新分支，从对应父上下文执行，保留原有结果。UI 通过版本导航切换分支；外部引用能够固定到特定版本。原执行产生的外部副作用不会随分支切换自动回滚。
 
-重要待验证：原生 Session Fork 能否满足精确历史位置的分叉；如果不能，需要通过 Host 层重建或导入必要上下文。应验证摘要压缩、工具调用关联和执行状态如何影响分支重建，并明确旧分支对索引和记忆的影响。不能只修改展示层消息记录。
+Host 根据选中的回复或用户消息确定分叉边界。运行时从该边界内的事件构造新会话，补齐未结束状态，不执行继承的工具调用。验证时同时检查压缩前后模型可见上下文、工具结果和分支权限，不能只比较展示层消息。
 
 ## 6. Project / Group 的统一组织模型
 
@@ -293,14 +288,14 @@ Agent 只通过 `search_chats` 进行聊天历史检索，推荐把语义召回�
 
 ### 8.1 数据投影边界
 
-在 Chat Host 或专用服务层完成精简投影，而不是让前端先下载完整 DSH 事件再折叠。
+在 Chat Host 或专用服务层完成精简投影，而不是让前端先下载完整会话事件再折叠。
 
 ```mermaid
 flowchart LR
-    DSH["DSH Event / History Source"] --> P["Host Projection"]
+    Session["Fairy Session · Events / History"] --> P["Host Projection"]
     P --> C["Compact Timeline / Stream"]
     C --> UI["Chat UI"]
-    DSH --> Detail["Completed Event Detail Reader"]
+    Session --> Detail["Completed Event Detail Reader"]
     UI -->|User expands completed event| Detail
     Detail -->|Authorized snapshot| UI
 ```
@@ -318,11 +313,11 @@ GET /executions/{executionId}/events/{eventId}/detail
 - 历史和实时使用同一精简投影视角，避免首次加载历史时绕过过滤。
 - 详情接口只返回指定且已经完成的事件，并实施 Thread / 事件级授权。
 - 对于未完成事件，返回不可展开状态；不订阅该事件的详细实时数据。
-- 若某类思考记录在 DSH 或 Provider 中不存在，则明确不可用，不生成伪造的推理内容。
+- 若会话和供应商都没有某类思考记录，则明确不可用，不生成伪造的推理内容。
 - 失败或中断的事件何时算已结束且可读取，需在状态契约中定义。
 - 审批与 Agent 必要用户提问应使用独立事件类型，携带完成交互所需的必要数据，而非泄露全部工具执行细节。
 
-保留单一精简实时事件流，不再设计 `execution.details.stream` 或实时详细模式。具体传输可选择 SSE 或 WebSocket；需要验证 DSH 事件来源、重连游标、历史分页和快照/增量一致性。
+保留单一精简实时事件流，不再设计 `execution.details.stream` 或实时详细模式。[Chat HTTP 服务](../../chat/services/chat/src/host/http.mts)使用 SSE 发送分支事件，历史按页读取。需要验证重连后快照与增量的一致性。
 
 验收通过捕获 HTTP、SSE/WebSocket 流量和浏览器持有数据进行，不以页面是否视觉折叠为唯一标准。
 
@@ -334,7 +329,7 @@ Intelligent UI 是 Message Content Part 的扩展，与 Thread 权威状态分�
 
 不默认执行任意模型生成的 HTML/JS，也不让生成组件访问通用认证凭据、其他产品状态或 NAS 文件系统。允许的组件、DSL、交互动作及沙箱方案待专项设计。
 
-附件应使用统一资源引用及受控上传/读取/下载接口，避免把大型附件正文混在实时消息事件中。对多模态模型输入、文件大小、预览格式和授权的实现优先评估 DSH 可复用能力。
+附件应使用统一资源引用及受控上传/读取/下载接口，避免把大型附件正文混在实时消息事件中。Chat 核验资源版本和权限，按模型能力和大小限制把附件引用转换为模型输入。
 
 Chat 文件的生命周期、版本和权限、检索、NAS 迁移及上线验收见 [Chat 文件管理试生产方案](chat-file-management-design.md)。
 
@@ -432,7 +427,7 @@ Chat 不跟踪或处理 Ambient 最终回答来继续自身模型调用。必要
 
 ### 10.3 Code → Chat Reference
 
-仅定义受限的对话内容接口，和 DSH Session 导出接口分开。
+仅定义受限的对话内容接口，不导出完整会话日志。
 
 ```ts
 type ChatReference = {
@@ -471,12 +466,12 @@ Portal 的记忆管理通过 Chat Host 访问 Dream。Memory 只提供按角色�
 | 模块 | 集成方式 |
 | --- | --- |
 | Chat | Svelte + TypeScript 浏览器模块，由 Portal 按需挂载；保留独立入口 |
-| Ambient | Portal 页面入口，独立运行时待定 |
+| Ambient | Portal 页面访问 Ambient API；后台任务由独立服务执行 |
 | Memory | Portal Settings 挂载 Chat 的记忆设置，Chat Host 持有管理凭据 |
 | Code | 嵌入设备的 DSH Desktop UI |
 | Port Forward | 经 Worker 代理设备上的目标 Web 服务 |
 
-Portal 壳与 Chat 浏览器模块各自构建，运行时通过约定入口组合。根 npm workspaces 统一 JS/TS 依赖安装和基础资产。更新 Chat 或 Gateway 时保持 API 及浏览器模块契约兼容。
+Portal 壳与 Chat 浏览器模块各自构建，运行时通过约定入口组合。根 `./fairy install` 按组件安装锁定依赖，`./fairy sync` 同步共享源码。更新 Chat 或 Gateway 时保持 API 及浏览器模块契约兼容。
 
 ### 12.2 Portal SDK
 
@@ -544,17 +539,17 @@ Portal 控制顶部/底部导航、资源弹窗、返回行为、键盘与滚动
 
 ## 14. 工程组织与验证
 
-构建入口见 [仓库说明](../README.md)。Web、Gateway、Chat、独立 Memory、设备插件与 iOS 分别验证各自的产物，并按对应环境安排发布和回退。Git 布局迁移与运行环境中的数据、配置和凭据管理是独立操作。
+构建入口见 [仓库说明](../../README.md)。修改共享运行时后同时验证 Chat、Ambient 及模型投影契约。Web、Gateway、Chat、独立 Memory、设备插件与 iOS 分别验证各自的产物，并按对应环境安排发布和回退。Git 布局迁移与运行环境中的数据、配置和凭据管理是独立操作。
 
 Gateway 和 Portal 壳变更需运行 Worker 及浏览器回归，并以 Wrangler dry run 检查打包。Chat 保留独立 Host 和浏览器构建及测试。独立 Memory 验证 Python HTTP 接口、角色隔离、持久化和健康检查。设备 Bridge 检查 Mac 和 Windows 更新兼容性、插件包和原始下载路径。iOS 使用 Xcode 和 XcodeGen 构建 IPA；对登录、流式对话、设备 DSH 和 Port Forward 的实际行为，按需要安排真机验收。
 
-任务委派、Code Reference、Ambient Runtime 与原生桥接由各自的后续设计和验收推进。
+任务委派、Code Reference 与原生桥接按各自的接口和授权范围验收。
 
 ### 14.1 关键测试矩阵
 
 | 测试领域 | 必须验证 |
 | --- | --- |
-| DSH 兼容性 | Session / Turn / Fork、插件生命周期、模型路由、审批、附件、实际可用记录 |
+| Fairy 运行时 | 会话恢复、精确分叉、不重放副作用；压缩后不复活已撤回内容；按轮限制工具、模型路由、提问与附件 |
 | 凭据与搜索切换 | Model Management 持有并刷新凭据；Chat/Ambient/Memory 只读投影；MM 离线沿用；搜索顺序、失败同轮切换与一小时冷却、恢复后直接换回；Codex 未登录或失效时目录与工具消失；imagegen 附件交付，音视频不开放 |
 | 数据投影 | 历史与实时均不发送详细思考/工具内容；完成后单独读取；无实时详细订阅 |
 | 历史与分支 | 精确父上下文、分支切换、原记录保留、工具副作用不被误称已回滚 |
@@ -569,10 +564,10 @@ Gateway 和 Portal 壳变更需运行 Worker 及浏览器回归，并以 Wrangle
 
 | 事项 | 当前状态 |
 | --- | --- |
-| 源码与发布 | `fairy-agent-system` 下按组件分仓，保留历史和独立发布边界 |
+| 源码与发布 | 单仓开发，各组件独立构建、发布和回退 |
 | Memory | 服务端统一 Dream，Chat 单独维护近期用户消息 |
 | 运行位置 | Chat、Ambient、Connector 在 NAS Docker；Code 在各电脑 |
-| Chat 基于 DSH 插件，模块解耦 | 已明确 |
+| 服务端运行时 | Chat 和 Ambient 共用 Fairy 源码，不共享进程或状态；模型管理独立 |
 | Project / Group 平级及统一分类候选 | 已明确 |
 | 普通匹配 + AI 搜索 | 已明确 |
 | 历史编辑与重新生成需自行实现 | 已明确 |
@@ -580,13 +575,12 @@ Gateway 和 Portal 壳变更需运行 Worker 及浏览器回归，并以 Wrangle
 | Code Reference 只读用户消息与 Assistant 正式回答 | 已明确；禁止思考及工具调用 |
 | Ambient → Chat 等待并提供 Thread 链接，反向交接不等最终回答 | 已明确 |
 | Memory 第一方无感使用、Chat 设置、选择性共享 | 统一私人助手，按产品角色组合不同视图 |
-| Chat 独立 Svelte UI + TypeScript DSH Host Plugin | 可独立运行，也可通过 Portal 挂载 |
+| Chat 独立 Svelte UI + TypeScript Host | 可独立运行，也可通过 Portal 挂载 |
 | Chat/Ambient 原生 SPA 组合，Code iframe，Port Forward 代理 | 当前推荐架构基线 |
 | Portal / Chat 前端组合 | Portal 壳在 Worker 发布；生产 Chat 浏览器模块由 NAS 提供 |
 | 共享源码 | `packages/ui` 持有 Web 设计变量；`packages/contracts` 持有跨组件契约 |
 | iOS | SideStore IPA 使用 SwiftUI 和 Portal，Access 登录按需使用系统 Safari 视图 |
-| 具体数据库、UI 库、DSL、事件传输方式 | 尚未选型 |
-| DSH 可精确重建分支、在 Host 层过滤完整事件及注册 API 的能力 | 待源码和原型验证；不是已实现能力 |
+| 会话存储与事件传输 | Fairy 会话持久化使用 SQLite，Chat 分支事件使用 SSE |
 | Ambient 调度、Code 与 Chat 全量历史互联 | 独立于 Dream 能力 |
 
 原型阶段的约束和结果保存在 [接入层重构与原型验证计划](agent-platform-prototype-plan.md)。
