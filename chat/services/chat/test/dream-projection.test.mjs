@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createRuntime, createUserMessage } from '../../../packages/runtime/index.mjs';
-import ChatCompaction from '../dist/host/chat-compaction.mjs';
+import { dialogue } from '../dist/host/chat-compaction.mjs';
 import { dreamClient, dreamTurn, registerMemoryPrompt, updateMemory } from '../dist/host/dream-client.mjs';
 import { dreamJournal } from '../dist/host/dream-journal.mjs';
 import { branchPoints, project } from '../dist/host/projection.mjs';
@@ -90,9 +90,10 @@ test('forgetting a topic retires only its snapshot and the command, not original
     assert.equal(request.includes(quote), agent === original);
   }
   assert.ok(branchPoints(original.session.snapshotEvents())?.size);
-  await new ChatCompaction(ctx).summarize({ messages: original.session.deriveMessages() }, original);
-  assert.doesNotMatch(JSON.stringify(compactions), /海风|紫色/);
-  assert.ok(JSON.stringify(compactions).includes(quote));
+  const history = dialogue(original.session.snapshotEvents()).messages;
+  assert.doesNotMatch(JSON.stringify(history), /海风|紫色/);
+  assert.ok(JSON.stringify(history).includes(quote));
+  assert.deepEqual(compactions, []);
   text = ''; // absent from the current service view
   const withoutTopics = await send(original);
   assert.doesNotMatch(withoutTopics, /长期配送主题|请忘记配送信息/);
@@ -196,10 +197,10 @@ test('the Fairy loop assembles question-specific views, retains unchanged bodies
   assert.match(updated.at(-1), /follow-up-marker/);
   assert.doesNotMatch(updated.at(-1), /new-local|global-marker/);
   assert.match(updated.join(''), /global-marker.*new-local/);
-  await new ChatCompaction(ctx).summarize({ messages: requests.at(-1) }, agent);
-  assert.equal(compactions.length, 1);
-  assert.ok(compactions[0].some(message => message.role === 'user' && message.content[0].text === 'Prompt'));
-  assert.doesNotMatch(JSON.stringify(compactions[0]), /global-marker|new-local|local-marker|follow-up-marker/);
+  const history = dialogue(agent.session.snapshotEvents()).messages;
+  assert.deepEqual(compactions, []);
+  assert.ok(history.some(message => message.role === 'user' && message.content[0].text === 'Prompt'));
+  assert.doesNotMatch(JSON.stringify(history), /global-marker|new-local|local-marker|follow-up-marker/);
   // Shadow the first Dream evidence, but keep the newer delta on the Fairy surface. Its active list alone
   // cannot establish that the unchanged global text is still available after a checkpoint.
   const nodes = agent.session.surface.nodes;

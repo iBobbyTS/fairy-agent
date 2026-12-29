@@ -45,6 +45,7 @@ export type FairyRuntime = Models & {
   home?: string; logger: Pick<Console, "warn" | "error" | "info">; sessions: Sessions; attachments: LocalAttachmentStore;
   tools: Tools; systemPrompt: Prompt; agents: { create(options: CreateAgentOptions): Promise<AgentHandle>;
     resume(options: CreateAgentOptions & {resumeSessionId: string}): Promise<AgentHandle>; get(id: string): Agent | undefined };
+  prepareMessages?(agent: Agent, signal: AbortSignal, refresh: () => void): Promise<Message[]>;
   effect(setup: () => Cleanup | void): void; dispose(): Promise<void>;
   on<K extends keyof Events>(name: K, handler: Events[K], options?: { prepend?: boolean }): Cleanup;
 };

@@ -30,7 +30,8 @@ import { captureTurn, memoryChange, memoryQuery, memoryGuide, memoryText, prefer
 import { PUBLISH_PART, publishAnswerPart } from './published-answer.mjs';
 import { executionPublisher, type Output } from './execution-files.mjs';
 import { PYTHON_TOOL, maxSandboxFileBytes, pythonStep, pythonTool } from './sandbox.mjs';
-import { createNativeExecution, NATIVE_CONTEXT, NATIVE_TOOL } from './native-execution.mjs';
+import { createChatCompaction } from './chat-compaction.mjs';
+import { createNativeExecution, NATIVE_TOOL } from './native-execution.mjs';
 import { branchPoints, buildTranscript, callsTools, textOf, lastAnswerEndAt, project, CONTINUE_SOURCE, STEER_SOURCE,
   PREFERENCES_TOOL, UPDATE_MEMORY_TOOL, QUESTION_TOOL } from './projection.mjs';
 import { transcriptPage, type TranscriptCursor } from './transcript.mjs';
@@ -85,6 +86,7 @@ interface BranchState {
   delegationAllowed?: boolean;
   connectorRun?: ConnectorRun;
   nativeReady?: boolean;
+  workspaceNotice?: string;
   dream?: ReturnType<typeof dreamTurn>;
   recent?: { scope: string; text: string };
   captureMemory?: ReturnType<typeof captureTurn>;
@@ -803,13 +805,8 @@ export function configureChat(ctx: FairyRuntime) {
     if (!nativeExecution || decision.kind !== 'enter' || signal.aborted) return decision;
     const [ready, notice] = await Promise.all([nativeExecution.ready(signal), nativeExecution.observe(agent.id, signal)]);
     state.nativeReady = ready && !nativeExecution.suspended(agent.id);
-    if (!notice || signal.aborted) return decision;
-    using cut = await ctx.sessions.observeSession(agent.id);
-    if (cut.events.some(event => event.type === 'user/message' && event.data.source.kind === NATIVE_CONTEXT &&
-        event.data.source.generation === notice.generation)) return decision;
-    return { ...decision, messages: [...decision.messages, createUserMessage({
-      source: { kind: NATIVE_CONTEXT, generation: notice.generation }, content: [{ type: 'text', text: notice.text }],
-    })] };
+    state.workspaceNotice = notice?.text;
+    return decision;
   }, { prepend: true });
 
   const answerTimes = new Map<SessionId, Promise<number | null>>();
@@ -886,6 +883,15 @@ export function configureChat(ctx: FairyRuntime) {
   };
 
   function setup(agentCtx: FairyRuntime, agent: AgentHandle['agent']) {
+    agentCtx.prepareMessages = createChatCompaction(ctx, {
+      workspace: nativeExecution,
+      file(id) {
+        if (resourceCatalog.removed(id)) return;
+        if (files.available(id)) return { name: files.info(id).name };
+        const doc = artifactStore.byRevision(id);
+        if (doc) return { name: doc.title, id: doc.id };
+      },
+    });
     const preferences = (id?: SessionId) =>
       (id && states.get(id)?.personalization) || personalization.get();
     // Variable sections follow the stable tool guidance.
@@ -924,6 +930,10 @@ export function configureChat(ctx: FairyRuntime) {
       text: 'The native workspace starts empty for each new branch. Treat inherited paths, package installs, mounts and destruction notices as history. ' +
         'On the first run_container call in this branch, omit recreate, pass any needed available attachment revision IDs in inputs and rebuild dependencies. ' +
         'Reuse this branch’s workspace on later calls. Use recreate=true only after a destruction notice for this branch.',
+    });
+    if (nativeExecution) agentCtx.systemPrompt.context({
+      name: 'chat-executor-state', order: 88, required: true,
+      text: () => states.get(agent.id)?.workspaceNotice ?? '',
     });
     if (nativeExecution) agentCtx.systemPrompt.context({
       name: 'chat-executor-branch-id', order: 89, interpolate: false, required: true,
@@ -1462,7 +1472,7 @@ export function configureChat(ctx: FairyRuntime) {
         turnTools.set(state.agent, state);
         interactive.set(state.agent, scheduled ? [] : interactiveNames);
         if (!delegationId) state.captureMemory = captureTurn(journal, threadId, branchId, message.id, scheduled,
-          summaries.begin(state.agent.id));
+          summaries.begin(state.agent.id, state.agent.session));
         state.agent.followup(projected);
         for (const id of ids) queueChatFile(files.info(id));
         await state.agent.whenIdle();

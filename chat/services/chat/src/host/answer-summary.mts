@@ -1,7 +1,7 @@
 import { addAbortListener } from 'node:events';
 import type { FairyRuntime } from '../../../../packages/runtime/index.mjs';
 import { BlockAssembler, createUserMessage, isAgentLoopRequest, type AssistantMessage } from '../../../../packages/runtime/llm.mjs';
-import type { SessionId } from '../../../../packages/runtime/session.mjs';
+import type { Session, SessionId } from '../../../../packages/runtime/session.mjs';
 import { z } from 'zod';
 import type { DreamClient, DreamEvent } from './dream-client.mjs';
 import type { DreamJournal } from './dream-journal.mjs';
@@ -79,7 +79,7 @@ export function answerSummaries(ctx: FairyRuntime, journal: Pick<DreamJournal, '
 
   return {
     invalidate,
-    begin(id: SessionId) {
+    begin(id: SessionId, session?: Session) {
       active.set(id, undefined);
       return (input: DreamEvent, final: AssistantMessage, scheduled = false, finish?: (summary?: string) => void) => {
         if (!active.has(id)) return finish?.();
@@ -108,6 +108,10 @@ export function answerSummaries(ctx: FairyRuntime, journal: Pick<DreamJournal, '
           }
           if (!scheduled) journal.summary(input, result);
           onSummary?.(id, answer, result);
+          // Keep a completed summary with its exact answer beyond the recent-memory retention period.
+          if (session && result !== answer && ctx.sessions.get(id) === session) {
+            session.append('chat/answer-summary', { answerId: final.id, text: result });
+          }
           return result;
         };
         // Release the durable question even if a provider ignores cancellation.

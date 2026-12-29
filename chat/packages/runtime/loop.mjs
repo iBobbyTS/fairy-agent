@@ -4,7 +4,7 @@ import { admitPrompt } from './prompt.mjs';
 
 const failure = error => error?.failure ?? { code: 'TRANSPORT', message: 'Model stream unavailable.' };
 
-async function attempt(runtime, agent, step, signal) {
+async function attempt(runtime, agent, step, signal, messages) {
   const { session } = agent;
   const route = agent.model.current();
   const attemptId = randomUUID();
@@ -18,7 +18,7 @@ async function attempt(runtime, agent, step, signal) {
   };
   frame({ type: 'start' });
   try {
-    const request = { ...route, sessionId: agent.id, signal, messages: session.deriveMessages(),
+    const request = { ...route, sessionId: agent.id, signal, messages,
       purpose: 'agent-loop', tools: agent.tools.schemas(agent), toolHistory: session.toolHistory() };
     for await (const chunk of runtime.llm.stream(request)) {
       signal.throwIfAborted();
@@ -92,12 +92,15 @@ async function runStep(runtime, agent, step, messages, signal) {
       signal.throwIfAborted();
       admitPrompt(agent, signal);
       if (!index) for (const item of decision.messages) agent.session.append('user/message', item);
-      if (await runtime.compact(agent, [], signal)) {
-        admitPrompt(agent, signal);
+      const refresh = () => admitPrompt(agent, signal);
+      let prepared;
+      if (runtime.prepareMessages) prepared = await runtime.prepareMessages(agent, signal, refresh);
+      else if (await runtime.compact(agent, [], signal)) {
+        refresh();
         await runtime.compact.check(agent, signal);
       }
       signal.throwIfAborted();
-      const { problem, reason, calls, completeStream } = await attempt(runtime, agent, step, signal);
+      const { problem, reason, calls, completeStream } = await attempt(runtime, agent, step, signal, prepared ?? agent.session.deriveMessages());
       if (!calls?.length) signal.throwIfAborted();
       if (problem) {
         const action = completeStream && await runtime.invoke('agent/request-error', [{ agent, signal, failure: problem }], () => undefined);

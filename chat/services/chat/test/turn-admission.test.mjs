@@ -44,6 +44,11 @@ async function host(t, respond) {
         if (request.purpose === 'agent-loop') {
           requests.push(request);
           const calls = await respond(request, requests.length);
+          if (typeof calls === 'string') {
+            yield { type: 'text-delta', text: calls };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+            return;
+          }
           if (calls) {
             for (const [index, [name, args]] of calls.entries()) {
               yield { type: 'block-end', index, block: { type: 'tool-call', id: randomUUID(), name, arguments: JSON.stringify(args) } };
@@ -52,7 +57,9 @@ async function host(t, respond) {
             return;
           }
         }
-        yield { type: 'text-delta', text: request.purpose === 'agent-loop' ? 'Done' : '{}' };
+        assert.notEqual(request.purpose, 'compaction');
+        const summary = JSON.stringify({ summary: 'Verified report summary.' });
+        yield { type: 'text-delta', text: request.purpose === 'agent-loop' ? 'Done' : request.purpose === 'chat-answer-summary' ? summary : '{}' };
         yield { type: 'finish', reason: { kind: 'stop' } };
       },
     });
@@ -137,4 +144,34 @@ test('stopping before a promoted message enters the log delivers the queued mess
   assert.deepEqual([...queued, ...steering], []);
   assert.deepEqual(rows.filter(row => row.role === 'user').map(row => row.text), ['Wait here', text]);
   assert.equal(requests.length, 2);
+});
+
+test('Chat delivers one full answer, reuses its stored summary at pressure and restores it without altering the transcript', async t => {
+  const tail = '这是一段正式的报告内容。'.repeat(90);
+  const { post, snapshot, idle, restart, requests, events } = await host(t, (_, n) => {
+    if (n === 1) return ['First', 'Second'].map(markdown => ['publish_answer_part', { markdown }]);
+    if (n === 2) return tail;
+    if (n === 3) return ' more'.repeat(100_000);
+  });
+  await post('messages', { text: 'Publish in sections' });
+  await idle();
+  assert.deepEqual(events.filter(e => e.type === 'tool/result').map(e => e.data.message.isError), [false, false]);
+  const answer = 'First\n\nSecond\n\n' + tail;
+  assert.equal((await snapshot()).rows.find(row => row.role === 'assistant').text, answer);
+  await t.waitFor(() => assert.ok(events.some(event => event.type === 'chat/answer-summary')));
+  await post('messages', { text: 'More' });
+  await idle();
+  await post('messages', { text: 'Continue' });
+  await idle();
+  const before = requests.at(-1).messages;
+  assert.equal(before.find(m => m.role === 'assistant').content[0].text, 'Verified report summary.');
+  assert.equal(before.filter(m => m.id === 'chat-summary-boundary').length, 1);
+  assert.equal(before.filter(m => m.id === 'chat-work-boundary').length, 1);
+  assert.ok(!before.some(m => m.role === 'tool'));
+  await restart();
+  await post('messages', { text: 'After restart' });
+  await idle();
+  assert.equal(requests.at(-1).messages.find(m => m.role === 'assistant').content[0].text, 'Verified report summary.');
+  assert.equal((await snapshot()).rows.find(row => row.role === 'assistant').text, answer);
+  assert.equal(requests.length, 5);
 });
