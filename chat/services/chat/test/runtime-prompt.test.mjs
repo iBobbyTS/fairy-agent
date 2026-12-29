@@ -42,4 +42,7 @@ test('the Chat runtime prompt asks for clickable citations beside external-sourc
   assert.match(section.text, /read-only, with built-in copy and CSV\/XLSX/);
   assert.match(section.text, /fenced CSV block is plain text/);
   assert.match(section.text, /version-sensitive troubleshooting/);
+  assert.match(section.text, /Resolve relative dates in the requested location/);
+  assert.match(section.text, /shared project sources.*artifact_search/);
+  assert.match(section.text, /artifact_read.*nextOffset as offset.*nextOffset is null/);
 });

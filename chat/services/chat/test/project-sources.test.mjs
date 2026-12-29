@@ -5,6 +5,10 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { Context } from '@deepseek-ai/cordis';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import { createFiles } from '../dist/host/files.mjs';
 import { createProjectSources } from '../dist/host/project-sources.mjs';
 import { createResourceIndex } from '../dist/host/resource-index.mjs';
@@ -52,6 +56,18 @@ test('project source handles are separate from chat attachments and respect live
 
   await assert.rejects(sources.upload(upload(), group.id, 'guide.txt', false), { status: 404 });
   const uploaded = await sources.upload(upload(), first.id, 'guide.txt', false);
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  for (const plugin of [SessionData, SessionProjectionRegistry]) await ctx.plugin(plugin);
+  await ctx.plugin(SystemPrompt, { includeRuntimeContext: false });
+  ctx.systemPrompt.context(sources.prompt);
+  async function snapshot(id) {
+    const prompt = await ctx.systemPrompt.assemble({ agent: { id } });
+    return prompt.contexts.find(c => c.name === 'chat-project-sources')?.text;
+  }
+  assert.equal(await snapshot('moves'), 'This chat has shared project sources.');
+  assert.equal(await snapshot('group-chat'), '');
+  assert.equal(await snapshot('other-chat'), '');
   assert.deepEqual(sources.info(first.id, uploaded.id), uploaded);
   assert.throws(() => ordinaryFiles.info(uploaded.id), { status: 404 });
   assert.throws(() => sources.info(other.id, uploaded.id), { status: 404 });
@@ -63,6 +79,7 @@ test('project source handles are separate from chat attachments and respect live
   const restored = createProjectSources(projectPath, storage, new ThreadStore(join(directory, 'threads.json')));
   assert.deepEqual(restored.list(first.id), [uploaded]);
   store.assign(moves.id, other.id);
+  assert.equal(await snapshot('moves'), '');
   assert.equal(sources.workspaceFile('moves', uploaded.id), undefined);
   // Every saved change runs the store's change hook, for what follows where a chat is filed.
   let changes = 0;
@@ -72,6 +89,7 @@ test('project source handles are separate from chat attachments and respect live
   assert.equal(changes, 1);
   store.onChange = undefined;
   sources.remove(first.id, uploaded.id);
+  assert.equal(await snapshot('second-chat'), '');
   assert.deepEqual(sources.list(first.id), []);
   assert.throws(() => sources.readText('second-chat', uploaded.id, 0), { status: 404 });
 });

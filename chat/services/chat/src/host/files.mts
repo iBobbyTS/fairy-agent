@@ -42,10 +42,7 @@ const ATTACHMENT_PREFIX = 'Chat attachment handles:\n';
 
 // The files of a message as the model receives them: one line per file with its ID, which artifact_read reads.
 export function attachmentContext(files: (ChatFile & { preview?: { text: string; nextOffset: number | null } })[]) {
-  const instructions = files.some(file => file.preview && file.preview.nextOffset !== null)
-    ? 'To read a complete file with a partial preview, call artifact_read with its id and offset set to nextOffset, and repeat until nextOffset is null. Use run_container for larger files and native tools, or run_python for small calculations, when available.\n'
-    : '';
-  return ATTACHMENT_PREFIX + instructions + files.map(file => JSON.stringify(file)).join('\n');
+  return ATTACHMENT_PREFIX + files.map(file => JSON.stringify(file)).join('\n');
 }
 
 export function isAttachmentContext(text: string) {

@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
+import type { PromptContext } from '@deepseek-ai/dsh-system-prompt';
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment';
 import { chatData } from './chat-data.mjs';
 import { createFiles, fileIdPattern, type ChatFile } from './files.mjs';
@@ -107,10 +108,15 @@ export function createProjectSources(directory: string, attachments: AttachmentS
       const project = currentProject(sessionId);
       return project ? list(project.id).map(file => ({ ...file, ...indexer?.status(file.id) })) : [];
     },
-    available(sessionId: string) {
-      const project = currentProject(sessionId);
-      return Boolean(project && index.read(project.id)?.length);
-    },
+    prompt: {
+      name: 'chat-project-sources', order: 88, interpolate: false, required: true,
+      text: ({ agent }) => {
+        const project = agent && currentProject(agent.id);
+        if (!project) return '';
+        const available = index.read(project.id)?.some(file => !catalog || files.available(file.id));
+        return available ? 'This chat has shared project sources.' : '';
+      },
+    } satisfies PromptContext,
     upload(req: IncomingMessage, projectId: string, name: string, confirmed: boolean, replace?: string) {
       return add(projectId, replace, () => files.upload(req, name, confirmed, replace));
     },

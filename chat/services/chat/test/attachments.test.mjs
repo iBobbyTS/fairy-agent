@@ -32,12 +32,13 @@ test('sniffs contents and combines text previews in one attachment block', async
   const context = attachmentContext([small, large, large].map((preview, i) => ({
     id: String(i), name: String(i), mediaType: 'text/plain', bytes: 20 * 1024, preview,
   })));
-  assert.equal(context.match(/call artifact_read/g)?.length, 1);
+  assert.doesNotMatch(context, /artifact_read|run_container|run_python/);
   // A handle names its file by ID; there is no workspace path to read it by.
-  const handles = context.split('\n').slice(2).map(line => JSON.parse(line));
+  const handles = context.split('\n').slice(1).map(line => JSON.parse(line));
   assert.ok(handles.every(handle => handle.id !== undefined && handle.path === undefined));
   assert.equal(context.match(/Chat attachment handles/g)?.length, 1);
-  assert.equal(context.split('\n').slice(2).map(line => JSON.parse(line)).length, 3);
+  assert.equal(handles.length, 3);
+  assert.deepEqual(handles.map(h => h.preview.nextOffset), [null, 5120, 5120]);
 });
 
 test('paged reads reconstruct UTF-8 and BOM-marked UTF-16 without splitting characters', async t => {

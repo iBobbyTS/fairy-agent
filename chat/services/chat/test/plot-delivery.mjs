@@ -262,7 +262,7 @@ async function generate(ctx) {
         models: [{ id: model, inputModalities: ["text"], contextWindow: 1000000 }] } : undefined;
     await ctx.plugin(lib.default ?? lib, options);
   }
-  if (custom) ctx.systemPrompt.section({ name: "chat-personalization", order: 86, interpolate: false, text: custom });
+  if (custom) ctx.systemPrompt.section({ name: "chat-personalization", order: 9902, interpolate: false, text: custom });
   const { agent } = await ctx.agents.create({ sessionId: randomUUID(),
     agentOptions: { provider, model, reasoningEffort: effort }, setup(scope) {
       scope.tools.register(withToolDescription({ ...tool, description:

@@ -46,6 +46,8 @@ export const recentSection = 'chat-recent-requests';
 const dreamPolicy = 'Current rules and explicit user requests and corrections take precedence over all memory. ' +
   'The user’s latest correction supersedes conflicting history. Do not personalize unrelated answers or treat past hypotheses as facts. ' +
   'Use only the newest recent-chat snapshot; prefer original requests and ordered follow-ups over summaries. ' +
+  'Recent chats are newest first; messages within each are oldest first. Times are local, with dates omitted on the same day. ' +
+  'Optional answerSummary is filtered assistant prose or a fallible paraphrase, not a verified quote or user fact. ' +
   '连续对话只回答用户最新一条，把之前各轮用于还原指代、目标与仍有效的限制；不要逐条重答旧问题。' +
   '跨消息合并同一事项仍有效的补充条件；相似方案按主体、版本、条件与取舍区分，不把并存备选当成更正或已选结论。' +
   '新条件改变了什么，就据此重做相应判断，不要跨主体、环境或版本套用结论。' +
@@ -168,7 +170,7 @@ export function registerMemoryPrompt(ctx: Context, session: Session, recent: () 
     if (event.type === 'step/start') admitting = true;
     if (event.type === 'step/end' || event.type === 'turn/end') admitting = false;
   });
-  prompt.section({ name: 'chat-memory-policy', order: 90, interpolate: false, text: dreamPolicy });
+  prompt.section({ name: 'chat-memory-policy', order: 82, interpolate: false, text: dreamPolicy });
   prompt.context({ name: recentSection, order: 90, interpolate: false, required: true, text: () => {
     const text = recent();
     if (admitting) {

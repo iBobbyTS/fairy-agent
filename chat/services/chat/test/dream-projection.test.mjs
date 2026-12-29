@@ -142,6 +142,12 @@ test('project constraints, recent corrections and observations have distinct rol
   assert.doesNotMatch(view, /search_chat_history|search_memory/);
   assert.doesNotMatch(view, /highest priority first/);
   assert.doesNotMatch(await project('other', [unit, global]), /离线运行|预算改为八千/);
+  // Changing projects must change the runtime reminder, not the fixed system prefix.
+  const systems = requests.map(messages => messages.filter(message => message.role === 'system')
+    .flatMap(message => message.content.map(block => block.text)).join('\n'));
+  assert.match(systems[0], /Optional answerSummary/);
+  assert.doesNotMatch(systems[0], /必须离线运行|一般偏好云端|预算改为八千/);
+  assert.equal(new Set(systems).size, 1);
 });
 
 test('the DSH loop assembles question-specific views, retains unchanged bodies and clears unavailable evidence', async t => {
