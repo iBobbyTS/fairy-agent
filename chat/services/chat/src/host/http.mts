@@ -142,7 +142,7 @@ async function receiveFile(req: IncomingMessage, res: ServerResponse, upload: (n
 }
 
 async function body(req: IncomingMessage, limit = 32768): Promise<RequestBody> {
-  if (req.headers['content-type']?.split(';')[0] !== 'application/json') {
+  if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
     throw new HttpError(415, 'Use application/json.');
   }
   let size = 0;

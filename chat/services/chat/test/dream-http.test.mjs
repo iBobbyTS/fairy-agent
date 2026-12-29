@@ -117,6 +117,13 @@ test('memory management lists whole topics and applies changes by ID without exp
   assert.deepEqual(await request('GET', preferences), { status: 200, data: { revision: 1, content: '保留决定' } });
   assert.deepEqual(await request('PUT', preferences, save), { status: 200, data: { revision: 2, content: '只记结论' } });
   assert.deepEqual(requests, [{}, save]);
+  const type = { 'content-type': 'Application/JSON ; charset=UTF-8' };
+  assert.equal((await request('PUT', preferences, save, type)).status, 200);
+  assert.equal((await request('PUT', preferences, save, { ...type, origin: 'https://foreign.invalid' })).status, 403);
+  for (const bad of ['application/jsonp', 'text/plain', 'application/json, text/plain']) {
+    assert.equal((await request('PUT', preferences, save, { 'content-type': bad })).status, 415);
+  }
+  assert.deepEqual(requests, [{}, save, save]);
   assert.equal((await request('PUT', preferences, { ...save, revision: 0 })).status, 409);
   for (const content of ['🌙'.repeat(1200), '', '  ']) {
     assert.deepEqual((await request('PUT', preferences, { ...save, content })).data, { revision: 2, content: content.trim() });
