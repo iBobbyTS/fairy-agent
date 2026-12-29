@@ -180,8 +180,16 @@ export function deliveryId(operationId, outputName) {
     '-8' + id.slice(17, 20) + '-' + id.slice(20, 32);
 }
 
-export async function readScope(client, scope, signal, isValidId) {
-  return parseScope(await client.json('GET', scopePath(scope), signal), isValidId);
+export async function readScope(client, scope, signal, isValidId, filesGeneration) {
+  if (filesGeneration !== undefined && !isWorkspaceGeneration(filesGeneration)) throw new Error('Invalid workspace generation.');
+  const path = scopePath(scope) + (filesGeneration ? '/files/' + filesGeneration : '');
+  const reply = await client.json('GET', path, signal);
+  const result = parseScope(reply, isValidId);
+  if (filesGeneration && result.state === 'active' && result.generation === filesGeneration &&
+      Array.isArray(reply.files) && reply.files.length <= 16 && reply.files.every(isSafeFilename)) {
+    result.files = reply.files;
+  }
+  return result;
 }
 
 // The declared outputs of a finished operation. Each opens its bytes with the size and the digest checked.

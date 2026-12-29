@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readdir, readFile, utimes, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdtemp, mkdir, readdir, readFile, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { expireWork } from './storage.mjs';
+import { expireWork, listWork } from './storage.mjs';
 
 // Each file of /work lives for the TTL after its own last read or write. The tests set the times a file carries, so
 // they do not wait for a clock: the sweep reads the times and decides.
@@ -23,6 +23,40 @@ async function aged(path, at) {
   await utimes(path, at / 1000, at / 1000);
   return { seconds, nanoseconds };
 }
+
+test('work hints list only live top-level regular basenames without renewing or removing files', async t => {
+  const root = await work(t);
+  const { dev, uid } = await lstat(root, { bigint: true });
+  const now = Date.now() + 2 * ttl;
+  const fresh = join(root, 'draft.txt');
+  await writeFile(fresh, 'not read');
+  await utimes(fresh, 1, (now - hour) / 1000);
+  const before = await lstat(fresh, { bigint: true });
+  for (const name of ['expired.txt', 'private.txt', 'tmp', '.secret', 'a\nb']) {
+    const path = join(root, name);
+    await writeFile(path, 'x');
+    if (name !== 'expired.txt') await utimes(path, 1, now / 1000);
+  }
+  await link(join(root, 'private.txt'), join(root, 'alias.txt'));
+  await symlink(fresh, join(root, 'shortcut'));
+  await mkdir(join(root, 'dir'));
+  await writeFile(join(root, 'dir/nested.txt'), 'x');
+  await utimes(join(root, 'dir/nested.txt'), 1, now / 1000);
+  const entries = await readdir(root);
+  assert.deepEqual(await listWork(root, uid, dev, ttl, now), ['draft.txt']);
+  assert.deepEqual(await readdir(root), entries);
+  assert.equal((await lstat(fresh, { bigint: true })).atimeNs, before.atimeNs);
+  const redirected = join(await work(t), 'work');
+  await symlink(root, redirected);
+  await assert.rejects(listWork(redirected, uid, dev, ttl, now), { code: 'storage_unavailable' });
+});
+
+test('work hints bound the number of returned names', async t => {
+  const root = await work(t);
+  const { dev, uid } = await lstat(root, { bigint: true });
+  for (let i = 0; i < 20; i++) await writeFile(join(root, `file-${i}`), '');
+  assert.equal((await listWork(root, uid, dev, ttl, Date.now())).length, 16);
+});
 
 test('a file outlives the TTL on its own last use, and one that was used stays', async t => {
   const root = await work(t);
@@ -87,7 +121,6 @@ test('a symbolic link is removed and never followed', async t => {
   const now = 1_800_000_000_000;
   await writeFile(join(root, 'target.txt'), 'x');
   await utimes(join(root, 'target.txt'), (now - ttl - hour) / 1000, (now - ttl - hour) / 1000);
-  const { symlink } = await import('node:fs/promises');
   await symlink(join(outside, 'outside.txt'), join(root, 'link'));
   await expireWork(root, ttl, now);
   assert.deepEqual(await readdir(root), []);

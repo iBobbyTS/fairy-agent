@@ -55,6 +55,12 @@ async function harness(t, options = {}) {
         return json({ operationId: request.operationId, generation, missing: request.inputs
           .filter(input => !applied.scopes.get(request.scope).inputs.some(item => item.alias === input.alias)).map(item => item.alias) });
       }
+      const listing = /^\/v1\/scopes\/([a-z0-9]+)\/files\/([a-z0-9-]+)$/.exec(req.url);
+      if (listing) {
+        const snapshot = { ...applied.scopes.get(listing[1]) };
+        await applied.onListing?.();
+        return json(snapshot);
+      }
       const scope = /^\/v1\/scopes\/([a-z0-9]+)(?:\/(revoke|finish))?$/.exec(req.url);
       if (scope) {
         if (scope[2]) {
@@ -333,6 +339,86 @@ test('native tool stages only an authorized revision, replays delivery after res
   assert.deepEqual(applied.scopes.get(forkScope).inputs, []);
 });
 
+test('only an authorized persistent branch can request its generation’s workspace hints', async t => {
+  const { applied, execution, run } = await harness(t);
+  const session = 'first-session';
+  const signal = AbortSignal.timeout(5000);
+  let native = execution();
+  await run(native, { inputs: [{ revision_id: revision, alias: 'source.bin' }] });
+  const [scope] = applied.scopes.keys();
+  const current = applied.scopes.get(scope);
+  current.files = ['draft.txt'];
+  native.close();
+  native = execution();
+  assert.equal(native.currentGeneration(session), undefined);
+  await native.observe(session, signal);
+  assert.equal(native.currentGeneration(session), originalGeneration);
+  assert.equal(await native.workspaceFiles('another-session', signal), undefined);
+  assert.ok(!applied.requests.some(([, path]) => path.includes('/files/')));
+  const before = applied.requests.length;
+  assert.deepEqual(await native.workspaceFiles(session, signal), { generation: originalGeneration, names: current.files });
+  assert.deepEqual(applied.requests.slice(before), [['GET', `/v1/scopes/${scope}/files/${originalGeneration}`]]);
+  assert.equal(native.currentGeneration(session), originalGeneration);
+  for (const files of [undefined, ['../file'], ['a\nb'], Array(17).fill('name')]) {
+    current.files = files;
+    assert.equal(await native.workspaceFiles(session, signal), undefined);
+    assert.equal(native.currentGeneration(session), undefined);
+  }
+  current.files = ['draft.txt'];
+  current.generation = newGeneration;
+  assert.equal(await native.workspaceFiles(session, signal), undefined);
+  assert.equal(native.currentGeneration(session), undefined);
+  current.generation = originalGeneration;
+  await native.observe(session, signal);
+  const count = applied.requests.length;
+  applied.authorized = false;
+  assert.equal(await native.workspaceFiles(session, signal), undefined);
+  assert.equal(native.currentGeneration(session), undefined);
+  assert.equal(applied.requests.length, count);
+});
+
+test('a failed lookup, destroyed scope or authorization lost while listing invalidates workspace hints', async t => {
+  const { applied, execution, run } = await harness(t);
+  const native = execution();
+  const session = 'first-session';
+  const signal = AbortSignal.timeout(5000);
+  await run(native, { inputs: [{ revision_id: revision, alias: 'source.bin' }] });
+  const [current] = applied.scopes.values();
+  current.files = ['draft.txt'];
+  assert.equal(native.currentGeneration(session), originalGeneration);
+  await native.observe(session, AbortSignal.abort());
+  assert.equal(native.currentGeneration(session), undefined);
+  await native.observe(session, signal);
+  current.state = 'destroyed';
+  await native.observe(session, signal);
+  assert.equal(native.currentGeneration(session), undefined);
+  current.state = 'active';
+  applied.onListing = () => { applied.authorized = false; };
+  assert.equal(await native.workspaceFiles(session, signal), undefined);
+  assert.equal(applied.authorized, false);
+  assert.equal(native.currentGeneration(session), undefined);
+});
+
+test('a late workspace listing cannot restore a generation after a newer observation', async t => {
+  const { applied, execution, run } = await harness(t);
+  const native = execution();
+  const session = 'first-session';
+  const signal = AbortSignal.timeout(5000);
+  await run(native);
+  const [current] = applied.scopes.values();
+  current.files = ['draft.txt'];
+  const listing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  applied.onListing = () => { listing.resolve(); return release.promise; };
+  const pending = native.workspaceFiles(session, signal);
+  await listing.promise;
+  current.state = 'destroyed';
+  await native.observe(session, signal);
+  release.resolve();
+  assert.equal(await pending, undefined);
+  assert.equal(native.currentGeneration(session), undefined);
+});
+
 test('turn-scoped VMs retain work across calls, finish after delivery and recreate automatically', async t => {
   const { applied, execution, run } = await harness(t, { turnWorkspace: true });
   const native = execution();
@@ -345,6 +431,10 @@ test('turn-scoped VMs retain work across calls, finish after delivery and recrea
   assert.equal(applied.scopes.get(scope).generation, originalGeneration);
   assert.equal(delivered.fileIds.length, 1);
   assert.equal(applied.deliveries, 1);
+  const count = applied.requests.length;
+  assert.equal(await native.workspaceFiles('first-session', AbortSignal.timeout(5000)), undefined);
+  assert.equal(native.currentGeneration('first-session'), undefined);
+  assert.equal(applied.requests.length, count);
   assert.match(native.networkContext(), /within this turn/);
   assert.ok(!applied.requests.some(([, path]) => path.endsWith('/finish')));
   await native.finishTurn('first-session');

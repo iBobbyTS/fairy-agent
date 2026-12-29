@@ -85,7 +85,10 @@ test('private broker requires the pinned Chat identity and serves the bounded ta
   const result = { generation, status: 'exited', exitCode: 0, stdout, stderr: '',
     outputs: [{ name: 'out.txt', bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }] };
   const scheduler = {
-    scope(id) { assert.equal(id, scope); return { generation, state: 'active', inputs: [] }; },
+    scope(id, filesGeneration) {
+      assert.equal(id, scope);
+      return { generation, state: 'active', inputs: [], ...(filesGeneration === generation && { files: ['draft.txt'] }) };
+    },
     prepare(input) { calls.push(input); return { operationId, generation, missing: ['in.txt'] }; },
     renew(id) { assert.equal(id, operationId); calls.push('renew'); return { ok: true }; },
     async putInput(id, alias, length, source) {
@@ -118,6 +121,12 @@ test('private broker requires the pinned Chat identity and serves the bounded ta
   assert.equal((await send(port, await auth('another-client'), 'GET', '/readyz')).status, 403);
 
   assert.equal((await bearer('GET', `/v1/scopes/${scope}`)).body.generation, generation);
+  const files = `/v1/scopes/${scope}/files/${generation}`;
+  assert.deepEqual((await bearer('GET', files)).body.files, ['draft.txt']);
+  assert.equal((await send(port, await auth('another-client'), 'GET', files)).status, 403);
+  scheduler.finish = () => {};
+  assert.equal((await bearer('GET', files)).status, 404);
+  delete scheduler.finish;
   assert.equal((await bearer('POST', '/v1/prepare', { unexpected: 1 })).status, 400);
   assert.equal((await bearer('POST', '/v1/prepare', undefined, 512 * 1024 + 1)).status, 413);
   assert.equal((await bearer('POST', '/v1/prepare', { operationId })).body.operationId, operationId);

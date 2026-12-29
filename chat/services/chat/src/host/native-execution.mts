@@ -77,7 +77,8 @@ export function createNativeExecution(options: {
   const scopeId = (session: string) => hash('dsh-chat-native-workspace', session);
   const scopePath = (scope: string) => '/v1/scopes/' + scope;
   // A workspace of this product names its inputs by file revision IDs, as the Chat file store does.
-  const readWorkspace = (scope: string, signal: AbortSignal) => readScope(client, scope, signal, id => fileIdPattern.test(id));
+  const readWorkspace = (scope: string, signal: AbortSignal, filesGeneration?: string) =>
+    readScope(client, scope, signal, id => fileIdPattern.test(id), filesGeneration);
   async function retire(scope: string, before: Scope | undefined, signal: AbortSignal) {
     let entry = tracked.get(scope);
     if (entry && !entry.retiring) {
@@ -126,6 +127,9 @@ export function createNativeExecution(options: {
   }
   let auditing: Promise<void> | undefined;
   const lifetime = new AbortController();
+  // Each new query replaces the previous confirmation with its token. A late response must not restore a
+  // generation invalidated by a newer query, an audit or the replacement of its tracking record.
+  const confirmations = new WeakMap<Tracking, string | symbol>();
   function audit() {
     if (auditing || lifetime.signal.aborted) return;
     auditing = (async () => {
@@ -143,6 +147,7 @@ export function createNativeExecution(options: {
             } else await retire(scope, undefined, lifetime.signal);
           }
         } catch {
+          confirmations.delete(entry);
           // Keep the durable entry and retry when the broker is reachable.
         }
       }
@@ -166,6 +171,41 @@ export function createNativeExecution(options: {
       return value;
     }).finally(() => { readiness = undefined; });
     return readiness;
+  }
+
+  function persistent(session: string, scope: string) {
+    const entry = tracked.get(scope);
+    if (entry?.sessionId !== session || entry.turnWorkspace !== false || turnWorkspace || entry.retiring ||
+        entry.finishPending || active.has(scope) || lifetime.signal.aborted || !options.liveSession(session)) return;
+    return entry;
+  }
+  function currentGeneration(session: string) {
+    const entry = persistent(session, scopeId(session));
+    const generation = entry && confirmations.get(entry);
+    return typeof generation === 'string' ? generation : undefined;
+  }
+  async function workspaceFiles(session: string, signal: AbortSignal): Promise<{ generation: string; names: string[] } | undefined> {
+    const scope = scopeId(session);
+    const entry = persistent(session, scope);
+    if (!entry) return;
+    const query = Symbol();
+    confirmations.set(entry, query);
+    const generation = entry.operation?.admitted;
+    if (!generation || (expected.has(scope) && expected.get(scope) !== generation)) return;
+    const check = AbortSignal.any([signal, lifetime.signal]);
+    const authorized = async () => await untilAbort(() => allAuthorized(session, entry.ids), check) &&
+      !check.aborted && persistent(session, scope) === entry && confirmations.get(entry) === query;
+    try {
+      if (!await authorized()) return;
+      const current = await readWorkspace(scope, check, generation);
+      if (current.state !== 'active' || current.generation !== generation || !current.files ||
+          current.inputs.some(input => !entry.ids.includes(input.id)) || !await authorized()) return;
+      confirmations.set(entry, generation);
+      return { generation, names: current.files };
+    } catch {
+      // A hint is optional, including on older brokers without file metadata.
+      return;
+    }
   }
 
   const tool = defineTool({
@@ -229,6 +269,8 @@ export function createNativeExecution(options: {
       const controller = new AbortController();
       const operationSignal = AbortSignal.any([signal, controller.signal, lifetime.signal]);
       if (active.has(scope)) throw new Error('This native workspace is already running a task.');
+      const prior = tracked.get(scope);
+      if (prior) confirmations.delete(prior);
       active.set(scope, controller);
       let started = false;
       let finished = false;
@@ -340,6 +382,8 @@ export function createNativeExecution(options: {
           })), operationSignal, env.CHAT_DOCUMENT_SOCKET, authorize);
           // Reopen from the same immutable operation: the broker checks the same digest for both reads.
           const saved = await options.publish(session, pendingFiles, authorize, operationSignal);
+          const entry = tracked.get(scope);
+          if (entry?.operation?.admitted === outcome.generation) confirmations.set(entry, outcome.generation);
           return {
             text: [output, ...checks, ...saved.map(file => `Delivered ${file.name} (revision ${file.id}).`)].filter(Boolean).join('\n') ||
               'Command completed without output.',
@@ -368,6 +412,7 @@ export function createNativeExecution(options: {
 
   return {
     tool: { ...tool, parameters: { ...tool.parameters, additionalProperties: false } }, ready, audit, suspended,
+    workspaceFiles, currentGeneration,
     networkContext: () => [
       network === 'public-ipv4'
         ? 'run_container network: public IPv4. Use pip install or git clone directly when needed. The host and private networks are isolated.'
@@ -387,7 +432,10 @@ export function createNativeExecution(options: {
     },
     async observe(session: string, signal: AbortSignal) {
       const scope = scopeId(session);
-      if (!tracked.has(scope) && !expected.has(scope)) return;
+      const previous = tracked.get(scope);
+      if (!previous && !expected.has(scope)) return;
+      const query = Symbol();
+      if (previous) confirmations.set(previous, query);
       try {
         let current = await readWorkspace(scope, signal);
         const entry = tracked.get(scope);
@@ -396,6 +444,11 @@ export function createNativeExecution(options: {
           current = await readWorkspace(scope, signal);
         }
         expected.set(scope, current.generation);
+        if (!signal.aborted && current.state === 'active' && entry?.operation?.admitted === current.generation &&
+            confirmations.get(entry) === query && persistent(session, scope) === entry &&
+            current.inputs.every(input => entry.ids.includes(input.id))) {
+          confirmations.set(entry, current.generation);
+        }
         // Keep destroyed scopes discoverable across Host restarts until the client recreates them.
         if (current.state === 'destroyed' && !tracked.has(scope)) setTracking(scope, { sessionId: session, ids: [] });
         return current.state === 'destroyed' && current.generation

@@ -355,16 +355,23 @@ export async function createScheduler({ dbPath, backend, storage, slots, maxEnvi
     });
   }
 
-  async function scope(id) {
+  async function scope(id, filesGeneration) {
     if (!matches(id, scopePattern)) throw invalid();
     return exclusive(async () => {
       requireService();
-      await sweep();
+      // A file hint is a read-only snapshot, not a use of the slot. Do not sweep (which can trigger cleanup),
+      // renew a lease, or race a command or slot reassignment during enumeration.
+      if (filesGeneration === undefined) await sweep();
       const entry = current(id);
       if (!entry) return { generation: null, state: 'none', inputs: [] };
       if (entry.state === 'destroyed') return { generation: entry.id, state: 'destroyed', reason: entry.reason, inputs: [] };
       const inputs = db.prepare('SELECT id, alias, bytes FROM inputs WHERE generation = ? AND digest IS NOT NULL ORDER BY alias').all(entry.id);
-      return { generation: entry.id, state: 'active', inputs };
+      const result = { generation: entry.id, state: 'active', inputs };
+      if (filesGeneration === undefined) return result;
+      if (entry.id !== filesGeneration || now() >= entry.last_used + idleMs || activeOperation(entry.id) ||
+          readers.get(entry.id)?.size || [...uploads.values()].some(upload => upload.generation === entry.id)) return result;
+      const files = await storage.workspaceFiles(entry.id, slotMap.get(entry.slot));
+      return now() < entry.last_used + idleMs ? { ...result, files } : result;
     });
   }
 

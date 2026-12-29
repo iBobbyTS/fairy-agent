@@ -17,7 +17,7 @@ const runFile = promisify(execFile);
 const operation = '[a-z0-9][a-z0-9-]{0,47}';
 const scope = '[a-f0-9]{64}';
 const leaf = '[A-Za-z0-9][A-Za-z0-9._-]{0,127}';
-const scopePath = new RegExp(`^/v1/scopes/(${scope})(/revoke|/finish)?(?![\\s\\S])`);
+const scopePath = new RegExp(`^/v1/scopes/(${scope})(/revoke|/finish|/files/(${operation}))?(?![\\s\\S])`);
 const operationPath = new RegExp(`^/v1/operations/(${operation})(?:(/run|/renew)|/inputs/(${leaf})|/outputs/(${leaf}))?(?![\\s\\S])`);
 const maxFileBytes = 10 * 1024 ** 3;
 const maxMetadataBytes = 512 * 1024;
@@ -134,7 +134,10 @@ async function dispatch(req, res, { scheduler, backend, checkReady, publicNetwor
   }
   const where = scopePath.exec(url);
   if (where) {
-    const [, identity, action] = where;
+    const [, identity, action, filesGeneration] = where;
+    if (method === 'GET' && filesGeneration && !scheduler.finish) {
+      return sendJson(res, 200, await scheduler.scope(identity, filesGeneration));
+    }
     if (method === 'GET' && !action) return sendJson(res, 200, await scheduler.scope(identity));
     if (method === 'POST' && action === '/finish' && scheduler.finish) {
       const { operationId, generation } = await requestJson(req, ['operationId', 'generation']);

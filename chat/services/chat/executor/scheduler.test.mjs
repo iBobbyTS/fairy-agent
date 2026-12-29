@@ -224,6 +224,32 @@ test('keeps tombstones, protects new generations and publishes no revoked output
   assert.equal(expired.reason, 'idle_expired');
 });
 
+test('only an explicit idle generation can be listed and a listing never postpones expiry', async t => {
+  let time = 1000;
+  const f = await fixture(t, { now: () => time, idleMs: 1000 });
+  let scans = 0;
+  f.storage.workspaceFiles = async (id, slot) => {
+    scans++;
+    assert.equal(f.disks.get(slot.id).id, id);
+    return ['draft.txt'];
+  };
+  const scheduler = await f.open();
+  const { generation } = await scheduler.prepare(request(A, 'draft'));
+  assert.equal((await scheduler.scope(A, generation)).files, undefined);
+  await scheduler.run('draft');
+  assert.equal((await scheduler.scope(A)).files, undefined);
+  assert.equal((await scheduler.scope(B, generation)).files, undefined);
+  assert.equal((await scheduler.scope(A, 'different')).files, undefined);
+  assert.equal(scans, 0);
+  time += 999;
+  assert.deepEqual((await scheduler.scope(A, generation)).files, ['draft.txt']);
+  time++;
+  assert.equal((await scheduler.scope(A, generation)).files, undefined);
+  assert.equal((await scheduler.scope(A)).reason, 'idle_expired');
+  assert.equal(scans, 1);
+  assert.equal(f.calls.length, 1);
+});
+
 test('keeps a regularly used workspace past seven days and expires it after its idle interval', async t => {
   const halfDay = 12 * 60 * 60 * 1000;
   let timestamp = halfDay;

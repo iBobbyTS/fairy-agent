@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { chmod, chown, lstat, mkdir, open, readdir, readFile, rename, rm, statfs, unlink } from 'node:fs/promises';
+import { chmod, chown, lstat, mkdir, open, opendir, readdir, readFile, rename, rm, statfs, unlink } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { Transform, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -129,6 +129,24 @@ function lastUsedMs(info, nowMs) {
   const mt = Number(info.mtimeNs ?? info.mtimeMs * 1e6) / 1e6;
   const ct = Number(info.ctimeNs ?? info.ctimeMs * 1e6) / 1e6;
   return Math.max(at, mt, ct, 0);
+}
+
+// Called only with an idle slot held by the scheduler. Do not open files, walk subdirectories or sweep expired
+// entries: even a read would renew a file. Bound directory traversal independently of the number of usable names.
+export async function listWork(work, uid, device, ttlMs, nowMs) {
+  await assertTaskDirectory(work, uid, device);
+  const names = [];
+  let visited = 0;
+  for await (const child of await opendir(work)) {
+    if (++visited > 128) break;
+    if (!child.isFile() || !leafPattern.test(child.name) || keptWorkEntries.has(child.name)) continue;
+    const info = await lstat(posix.join(work, child.name), { bigint: true });
+    if (!info.isFile() || info.nlink !== 1n || info.dev !== device || info.uid !== BigInt(uid) ||
+        lastUsedMs(info, nowMs) < nowMs - ttlMs) continue;
+    names.push(child.name);
+    if (names.length === 16) break;
+  }
+  return names.sort();
 }
 
 // Removes the files of a /work that have outlived the TTL, each on the time of its own last use, and returns the
@@ -375,6 +393,13 @@ export function createExecutorStorage({ inputRoot, slots, workBytes = 4 * GiB,
     return { input, work, output, lastUsed };
   }
 
+  async function workspaceFiles(generation, proposedSlot) {
+    const slot = configuredSlot(proposedSlot);
+    const device = await assertSlot(slot, await mounts(), workBytes);
+    await assertOwns(generation, slot);
+    return listWork(workFor(slot), slot.uid, device, workTtlMs, Date.now());
+  }
+
   async function openCheckedOutput(generation, proposedSlot, operationId, name) {
     const slot = configuredSlot(proposedSlot);
     const device = await assertSlot(slot, await mounts(), workBytes);
@@ -431,6 +456,6 @@ export function createExecutorStorage({ inputRoot, slots, workBytes = 4 * GiB,
     return { bytes, stream: handle.createReadStream() };
   }
 
-  return Object.freeze({ assertReady, provision, teardown, input, verifyMounts, prepareRun,
+  return Object.freeze({ assertReady, provision, teardown, input, verifyMounts, prepareRun, workspaceFiles,
     recordOutputs, openOutput, recover });
 }

@@ -1,7 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 
 export type ScopeInput = { id: string; alias: string; bytes: number };
-export type WorkspaceScope = { generation: string | null; state: 'none' | 'active' | 'destroyed'; inputs: ScopeInput[]; reason?: string };
+export type WorkspaceScope = { generation: string | null; state: 'none' | 'active' | 'destroyed'; inputs: ScopeInput[]; files?: string[]; reason?: string };
 export type ExecutionOutput = { name: string; bytes: number; sha256: string };
 export type DeclaredOutput = ExecutionOutput & { id: string; open: () => Promise<AsyncIterable<Buffer>> };
 export type ExecutionResult = {
@@ -59,7 +59,7 @@ export function createBrokerClient(env: NodeJS.ProcessEnv): BrokerClient;
 export const scopePath: (scope: string) => string;
 export const opPath: (operation: string) => string;
 export function deliveryId(operationId: string, outputName: string): string;
-export function readScope(client: BrokerClient, scope: string, signal: AbortSignal, isValidId: (id: string) => boolean): Promise<WorkspaceScope>;
+export function readScope(client: BrokerClient, scope: string, signal: AbortSignal, isValidId: (id: string) => boolean, filesGeneration?: string): Promise<WorkspaceScope>;
 export function collectOutputs(client: BrokerClient, operation: string, outputs: string[], result: ExecutionResult,
   signal: AbortSignal): DeclaredOutput[];
 export function runInWorkspace(client: BrokerClient, options: RunOptions): Promise<RunOutcome>;
