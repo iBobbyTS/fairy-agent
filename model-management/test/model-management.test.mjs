@@ -245,7 +245,7 @@ test('native DSH manager authenticates writes, distributes scoped files, and res
   for (const secret of secrets) assert.equal(run.logs().includes(secret), false, 'logs exposed a key');
 });
 
-test('order-only PATCH preserves the latest permissions and projections through a Memory catalogue outage', async t => {
+test('search order and access edits preserve or revoke Memory through a catalogue outage', async t => {
   const root = await mkdtemp(join(tmpdir(), 'fairy-search-order-'));
   const directories = { chat: join(root, 'chat'), ambient: join(root, 'ambient'), memory: join(root, 'memory') };
   await Promise.all(Object.values(directories).map(dir => mkdir(dir)));
@@ -271,9 +271,9 @@ test('order-only PATCH preserves the latest permissions and projections through 
   await initialize();
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  async function settings(body, status = 200, token = adminToken) {
+  async function settings(body, status = 200, token = adminToken, type = 'application/json') {
     const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/settings`, {
-      method: body ? 'PATCH' : 'GET', headers: { 'content-type': 'application/json',
+      method: body ? 'PATCH' : 'GET', headers: { 'content-type': type,
         ...(token && { authorization: 'Bearer ' + token }) }, body: JSON.stringify(body),
     });
     const result = await response.json();
@@ -326,9 +326,20 @@ test('order-only PATCH preserves the latest permissions and projections through 
   const reopened = openAssignments(path, {});
   assert.deepEqual(reopened.order(), []);
   assert.deepEqual(reopened.current([]), latest);
+  const edited = { ...latest, chat: selection('alpha:one'), ambient: empty };
+  await settings({ assignments: edited }, 415, adminToken, 'application/jsonp');
+  const changed = await settings({ assignments: edited, assignmentRevision: saved.assignmentRevision },
+    200, adminToken, 'Application/JSON ; charset=UTF-8');
+  assert.deepEqual(changed.assignments, edited);
+  assert.deepEqual(await projection('memory'), memory);
+  assert.deepEqual(openAssignments(path, {}).current([]), edited);
+  await settings({ assignments: latest, assignmentRevision: saved.assignmentRevision }, 409);
+  const revoked = await settings({ assignments: { ...edited, memory: empty } });
+  assert.deepEqual(await projection('memory'), { revision: '', url: '', model: '', apiKey: '' });
+  await settings({ assignments: edited }, 400);
   failing.clear();
   providers.invalidate();
-  const recovered = await settings({ assignments: stale.assignments, assignmentRevision: saved.assignmentRevision });
+  const recovered = await settings({ assignments: stale.assignments, assignmentRevision: revoked.assignmentRevision });
   assert.deepEqual(recovered.assignments, stale.assignments);
   assert.deepEqual(recovered.searchProviders.order, []);
 });
@@ -511,6 +522,15 @@ test('Memory never reuses a stale subscription or mixes credentials when namesak
   assert.notEqual(changed.revision, initial.revision);
   assert.equal(changed.reasoningEffort, 'low');
   const unavailable = new Set([subscription.provider]);
+  const offline = [other];
+  const edited = { ...assignments.current(offline), ambient: selection(other.id) };
+  assignments.update(offline, edited);
+  assignments.update(offline, { chat: edited.chat, ambient: empty });
+  assert.deepEqual(assignments.current(offline).memory, { ...memory, reasoningEffort: 'low' });
+  for (const invalid of [memory, { ...memory, reasoningEffort: 'high' },
+    { ...edited.memory, models: [...memory.models, 'unknown'] }]) {
+    assert.throws(() => assignments.update(offline, { ...edited, memory: invalid }), /Memory/);
+  }
   await publish([other], { unavailable, codex: { credential: { ...credential, access: 'rotated' } } });
   const retained = await read();
   assert.equal(retained.credential.access, 'rotated');
@@ -523,6 +543,8 @@ test('Memory never reuses a stale subscription or mixes credentials when namesak
   }
   await publish([other], { codex });
   assert.deepEqual(await read(), cleared);
+  assignments.update(offline, { ...edited, memory: { ...memory, defaultModel: other.id } });
+  assert.throws(() => assignments.update(offline, edited), /Memory/);
   select(selection(other.id));
   await publish(catalog, { codex });
   const api = await read();

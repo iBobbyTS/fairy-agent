@@ -122,16 +122,19 @@ export function openAssignments(path, initial) {
     const next = parseAssignments(input, previous.memory);
     if (!next) throw new HttpError(400, 'Choose a default for each app that has models.');
     const nextOrder = searchProviders === undefined ? order : searchOrder(searchProviders?.order);
-    const memory = new Map(catalog.filter(supportsMemory).map(entry => [entry.id, entry]));
-    if (next.memory.models.some(id => !memory.has(id))) {
-      throw new HttpError(400, 'Choose an available model for Memory.');
-    }
+    const available = new Map(catalog.map(entry => [entry.id, entry]));
     const { defaultModel, reasoningEffort } = next.memory;
-    if (reasoningEffort && !memory.get(defaultModel)?.efforts?.some(({ id }) => id === reasoningEffort)) {
-      throw new HttpError(400, 'Choose a supported reasoning effort for Memory.');
+    const sameDefault = defaultModel === previous.memory.defaultModel && reasoningEffort === previous.memory.reasoningEffort;
+    for (const id of next.memory.models) {
+      const entry = available.get(id);
+      // A missing selection may stay, but cannot become the default or change effort while offline.
+      if (!entry && previous.memory.models.includes(id) && (id !== defaultModel || sameDefault)) continue;
+      if (!entry || !supportsMemory(entry)) throw new HttpError(400, 'Choose an available model for Memory.');
+      if (id === defaultModel && reasoningEffort && !entry.efforts?.some(effort => effort.id === reasoningEffort)) {
+        throw new HttpError(400, 'Choose a supported reasoning effort for Memory.');
+      }
     }
-    const available = new Set(catalog.map(entry => entry.id));
-    for (const surface of surfaces) {
+    for (const surface of ['chat', 'ambient']) {
       if (next[surface].models.some(id => !available.has(id) && !previous[surface].models.includes(id))) {
         throw new HttpError(400, 'Select models from the configured providers.');
       }

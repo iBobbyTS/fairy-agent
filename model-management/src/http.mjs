@@ -23,7 +23,7 @@ function configuredAuth(token, name) {
 }
 
 async function readBody(req) {
-  if (req.headers['content-type']?.split(';')[0] !== 'application/json') {
+  if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
     throw new HttpError(415, 'Use application/json.');
   }
   const chunks = [];
