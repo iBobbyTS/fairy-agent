@@ -44,6 +44,13 @@ test('both reference shapes render back to their own branch', () => {
   assert.equal(referenceHref({ threadId }), '#chat/' + threadId);
 });
 
+test('hashes in ordinary text and Markdown headings do not start a chat reference', () => {
+  for (const text of ['请介绍 C#', 'F# 语言', 'https://example.org/p#title', 'issue#123', '## 标题', '# 标题']) {
+    assert.equal(referenceQuery(text, text.length), undefined, text);
+  }
+  assert.deepEqual(referenceQuery('C#\n#weekly review', 17), { start: 3, end: 17, query: 'weekly review' });
+});
+
 test('the reference trigger reads the token being typed', () => {
   assert.deepEqual(referenceQuery('compare #indigo', 15), { start: 8, end: 15, query: 'indigo' });
   assert.equal(referenceQuery('compare indigo', 14), undefined);

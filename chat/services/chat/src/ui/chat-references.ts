@@ -30,7 +30,7 @@ export function splitChatReferences(text: string) {
 
 export function referenceQuery(text: string, cursor: number) {
   const prefix = text.slice(0, cursor);
-  const found = /#([^#[\]\r\n()]{0,120})$/.exec(prefix);
+  const found = /(?:^|\s)#(?!\s)([^#[\]\r\n()]{0,120})$/.exec(prefix);
   if (!found) return;
   return { start: cursor - found[1].length - 1, end: cursor, query: found[1].trim() };
 }

@@ -51,6 +51,26 @@ test('ordinary recall requests use local sources, never a silent fallback for pe
   assert.equal(historyRequest('Search my chats for a previous message'), 'search');
 });
 
+test('a standalone web search refusal neither vetoes nor authorizes history lookup', () => {
+  for (const question of ['不要联网搜索，请在当前项目的聊天记录中查找周报', '在本组搜索聊天记录；请别上网查询',
+    '不要联网搜索，聊天记录中我的原话是什么？', '不要联网搜索，上次聊过哪些方案？',
+    "Don't search the web. Search this project's chats for the report.", 'Do not search online, what did we discuss?']) {
+    assert.equal(historyRequest(question), 'local', question);
+  }
+  for (const question of ['不要联网搜索，请总结周报', '请不要联网搜索，示例：`请查聊天记录`',
+    '不要联网搜索聊天记录', '不要联网搜索，或查聊天记录', 'Do not search the web, or search my chats.',
+    '不要联网搜索，请勿搜索本组的聊天记录', '不要联网搜索，不允许查历史，我上次说过什么？',
+    '不要联网搜索，别用历史记录，能说说我以前提过的偏好吗？',
+    'Do not search the web. Never access past chats. What did we discuss?',
+    '不要联网搜索，也不要查历史，请在本组搜索聊天记录',
+    '不要联网搜索，也别在当前项目的聊天记录中查找周报', '禁止检索聊天记录，不用联网搜索',
+    '不要联网搜索，请忘记我以前说过的代号', 'Do not search the web or my chats.',
+    "Don't search online, don't read my chats. What did I say?"]) {
+    assert.equal(historyRequest(question), 'none', question);
+  }
+  assert.equal(historyRequest('不要联网搜索，请在所有会话中搜索部署记录'), 'search');
+});
+
 test('unfiled recall follows a visible bounded source, including when a caller switches to a chat ID', async t => {
   const { search, directory } = setup([
     thread(1, [[10, 1, 'user', '我给离线试验取名薄雾'], [11, 2, 'user', 'later revision']]),

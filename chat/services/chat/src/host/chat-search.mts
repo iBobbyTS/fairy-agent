@@ -70,9 +70,19 @@ export const READ_CHAT_EXCERPT_TOOL = 'read_chat_excerpt';
 // Only interpret the current submission, never model-generated terms, attachments or results.
 // Personalization and a missing saved fact do not imply consent to reopen raw chats.
 export function historyRequest(question: string) {
-  const text = question.normalize('NFKC').replace(/```[\s\S]*?(?:```|$)|`[^`]*`|^>.*$|“[^”]*”|"[^"\n]*"/gm, ' ');
-  const denied = /(?:请|帮我|把|给我|要|务必|先|^)(?:遗忘|忘掉|忘记|静音)|(?:不要|禁止|别|无需|不用).{0,10}(?:查|找|搜|回顾|读取|翻)/;
-  if (denied.test(text) || /\b(?:forget|mute|(?:do not|don't|never) (?:search|read|look|check|find|use))\b/i.test(text)) return 'none';
+  const submission = question.normalize('NFKC').replace(/```[\s\S]*?(?:```|$)|`[^`]*`|^>.*$|“[^”]*”|"[^"\n]*"/gm, ' ');
+  // A standalone web restriction is neither consent to search chats nor a veto on local recall.
+  // Keep mixed prohibitions (e.g. “do not search the web or my chats”) intact.
+  const webOnly = /^(?:请)?(?:不要|禁止|别|无需|不用|勿|不许|不允许)(?:联网|上网)(?:搜(?:索)?|查(?:询|找)?|检索)?$/;
+  const webOnlyEn = /^(?:please )?(?:do not|don['’]t|never) (?:search (?:online|(?:the )?(?:web|internet))|use (?:the )?(?:web|internet))$/i;
+  const text = submission.replace(/[^,;.!?。\n]+/g, (clause, start) => {
+    if (!webOnly.test(clause.trim()) && !webOnlyEn.test(clause.trim())) return clause;
+    return /^,\s*(?:或|和|以及|and\b|or\b|nor\b)/i.test(submission.slice(start + clause.length)) ? clause : '\n';
+  });
+  const forget = /(?:请|帮我|把|给我|要|务必|先|^|[,;.!?。\n]\s*)(?:遗忘|忘掉|忘记|静音)/;
+  const denied = /(?:不要|禁止|别|无需|不用|勿|不许|不允许).{0,10}(?:查|找|搜|回顾|读取|翻|检索|聊天记录|对话记录|历史(?:记录|消息))/;
+  const deniedEn = /\b(?:forget|mute|(?:do not|don['’]t|never) (?:search|read|review|look|check|find|use|access))\b/i;
+  if (forget.test(text) || denied.test(text) || deniedEn.test(text)) return 'none';
   const search = /(?:查|搜|找|翻阅|检索|查看|回顾|读取|跨|全部|所有).{0,12}(?:聊天|对话|会话|消息记录)/;
   if (search.test(text) || /\b(?:search|find|read|review|all|across)\b.{0,32}\b(?:chats?|conversations?|chat history)\b/i.test(text)) {
     return /本项目|这个项目|当前项目|本组|当前组|未归类|\b(?:this|current) (?:project|group)\b/i.test(text) ? 'local' : 'search';
