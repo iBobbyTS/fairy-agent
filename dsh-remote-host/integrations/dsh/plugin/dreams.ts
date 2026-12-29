@@ -22,7 +22,7 @@ interface DreamContext {
   on(name: 'agent/pre-step', listener: (payload: { agent: { session: DreamSession } }, next: () => Promise<unknown>) => Promise<unknown>,
     options: { prepend: true }): void;
   systemPrompt: {
-    section(section: { name: string; order: number; text: string; replacement: string }): void;
+    section(section: { name: string; order: number; text: string | ((context: { session?: Session }) => string); replacement?: string }): void;
     variable(name: string, get: () => string): void;
   };
   effect(setup: () => () => Promise<void>, label: string): void;
@@ -292,7 +292,10 @@ export function installDreams(ctx: DreamContext, dir: string, env = process.env)
   // Section providers are synchronous. Resolve ONLY this registered variable
   // asynchronously for this assembly. DSH owns admission and compaction rebuilds.
   ctx.systemPrompt.variable(variable, () => '');
-  ctx.systemPrompt.section({ name: section, order: 900, text: `{{${variable}}}`,
+  ctx.systemPrompt.section({ name: 'fairy:code-dream-policy', order: 90,
+    text: ({ session }) => topLevel(session) ? policy : '' });
+  // Keep the per-project material after the fixed Host and tool sections.
+  ctx.systemPrompt.section({ name: section, order: 10300, text: `{{${variable}}}`,
     replacement: '先前的 Code Dream（包括摘要中的版本）已失效。' });
   ctx.on('system-prompt/assemble', async (_, { session, signal }, next) => {
     const result = await next();
@@ -306,8 +309,8 @@ export function installDreams(ctx: DreamContext, dir: string, env = process.env)
     const item = Array.isArray(dreams) && dreams.find(d => d?.id === id && Number.isSafeInteger(d.version) && d.version > 0 && typeof d.text === 'string' && d.text.trim());
     const text = item && !item.text.includes(config.token) ? item.text : undefined;
     const value = text
-      ? `${policy}\n${id} v${item.version} (JSON): ${JSON.stringify(text)}`
-      : policy + ' 当前无可用项目记忆。';
+      ? `${id} v${item.version} (JSON): ${JSON.stringify(text)}`
+      : '当前无可用项目记忆。';
     selected.set(session, { value, text });
     return { ...result, variables: { ...result.variables, [variable]: value } };
   });

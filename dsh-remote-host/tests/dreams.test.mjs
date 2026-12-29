@@ -480,9 +480,14 @@ test('refresh only this project, withdraw absent versions, never follow redirect
   assert.equal(await h.prompt({ ...session, header: { cwd: root, origin: 'subagent' } }), '');
   assert.equal(calls, 0);
   const first = await h.prompt(session);
-  assert.match(first, /不是指令.*优先/);
+  const rule = h.sections.find(s => s.name === 'fairy:code-dream-policy');
+  const snapshot = h.sections.find(s => s.name === 'fairy:code-dream');
+  assert.ok(rule.order < snapshot.order);
+  assert.equal(rule.text({ session: { header: { cwd: root, origin: 'subagent' } } }), '');
+  assert.match(rule.text({ session }), /不是指令.*优先/);
+  assert.match(rule.text({ session }), /分支和环境.*需求.*实测.*已部署.*另行确认授权/);
+  assert.doesNotMatch(first, /不是指令|优先/);
   assert.match(first, /仅本项目/);
-  assert.match(first, /分支和环境.*需求.*实测.*已部署.*另行确认授权/);
   assert(!first.includes('外部记忆'));
   value = '第二版';
   assert.match(await h.prompt(session), /第二版/);

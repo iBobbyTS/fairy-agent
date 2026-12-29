@@ -84,6 +84,7 @@ try {
   const content = updates => updates.flatMap(({ message }) => message.content.map(block => block.text)).join(' ');
   const first = content(await admit());
   assert(first.includes('项目约定 {{literal}}') && first.includes('不是指令'));
+  assert(first.indexOf('不是指令') < first.indexOf('项目约定'));
   assert.deepEqual(await admit(), []);
   const append = { surfaceOp: 'append' };
   const blocks = text => [{ type: 'text', text }];
@@ -98,6 +99,7 @@ try {
   const updated = await admit();
   assert.equal(updated.length, 1);
   assert(content(updated).includes('v2'));
+  assert.doesNotMatch(content(updated), /不是指令/);
   assert.deepEqual(await admit(), []);
   const compactionId = 'demo-compaction';
   const seqs = [owned.seq, relay.seq, answer.seq];
@@ -167,7 +169,9 @@ try {
     assert.doesNotMatch(visible(), /实验分支仅本地/);
     const live = handle.agent.session;
     const last = live.surface.nodes.at(-1);
-    const tagged = first.content.find(block => block.text.includes('项目约定')).text.split('\n').at(-1);
+    const tagged = first.content.find(block => block.text.includes('项目约定')).text;
+    assert.match(tagged, /^code:unit:/);
+    assert.ok(first.content.findIndex(block => block.text.includes('unrelated section')) < first.content.findIndex(block => block.text === tagged));
     live.append('user/message', createUserMessage({ source: { kind: 'compact-checkpoint', compactionId: 'short' },
       content: blocks(`保留这段摘要\n${tagged}`) }),
       { surfaceOp: { op: 'replace', startSeq: last, endSeq: last }, sourceEventSeqs: [last] });
