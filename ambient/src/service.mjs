@@ -548,6 +548,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
 
   async function runWork(run, control, prepared, interactive) {
     const artifacts = new Map();
+    const unconfirmedEdits = new Set();
     const phase = run.phase ?? run.kind;
     const child = phase === 'subagent';
     const returning = phase === 'subagent_result';
@@ -744,14 +745,37 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
           });
           return { delivered: true };
         },
-        async artifactAction(action, fields, signal) {
+        async artifactAction(action, fields, signal, callId) {
           if (child && !['search', 'read'].includes(action)) throw new HttpError(403, 'Subagents are read-only.');
-          const value = await peers.chat('/internal/v1/artifacts', { ...fields, action,
-          }, signal, artifactTimeout);
+          if (action === 'edit') {
+            if (typeof callId !== 'string' || !callId.trim()) throw new HttpError(400, 'Missing edit call ID.');
+            const unknown = () => new HttpError(502,
+              'Edit outcome unknown. Read the latest document with artifact_read and compare it before editing again.');
+            if (unconfirmedEdits.has(fields.id)) throw unknown();
+            const request = { ...fields, action, editSessionId: run.id, operationId: hash('artifact_edit', run.id, callId) };
+            let value;
+            try {
+              value = await peers.chat('/internal/v1/artifacts', request, signal, artifactTimeout);
+            } catch (error) {
+              if (error instanceof HttpError && error.status < 500 && error.status !== 408) throw error;
+              unconfirmedEdits.add(fields.id);
+              signal?.throwIfAborted();
+              throw unknown();
+            }
+            if (value?.kind !== 'document' || value.id !== fields.id || !value.revisionId || !value.versionId || typeof value.changed !== 'boolean') {
+              unconfirmedEdits.add(fields.id);
+              throw unknown();
+            }
+            if (value.changed && !value.replayed) {
+              const { id, kind, title, revisionId } = value;
+              add({ id, kind, title, revisionId });
+            }
+            return value;
+          }
+          const value = await peers.chat('/internal/v1/artifacts', { ...fields, action }, signal, artifactTimeout);
           if (action === 'search') confirmSearchType(fields?.search_type, value);
-          if (action === 'edit' && value?.kind === 'document' && typeof value.id === 'string') {
-            const { id, kind, title, revisionId } = value;
-            add({ id, kind, title, revisionId });
+          if (action === 'read' && !fields.list_revisions && fields.revisionId === undefined && value?.kind === 'document' && value.revisionId) {
+            unconfirmedEdits.delete(value.id);
           } else if (action === 'open') {
             const card = openCard(value);
             if (card) add(card);

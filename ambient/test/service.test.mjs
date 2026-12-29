@@ -106,30 +106,95 @@ test('standing instructions are scoped to one Assistant and can be edited or cle
 
 test('Ambient searches the shared catalog and shows the card of a document it edited', async t => {
   const calls = [];
-  const delivered = { id: 'document-1', kind: 'document', title: 'Report', revisionId: 'revision-1' };
+  const delivered = { id: 'document-1', kind: 'document', title: 'Report', revisionId: 'revision-3' };
+  const first = { ...delivered, revisionId: 'revision-2', versionId: 'group-1', changed: true };
+  const receipts = [first, { ...first, ...delivered }, { ...first, replayed: true }];
+  const edit = { id: 'document-1', old_string: 'the source', new_string: 'the sources', baseRevisionId: 'revision-1' };
+  let runId;
   const fixtureRun = fixture({
     async run(turn) {
       const result = await turn.artifactAction('search', { query: 'project file', content: true }, turn.signal);
       assert.deepEqual(result.items, [{ title: 'project file.pdf', kind: 'file' }]);
-      await turn.artifactAction('edit', { id: 'document-1', old_string: 'the source', new_string: 'the sources', baseRevisionId: 'revision-1' }, turn.signal);
+      runId = turn.run.id;
+      await turn.artifactAction('edit', { ...edit, editSessionId: 'fake', operationId: 'fake' }, turn.signal, 'first');
+      await turn.artifactAction('edit', { id: edit.id, text: 'revised', baseRevisionId: 'revision-2' }, turn.signal, 'second');
+      await turn.artifactAction('edit', edit, turn.signal, 'first');
       return 'Report is ready.';
     },
   }, [], {
     async chat(path, request) {
       if (path === '/internal/v1/personalization') return;
       calls.push([path, request]);
-      return request.action === 'search' ? { items: [{ title: 'project file.pdf', kind: 'file' }] } : delivered;
+      return request.action === 'search' ? { items: [{ title: 'project file.pdf', kind: 'file' }] } : receipts.shift();
     },
   });
   t.after(() => fixtureRun.close());
   const assistant = fixtureRun.service.createAssistant({ name: 'Work' });
   fixtureRun.service.enqueueUser(assistant.id, { text: 'Write a report' });
   await setImmediate();
-  assert.deepEqual(calls, [
-    ['/internal/v1/artifacts', { action: 'search', query: 'project file', content: true }],
-    ['/internal/v1/artifacts', { action: 'edit', id: 'document-1', old_string: 'the source', new_string: 'the sources', baseRevisionId: 'revision-1' }],
-  ]);
+  const [search, initial, next, replay] = calls;
+  assert.deepEqual(search, ['/internal/v1/artifacts', { action: 'search', query: 'project file', content: true }]);
+  assert.ok(runId);
+  assert.match(initial[1].operationId, /^[a-f0-9]{64}$/);
+  assert.deepEqual(initial, ['/internal/v1/artifacts', { ...edit, action: 'edit', editSessionId: runId, operationId: initial[1].operationId }]);
+  assert.equal(next[1].editSessionId, runId);
+  assert.notEqual(next[1].operationId, initial[1].operationId);
+  assert.deepEqual(replay, initial);
   assert.deepEqual(fixtureRun.service.messages(assistant.id).flatMap(message => message.artifacts ?? []), [delivered]);
+});
+
+test('separate runs using the same edit call ID never share identities or announce old saves', async t => {
+  const requests = [];
+  const f = fixture({ async run(turn) {
+    await turn.artifactAction('edit', { id: 'doc', text: 'same', baseRevisionId: 'base' }, turn.signal, 'call-1');
+    return 'No new save.';
+  } }, [], { async chat(path, request) {
+    if (path === '/internal/v1/personalization') return;
+    requests.push(request);
+    return { id: 'doc', kind: 'document', title: 'Report', revisionId: 'existing', versionId: 'group',
+      ...(requests.length === 1 ? { changed: false } : { changed: true, replayed: true }) };
+  } });
+  t.after(() => f.close());
+  const owner = f.service.createAssistant({ name: 'Work' });
+  f.service.enqueueUser(owner.id, { text: 'Revise' });
+  await setImmediate();
+  f.service.enqueueUser(owner.id, { text: 'Revise again' });
+  await setImmediate();
+  assert.equal(requests.length, 2);
+  assert.notEqual(requests[0].editSessionId, requests[1].editSessionId);
+  assert.notEqual(requests[0].operationId, requests[1].operationId);
+  assert.equal(f.service.messages(owner.id).some(message => message.artifacts), false);
+});
+
+test('an uncertain edit needs a fresh read before another write and never posts an unconfirmed card', async t => {
+  const calls = [];
+  const fields = { id: 'doc', text: 'new', baseRevisionId: 'old' };
+  const doc = { id: 'doc', kind: 'document', title: 'Report', revisionId: 'latest', versionId: 'group' };
+  const errors = [];
+  const f = fixture({ async run(turn) {
+    const edit = callId => turn.artifactAction('edit', fields, turn.signal, callId).catch(error => errors.push(error.message));
+    await edit();
+    await edit('timeout');
+    await turn.artifactAction('read', { id: fields.id, revisionId: 'old' }, turn.signal);
+    await edit('blind');
+    await turn.artifactAction('read', { id: fields.id }, turn.signal);
+    await edit('incomplete');
+    return 'Could not confirm the edit.';
+  } }, [], { async chat(path, request) {
+    if (path === '/internal/v1/personalization') return;
+    calls.push(request.action);
+    if (calls.length === 1) throw new Error('timeout');
+    return doc;
+  } });
+  t.after(() => f.close());
+  const owner = f.service.createAssistant({ name: 'Work' });
+  f.service.enqueueUser(owner.id, { text: 'Revise' });
+  await setImmediate();
+  assert.deepEqual(calls, ['edit', 'read', 'read', 'edit']);
+  assert.equal(errors.length, 4);
+  assert.match(errors[0], /call ID/);
+  for (const message of errors.slice(1)) assert.match(message, /unknown.*artifact_read/);
+  assert.equal(f.service.messages(owner.id).some(message => message.artifacts), false);
 });
 
 test('old mail is skipped; ask goes to the main Assistant, which may ask or stay silent', async t => {
@@ -1952,7 +2017,7 @@ test('search_ambient_message, list_code_computers and artifact_edit pass their a
   testModel(t);
   const calls = [];
   const clean = fields => Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
-  const saved = { id: 'doc-1', kind: 'document', title: 'Plan', revisionId: 'revision-2' };
+  const saved = { id: 'doc-1', kind: 'document', title: 'Plan', revisionId: 'revision-2', versionId: 'group-1', changed: true };
   const harness = artifactDriver(async () => {
     const { registered, available, agent } = harness;
     const byName = name => registered.find(item => item.name === name);
@@ -1965,21 +2030,27 @@ test('search_ambient_message, list_code_computers and artifact_edit pass their a
     const edit = byName('artifact_edit');
     assert.deepEqual(Object.keys(edit.parameters.properties), ['id', 'old_string', 'new_string', 'replace_all', 'text', 'title', 'base_revision_id']);
     assert.equal(registered.some(item => ['artifact_create_document', 'artifact_edit_document', 'ambient', 'code_targets', 'notify_user'].includes(item.name)), false);
-    assert.equal(await edit.execute({ id: 'doc-1', old_string: 'draft', new_string: 'final', base_revision_id: 'revision-1' }, { agent }), JSON.stringify(saved));
-    assert.equal(await edit.execute({ id: 'doc-1', text: '# Plan', title: 'Plan v2', base_revision_id: 'revision-2' }, { agent }), JSON.stringify(saved));
+    await assert.rejects(() => edit.execute({ id: 'doc-1', base_revision_id: 'revision-1', text: 'x', operationId: 'fake' }, { agent }), /unexpected property/);
+    assert.equal(await edit.execute({ id: 'doc-1', old_string: 'draft', new_string: 'final', base_revision_id: 'revision-1' }, { agent, callId: 'replace' }), JSON.stringify(saved));
+    const large = JSON.parse(await edit.execute({ id: 'doc-1', text: '# Plan', title: 'Plan v2', base_revision_id: 'revision-2' }, { agent, callId: 'rewrite' }));
+    assert.deepEqual(large, { ...saved, note: large.note });
+    assert.match(large.note, /artifact_read/);
   });
   t.after(() => harness.driver.close());
   await harness.driver.run({ assistant: { id: 'assistant-1', name: 'Work' }, run: { id: 'run-1', kind: 'message' }, instruction: 'Edit the plan',
     availableSources: [], signal: new AbortController().signal,
     searchAmbientMessages(args) { calls.push(['search', args]); return { hits: [], truncated: false }; },
     codeTargets(key) { calls.push(['code', key]); return { devices: ['mac1'] }; },
-    async artifactAction(action, fields) { calls.push([action, clean(fields)]); return saved; },
+    async artifactAction(action, fields, signal, callId) {
+      calls.push([action, clean(fields), callId]);
+      return fields.text ? { ...saved, markdown: 'x'.repeat(120_000) } : saved;
+    },
   });
   assert.deepEqual(calls, [
     ['search', { query: 'budget', assistant_id: 'a1' }],
     ['code', 'mac1'],
-    ['edit', { id: 'doc-1', old_string: 'draft', new_string: 'final', baseRevisionId: 'revision-1' }],
-    ['edit', { id: 'doc-1', text: '# Plan', title: 'Plan v2', baseRevisionId: 'revision-2' }],
+    ['edit', { id: 'doc-1', old_string: 'draft', new_string: 'final', baseRevisionId: 'revision-1' }, 'replace'],
+    ['edit', { id: 'doc-1', text: '# Plan', title: 'Plan v2', baseRevisionId: 'revision-2' }, 'rewrite'],
   ]);
   // A turn without the search keeps the tool out of the model's reach.
   const bare = artifactDriver(async () => {
@@ -2153,6 +2224,38 @@ test('semantic search rejects legacy or mismatched search_type results while exa
   assert.equal(paths.filter(path => path === '/internal/v1/artifacts').length, 6);
 });
 
+test('artifact_read lists document groups, expands a version and pins an intermediate save', async t => {
+  testModel(t);
+  const calls = [];
+  const group = { id: 'last', versionId: 'group', title: 'Report', startedAt: 10, createdAt: 20, createdBy: 'ambient', saveCount: 2 };
+  const history = { resource_id: 'doc', current_revision_id: 'latest', revisions: [group], nextOffset: null };
+  const saves = { ...history, revisions: [{ ...group, saveCount: 1 }, { ...group, id: 'first', createdAt: 10, saveCount: 1 }] };
+  const doc = { id: 'doc', kind: 'document', revisionId: 'first', versionId: 'group', markdown: 'First draft' };
+  const harness = artifactDriver(async () => {
+    const read = harness.registered.find(item => item.name === 'artifact_read');
+    const get = async args => JSON.parse((await read.execute({ id: 'doc', ...args }, { agent: harness.agent })).text);
+    const listed = await get({ list_revisions: true });
+    assert.deepEqual(listed, history);
+    const expanded = await get({ list_revisions: true, version_id: listed.revisions[0].versionId, offset: 0 });
+    assert.deepEqual(expanded, saves);
+    assert.deepEqual(await get({ revision_id: expanded.revisions[1].id }), doc);
+  });
+  t.after(() => harness.driver.close());
+  await harness.driver.run({ assistant: { id: 'assistant-1', name: 'Work' }, run: { id: 'run-1', kind: 'message' }, instruction: 'Read history',
+    availableSources: [], signal: new AbortController().signal,
+    async artifactAction(action, fields) {
+      assert.equal(action, 'read');
+      calls.push(JSON.parse(JSON.stringify(fields)));
+      return fields.list_revisions ? fields.version_id ? saves : history : doc;
+    },
+  });
+  assert.deepEqual(calls, [
+    { id: 'doc', list_revisions: true, imageModel: false },
+    { id: 'doc', list_revisions: true, version_id: 'group', offset: 0, imageModel: false },
+    { id: 'doc', revisionId: 'first', imageModel: false },
+  ]);
+});
+
 test('artifact_read passes located reads with imageModel and saves inline PNG locally', async t => {
   testModel(t);
   const calls = [];
@@ -2163,7 +2266,7 @@ test('artifact_read passes located reads with imageModel and saves inline PNG lo
   const clean = fields => Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
   const seeing = artifactDriver(async () => {
     const read = seeing.registered.find(item => item.name === 'artifact_read');
-    assert.deepEqual(Object.keys(read.parameters.properties), ['id', 'revision_id', 'list_revisions', 'offset', 'page', 'sheet', 'range', 'image', 'bbox', 'ocr', 'at_seconds', 'transcribe']);
+    assert.deepEqual(Object.keys(read.parameters.properties), ['id', 'revision_id', 'list_revisions', 'version_id', 'offset', 'page', 'sheet', 'range', 'image', 'bbox', 'ocr', 'at_seconds', 'transcribe']);
     assert.match(read.parameters.properties.at_seconds.description, /seconds/);
     assert.match(read.parameters.properties.ocr.description, /Chinese and English/);
     assert.match(read.description, /64 MiB/);
