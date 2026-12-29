@@ -82,6 +82,14 @@ Model Management 是 Fairy 全系统唯一的模型与搜索凭据持有者、�
 
 Chat 与 Ambient 在每个新轮次和每个模型步前，按全局顺序选择首个可用的 Search Provider；首选请求失败时在同一轮切到下一选项并冷却一小时，到期后下一步直接换回。Codex 登录有效时，`imagegen` 对所有 Chat 与 Ambient 模型开放并作为会话附件交付，不写工作区；`audio_understanding` 与 `video_understanding` 不开放。Chat、Ambient 与 Model Management 固定使用 DSH `0.3.0-rc.2`（Cordis ~4.2.0），运行时要求 Node `^24.22.3 || >=26.13.1`。Chat 与 Ambient 通过 `AgentToolRegistry` 按轮次设置受限工具并在步骤或轮次结束时清空（`0.3.0-rc.2` 不再按旧式 `tools.register({when})` 过滤）；`web-deepseek-api` 使用 `searchApiKeyEnv` 与 `fetchApiKeyEnv` 读取搜索凭据，`apiKeyEnv` 会被忽略。Codex 模型、Codex Search 与 `imagegen` 由 `dsh-codex` fork 提供，其中 `credentialRefresh: external`、`searchPolicy: external` 与 `imagegenOutput: attachment` 为 opt-in，默认行为保持不变；fork 导出 `refreshOpenAICodexCredential()` 与 `refresh --json` 供所有者刷新，并用 `searchEnabled()`、`searchReady()` 暴露当前搜索偏好与就绪状态。
 
+### Agent 运行时选择
+
+当前保留固定版本的 DSH，不把 Desktop 的升级节奏绑定到服务端。Fairy 已拥有任务调度、项目归属、授权决策、检索和记忆，但替换 DSH 不只是更换推理 SDK。Chat 的分叉依赖会话日志边界和继承事件，记忆撤回与压缩依赖可见事件面；Ambient 的常驻会话按轮次装载授权工具。设备的工作区、委派和通知还依赖 Desktop 的服务。为消除插件接口变动而同时替换它们，会把一次适配变成历史数据、权限和副作用重放问题。
+
+Memory 直接消费模型投影，不需要 Agent 循环。模型接口或设备插件需单独升级时，以各自版本上的实际调用和隔离会话验证为准。如果固定版本阻塞必要功能或不能满足安全要求，再评估切换。替代实现的关键对照是历史会话恢复与精确分叉、工具权限按轮撤回、压缩后不复活已移除内容、恢复时不重放外部写入。
+
+提示词优先稳定不随任务改变的规则，随后是模型、助手、授权和任务相关内容。Chat 的日期、资料可用状态与自动记忆属于运行时快照。Ambient 的普通任务只在输入中出现；处理 Connector 事件或子任务结果时，可信任务单独放在系统段，外部内容只作证据。Code 在固定规则及工具说明之后单独注入本项目笔记。缓存复用不得以保留失效材料为代价，实际命中量以供应商回执为准。
+
 ## 3. 组件依赖与客户端边界
 
 ### 3.1 共享源码
