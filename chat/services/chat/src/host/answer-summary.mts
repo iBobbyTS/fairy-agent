@@ -1,10 +1,11 @@
+import { addAbortListener } from 'node:events';
 import type { Context } from '@deepseek-ai/cordis';
 import { BlockAssembler, createUserMessage, isAgentLoopRequest, type AssistantMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionId } from '@deepseek-ai/dsh-session';
 import { z } from 'zod';
 import type { DreamClient, DreamEvent } from './dream-client.mjs';
 import type { DreamJournal } from './dream-journal.mjs';
-import { answerSummaryLimit as limit, isAnswerSummary, safeProse } from './memory-turn.mjs';
+import { answerSummaryLimit as limit, isAnswerSummary, isSafeAnswer } from './memory-turn.mjs';
 
 export { isAnswerSummary };
 
@@ -44,6 +45,18 @@ async function localSummary(ctx: Context, { provider, model }: Route, answer: st
 
 export const answerSummarySchema = z.strictObject({ summary: z.string().refine(isAnswerSummary) });
 
+// Race even uncooperative adapters. Each attempt gets its own deadline; the parent
+// signal only represents invalidation, never a reason to retry or use the original.
+async function attempt(parent: AbortSignal, generate: (signal: AbortSignal) => Promise<string | undefined>) {
+  const signal = AbortSignal.any([parent, AbortSignal.timeout(90_000)]);
+  const stopped = Promise.withResolvers<undefined>();
+  using abort = addAbortListener(signal, () => stopped.resolve(undefined));
+  try {
+    const text = await Promise.race([generate(signal), stopped.promise]);
+    if (!signal.aborted && isAnswerSummary(text)) return text;
+  } catch { /* Transport, incomplete stream or invalid model output. */ }
+}
+
 export function answerSummaries(ctx: Context, journal: Pick<DreamJournal, 'canSummarize' | 'summary'>,
   memory?: Pick<DreamClient, 'summary'>,
   onSummary?: (sessionId: SessionId, answer: string, summary: string) => void) {
@@ -79,23 +92,27 @@ export function answerSummaries(ctx: Context, journal: Pick<DreamJournal, 'canSu
         if (!memory && (scheduled || !request || request.provider !== final.source.provider || request.model !== final.source.model)) {
           return finish?.();
         }
-        const signal = AbortSignal.any([generation.signal, AbortSignal.timeout(90_000)]);
+        const signal = generation.signal;
         if (signal.aborted) return finish?.();
+        const eligible = () => !signal.aborted && journal.canSummarize(input, scheduled);
         const run = async () => {
-          if (signal.aborted || !journal.canSummarize(input, scheduled)) return;
           const answer = input.assistant;
-          if (!answer || !answer.isWellFormed() || answer.includes('\0') || safeProse(answer) !== answer) return;
-          let result: string | undefined = answer;
-          if (answer.length > limit) {
-            // The Memory input limit is in Unicode code points, unlike the output limit.
-            if (memory && (answer.length > 2 * memoryLimit || Array.from(answer).length > memoryLimit)) return;
-            result = memory ? await memory.summary(answer, signal) : await localSummary(ctx, request!, answer, signal);
+          if (!eligible() || !isSafeAnswer(answer)) return;
+          // Never send a partial answer or switch providers for over-limit Memory input.
+          const oversized = memory && (answer.length > 2 * memoryLimit || Array.from(answer).length > memoryLimit);
+          let result = answer;
+          if (answer.length > limit && !oversized) {
+            const generate = (signal: AbortSignal) => memory
+              ? memory.summary(answer, signal) : localSummary(ctx, request!, answer, signal);
+            for (let i = 0; i < 2; i++) {
+              const summary = await attempt(signal, generate);
+              if (!eligible()) return;
+              if (summary) { result = summary; break; }
+            }
           }
-          if (!signal.aborted && result && isAnswerSummary(result) && journal.canSummarize(input, scheduled)) {
-            if (!scheduled) journal.summary(input, result);
-            onSummary?.(id, answer, result);
-            return result;
-          }
+          if (!scheduled) journal.summary(input, result);
+          onSummary?.(id, answer, result);
+          return result;
         };
         // Release the durable question even if a provider ignores cancellation.
         const cancel = () => finish?.();

@@ -121,30 +121,44 @@ test('real agent loop summarizes isolated safe prose after tool use without stal
   assert.deepEqual(calls, ['lookup']);
 });
 
-test('local summary rejects tool calls, unsafe prose, invalid formats, oversize or partial replies without retries', async t => {
+test('local invalid outputs retry once, then use only the safe original', async t => {
   const attempts = [tool, text('["Question"]'), text('not JSON'), ...['', 'token=example', '<think>hidden</think>',
     '```js\nprivateCode()\n```', '🌱'.repeat(160) + '。', '\ud800'].map(summary => text(JSON.stringify({ summary }))),
     text(selection), null];
   const count = attempts.length;
-  const { send, summaries, requests, calls, deliveries } = await fixture(t, async function* (options) {
+  const { send, summaries, requests, calls, deliveries, indexed } = await fixture(t, async function* (options) {
     if (!options.purpose) {
       yield { type: 'block-end', block: { type: 'reasoning', text: 'hidden thinking' }, index: 1 };
-      yield text(answer); yield stop; return;
+      yield text(answer + '\n```js\nprivateCode()\n```'); yield stop; return;
     }
-    const block = attempts.shift();
+    const block = attempts[0];
     if (!block) throw Error('provider failure');
     yield block;
-    yield attempts.length === 1 ? { type: 'finish', reason: { kind: 'max-tokens' } } : stop;
+    yield attempts.length === 2 ? { type: 'finish', reason: { kind: 'max-tokens' } } : stop;
   });
-  for (let i = 0; i < count; i++) await send();
-  assert.equal(requests.length, count * 2);
+  for (let i = 0; i < count; i++) { await send(); attempts.shift(); }
+  assert.equal(requests.length, count * 3);
   assert.equal(deliveries.length, count);
-  assert.ok(deliveries.every(d => d.user === 'Question' && d.assistant === ''));
+  assert.ok(deliveries.every(d => d.user === 'Question' && d.assistant === answer));
   assert.deepEqual(calls, []);
-  assert.deepEqual(summaries, []);
+  assert.deepEqual(summaries.map(s => s.result), Array(count).fill(answer));
+  assert.deepEqual(indexed.map(([, raw, result]) => [raw, result]), Array(count).fill([answer, answer]));
   for (const request of requests.filter(r => r.purpose)) {
     assert.deepEqual(request.messages[0].content, [{ type: 'text', text: answer }]);
   }
+});
+
+test('local retry accepts a valid second result and never changes the route', async t => {
+  const { send, requests, summaries } = await fixture(t, async function* (options, n) {
+    yield text(options.purpose ? (n === 2 ? 'not JSON' : selection) : answer); yield stop;
+  });
+  await send();
+  assert.equal(requests.length, 3);
+  const [first, retry] = requests.slice(1);
+  assert.equal(first.provider, retry.provider);
+  assert.equal(first.model, retry.model);
+  assert.notEqual(first.signal, retry.signal);
+  assert.deepEqual(summaries.map(s => s.result), [paraphrase]);
 });
 
 test('route changes abort only the auxiliary stream and discard a late result', async t => {
@@ -178,9 +192,9 @@ test('Memory sees only the complete final prose through the authenticated summar
   assert.equal(deliveries[0].assistant, paraphrase);
   assert.deepEqual(summaries.map(s => s.result), [paraphrase]);
   await send(); // Oversize: no partial summary request or provider fallback.
-  assert.equal(deliveries[1].assistant, '');
+  assert.equal(deliveries[1].assistant, exact + '超');
   await send();
-  assert.deepEqual(summaries.map(s => s.result), [paraphrase, 'Short reply.']);
+  assert.deepEqual(summaries.map(s => s.result), [paraphrase, exact + '超', 'Short reply.']);
   assert.equal(requests.length, 4);
   assert.deepEqual(calls, ['lookup']);
   assert.equal(remote.mock.callCount(), 1);
@@ -192,7 +206,7 @@ test('Memory sees only the complete final prose through the authenticated summar
   assert.deepEqual(JSON.parse(options.body), { assistant: exact });
 });
 
-test('Memory returns a safe paraphrase up to 320 UTF-16 units; failures never fall back', async t => {
+test('Memory retries invalid responses once, accepting only safe summaries up to 320 UTF-16 units', async t => {
   const limit = '🌱'.repeat(160);
   const selections = [null, { sentences: [conclusion] }, { summary: 1 }, { summary: '' }, { summary: 'password: TEST' },
     { summary: '<think>hidden</think>' }, { summary: limit + '。' }, { summary: limit }, { summary: paraphrase }];
@@ -204,11 +218,11 @@ test('Memory returns a safe paraphrase up to 320 UTF-16 units; failures never fa
     yield text(answer); yield stop;
   }, dreamClient('https://memory.invalid', 'fixture'));
   const count = selections.length;
-  for (let i = 0; i < count; i++) await send();
+  for (let i = 0; i < 5; i++) await send();
   await tick();
   assert.equal(remote.mock.callCount(), count);
-  assert.equal(requests.length, count);
-  assert.deepEqual(summaries.map(s => s.result), [limit, paraphrase]);
+  assert.equal(requests.length, 5);
+  assert.deepEqual(summaries.map(s => s.result), [answer, answer, answer, limit, paraphrase]);
 });
 
 test('short safe answers bypass generation regardless of sentence count and count emoji as two units', async t => {

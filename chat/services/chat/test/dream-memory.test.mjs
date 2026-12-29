@@ -563,18 +563,18 @@ test('notebook cutover keeps recent messages without delivering legacy backlog, 
   assert.match(journal.recent(store.get('current')), /recent question.*recent answer/);
 });
 
-function longTurn(journal, jobs, id, scheduled = false) {
+function longTurn(journal, jobs, id, scheduled = false, answer = 'long answer '.repeat(50) + id) {
   const input = event(id, 1, 'question ' + id);
   const capture = captureTurn(journal, id, input.branchId, input.eventId, scheduled, jobs.begin(id));
   capture({ type: 'user/message', seq: 1, time: 1, data: { id: input.eventId, source: { kind: 'user' },
     content: [{ type: 'text', text: input.user }] } });
   capture({ type: 'assistant/message', data: { message: { content: [
-    { type: 'text', text: 'long answer '.repeat(50) + id }] } } });
+    { type: 'text', text: answer }] } } });
   capture({ type: 'turn/end', data: { reason: { kind: 'completed' } } });
   return input;
 }
 
-test('one detached summary per long answer enriches the outbox without reviving withdrawn or deleted turns', async t => {
+test('only eligible long answers retry and enrich the outbox after a move, deletion or withdrawal', async t => {
   const { create, store, path } = fixture(t);
   const group = store.createCollection('group', 'New group', '');
   const ids = ['moved', 'auto', 'gone', 'withdrawn', 'failed'];
@@ -599,25 +599,92 @@ test('one detached summary per long answer enriches the outbox without reviving 
   store.assign('moved', group.id);
   store.deleteThread('gone');
   journal.retract([inputs[3]]);
-  pending.at(-1).reject(Error('uncertain'));
-  for (const [i, gate] of pending.entries()) gate.resolve('summary ' + ids[i]);
+  for (const [i, gate] of pending.entries()) {
+    if (i >= 2) gate.reject(Error('uncertain'));
+    else gate.resolve('summary ' + ids[i]);
+  }
+  await tick();
+  assert.equal(pending.length, ids.length + 1);
+  pending.at(-1).resolve('retried');
   await tick();
   await journal.flush();
   const data = sent.filter(item => item.operation === 'ingest').map(item => item.data);
   assert.deepEqual(data.map(d => [d.user, d.assistant]), [
-    ['question moved', 'summary moved'], ['question auto', 'summary auto'], ['question failed', ''],
+    ['question moved', 'summary moved'], ['question auto', 'summary auto'], ['question failed', 'retried'],
   ]);
   assert.equal(data[0].scope, group.id);
   assert.equal(data[0].conversationTitle, '🌙'.repeat(200));
   assert.equal(data[1].conversationTitle, undefined);
   assert.doesNotMatch(JSON.stringify(sent), /long answer|private/);
-  assert.deepEqual(indexed, [['moved', 'summary moved'], ['auto', 'summary auto']]);
+  assert.deepEqual(indexed, [['moved', 'summary moved'], ['auto', 'summary auto'], ['failed', 'retried']]);
   assert.match(journal.recent(store.get('other')), /question moved.*summary moved/);
   const recent = journal.recent(store.get('current'));
   assert.match(recent, /question failed/);
   assert.deepEqual(Object.keys(parseRecent(recent)), ['failed']);
-  assert.equal(parseRecent(recent).failed.messages[0].answerSummary, undefined);
-  assert.equal(pending.length, ids.length);
+  assert.equal(parseRecent(recent).failed.messages[0].answerSummary, 'retried');
+  assert.equal(pending.length, ids.length + 1);
+});
+
+test('two timeouts release the filtered original; restart and late results cannot regenerate or replace it', async t => {
+  const { create, store, path } = fixture(t);
+  create('chat'); create('current');
+  const sent = [], timers = [], pending = [], indexed = [];
+  t.mock.method(AbortSignal, 'timeout', () => {
+    const timer = new AbortController();
+    timers.push(timer);
+    return timer.signal;
+  });
+  const client = { async deliver(item) { sent.push(item.data); }, summary(answer, signal) {
+    const gate = Promise.withResolvers();
+    pending.push({ gate, answer, signal });
+    return gate.promise;
+  } };
+  const open = () => dreamJournal(path, store, client, () => 500);
+  const journal = open();
+  const jobs = answerSummaries({ on() {}, effect() {} }, journal, client, (...args) => indexed.push(args));
+  const answer = '保留完整限定。'.repeat(80) + '不得省略。';
+  const input = longTurn(journal, jobs, 'chat', false, answer + '\n```js\nprivateCode()\n```');
+  for (let i = 0; i < 2; i++) {
+    await tick();
+    assert.equal(pending.length, i + 1);
+    assert.equal(pending[i].answer, answer);
+    assert.equal(pending[i].signal.aborted, false);
+    timers[i].abort(new DOMException('Timeout', 'TimeoutError'));
+    assert.equal(pending[i].signal.aborted, true);
+  }
+  await tick();
+  assert.deepEqual(indexed, [['chat', answer, answer]]);
+  await journal.close();
+  const resumed = open();
+  t.after(() => resumed.close());
+  for (const { gate } of pending) gate.resolve('too late');
+  await tick();
+  await resumed.flush();
+  assert.equal(resumed.canSummarize(input), false);
+  assert.deepEqual(sent.map(d => d.assistant), [answer]);
+  assert.equal(parseRecent(resumed.recent(store.get('current'))).chat.messages[0].answerSummary, answer);
+  assert.equal(pending.length, 2);
+  assert.equal(indexed.length, 1);
+  resumed.retract([input]);
+  assert.equal(resumed.recent(store.get('current')), '');
+});
+
+test('oversize scheduled Final skips generation and respects the daily Unicode input limit', async t => {
+  const { create, store, path } = fixture(t);
+  create('auto'); create('current');
+  const sent = [], indexed = [];
+  const client = { async deliver(item) { sent.push(item.data); }, summary: t.mock.fn() };
+  const journal = dreamJournal(path, store, client, () => 500);
+  t.after(() => journal.close());
+  const jobs = answerSummaries({ on() {}, effect() {} }, journal, client, (...args) => indexed.push(args));
+  const limit = '🌙'.repeat(65_536);
+  longTurn(journal, jobs, 'auto', true, limit + '超');
+  await tick();
+  await journal.flush();
+  assert.equal(client.summary.mock.callCount(), 0);
+  assert.deepEqual(sent.map(d => d.assistant), [limit]);
+  assert.deepEqual(indexed, [['auto', limit + '超', limit + '超']]);
+  assert.equal(journal.recent(store.get('current')), '');
 });
 
 test('cancellation releases the question in order without waiting for an uncooperative provider', async t => {

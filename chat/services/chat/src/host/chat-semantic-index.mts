@@ -5,7 +5,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session';
 import type { VisibleMessage } from './chat-search.mjs';
 import { isAnswerSummary } from './answer-summary.mjs';
 import { HttpError } from './http.mjs';
-import { safeProse } from './memory-turn.mjs';
+import { isSafeAnswer, isSummaryResult, safeProse } from './memory-turn.mjs';
 import {
   embeddingBatch, enableVectors, maxCosineDistance, queryVector, retryable, retryDelays, splitText,
   vectorBlob, vectorBytes, type Embed, type VectorOptions,
@@ -68,6 +68,11 @@ function start(db: DatabaseSync, embed: Embed, version: string, store: ThreadSto
       INSERT OR IGNORE INTO discarded SELECT OLD.answer WHERE OLD.answer IS NOT NULL;
     END;
   `);
+  // Persist a positive fallback decision, not another copy of the long answer. A
+  // missing or old invalid summary must never authorize embedding historical prose.
+  if (!db.prepare('PRAGMA table_info(summaries)').all().some(column => column.name === 'original')) {
+    db.exec('ALTER TABLE summaries ADD COLUMN original INTEGER NOT NULL DEFAULT 0');
+  }
   // Legacy caches include assistant full-text vectors, even under the same embedding model.
   if (db.prepare('PRAGMA user_version').get()?.user_version !== 1 ||
       db.prepare('SELECT version FROM model').get()?.version !== version) {
@@ -77,9 +82,9 @@ function start(db: DatabaseSync, embed: Embed, version: string, store: ThreadSto
   }
   const cached = db.prepare('SELECT 1 FROM vectors WHERE hash = ?');
   const save = db.prepare('INSERT INTO vectors VALUES (?, ?)');
-  const lookup = db.prepare('SELECT summary FROM summaries WHERE answer = ?');
+  const lookup = db.prepare('SELECT summary, original FROM summaries WHERE answer = ?');
   const forget = db.prepare('DELETE FROM summaries WHERE answer = ?');
-  const remember = db.prepare('INSERT OR REPLACE INTO summaries VALUES (?, ?)');
+  const remember = db.prepare('INSERT OR REPLACE INTO summaries(answer, summary, original) VALUES (?, ?, ?)');
   const gaps = db.prepare(`SELECT 1 FROM chunks WHERE hash IS NULL AND answer IS NOT NULL
     AND generation = $generation AND id <= $through AND time >= $after AND time < $before LIMIT 1`);
   const holders = db.prepare('SELECT DISTINCT generation FROM chunks WHERE answer = ?');
@@ -112,8 +117,8 @@ function start(db: DatabaseSync, embed: Embed, version: string, store: ThreadSto
   let running = false;
   let backfill = true;
 
-  function acceptSummary(sessionId: SessionId, answer: string, summary: string) {
-    remember.run(answer, summary);
+  function acceptSummary(sessionId: SessionId, answer: string, summary: string, original: boolean) {
+    remember.run(answer, original ? '' : summary, Number(original));
     // A fork may have indexed this answer before its summary arrived.
     const affected = new Set(holders.all(answer).map(row => row.generation));
     if (!affected.size) return;
@@ -149,12 +154,13 @@ function start(db: DatabaseSync, embed: Embed, version: string, store: ThreadSto
           answer = hash(prose);
           const update = incoming?.get(answer);
           incoming?.delete(answer);
-          const saved = lookup.get(answer)?.summary;
-          if (!update && typeof saved === 'string' && isAnswerSummary(saved)) text = saved;
+          const saved = lookup.get(answer);
+          if (!update && saved?.original === 1 && isSafeAnswer(prose)) text = prose;
+          else if (!update && typeof saved?.summary === 'string' && isAnswerSummary(saved.summary)) text = saved.summary;
           else {
             const candidate = update ?? summaryFor?.(answer);
-            text = candidate && isAnswerSummary(candidate) ? candidate : '';
-            if (text) acceptSummary(snapshot.sessionId, answer, text);
+            text = isSummaryResult(candidate, prose) ? candidate : '';
+            if (text) acceptSummary(snapshot.sessionId, answer, text, text === prose);
             else if (saved !== undefined) forget.run(answer);
           }
         } else text = '';
@@ -329,10 +335,10 @@ function start(db: DatabaseSync, embed: Embed, version: string, store: ThreadSto
     markSessionDirty,
     recordSummary(sessionId: SessionId, answer: string, summary: string) {
       if (!bySession.has(sessionId)) return;
-      if (isAnswerSummary(answer) || !answer || !answer.isWellFormed() || answer.includes('\0') ||
-          safeProse(answer) !== answer || !isAnswerSummary(summary)) return;
+      if (isAnswerSummary(answer) || !isSafeAnswer(answer) || !isSummaryResult(summary, answer)) return;
       const digest = hash(answer);
-      if (lookup.get(digest)?.summary === summary) return;
+      const saved = lookup.get(digest);
+      if (saved?.original === 1 ? answer === summary : saved?.summary === summary) return;
       const updates = proposed.get(sessionId) ?? new Map<string, string>();
       updates.set(digest, summary);
       proposed.set(sessionId, updates);

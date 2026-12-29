@@ -218,6 +218,39 @@ test('late paraphrases index by safe answer, survive model changes and never rep
   assert.equal(db.prepare('SELECT count(*) AS n FROM vectors').get().n, 2);
 });
 
+test('confirmed fallback embeds visible safe prose across restarts; legacy gaps never opt in', async t => {
+  const answer = '先确认。' + '条件。'.repeat(180) + '再现场部署。';
+  const old = '仅供检查旧数据。'.repeat(80);
+  const sessions = { 'session-1': [row(2, answer + '\n```js\nprivateCode()\n```'), row(4, old)] };
+  const { search, open, sent, path } = fixture(t, [thread(1)], sessions);
+  search.close();
+  const legacy = new DatabaseSync(path);
+  legacy.exec('ALTER TABLE summaries DROP COLUMN original');
+  legacy.prepare('INSERT INTO summaries VALUES (?, ?)').run(createHash('sha256').update(old).digest('hex'), '');
+  legacy.close();
+  const live = open();
+  const indexed = () => sent.filter(call => call.purpose === 'index').flatMap(call => call.input);
+  live.recordSummary('session-1', answer, answer + '不匹配');
+  await withGaps(live);
+  assert.deepEqual(indexed(), ['Chat 1']);
+  live.recordSummary('session-1', answer, answer);
+  assert.deepEqual((await withGaps(live)).hits.map(hit => hit.message_id), [2]);
+  assert.deepEqual(indexed(), ['Chat 1', answer]);
+  live.close();
+  const db = new DatabaseSync(path);
+  assert.deepEqual(db.prepare('SELECT summary, original FROM summaries').all().map(row => ({ ...row })),
+    [{ summary: '', original: 1 }]);
+  db.close();
+  sent.length = 0;
+  const restored = open({ embeddingVersion: 'replacement' });
+  assert.deepEqual((await withGaps(restored)).hits.map(hit => hit.message_id), [2]);
+  assert.deepEqual(indexed(), [answer, 'Chat 1']);
+  sessions['session-1'][0] = row(2, answer + '已变更');
+  restored.markSessionDirty('session-1');
+  assert.deepEqual((await withGaps(restored)).hits, []);
+  assert.deepEqual(indexed(), [answer, 'Chat 1']);
+});
+
 test('recent summaries from disabled indexing backfill only safe hash matches and deduplicate by original', async t => {
   const a = '先确认。' + '独立细节。'.repeat(80);
   const b = a + '额外条件。';

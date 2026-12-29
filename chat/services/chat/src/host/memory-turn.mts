@@ -54,9 +54,18 @@ export function memoryText(text: string) {
 
 export const answerSummaryLimit = 320;
 
+export function isSafeAnswer(value: unknown): value is string {
+  return typeof value === 'string' && !!value && value.isWellFormed() && !value.includes('\0') && safeProse(value) === value;
+}
+
 // String.length counts UTF-16 code units. Reject rather than truncate a qualification.
 export function isAnswerSummary(value: unknown): boolean {
-  return typeof value === 'string' && !!value && value.length <= answerSummaryLimit && !value.includes('\0') && memoryText(value) === value;
+  return typeof value === 'string' && value.length <= answerSummaryLimit && isSafeAnswer(value);
+}
+
+// Only the exact filtered Final may exceed the generated-summary limit.
+export function isSummaryResult(value: unknown, answer: string): value is string {
+  return isAnswerSummary(value) || (value === answer && isSafeAnswer(answer));
 }
 
 function commandText(question: string) {
@@ -170,8 +179,8 @@ export function captureTurn(journal: Pick<DreamJournal, 'user' | 'ingest'>, thre
         return;
       }
       if (isAnswerSummary(answer)) last.assistant = answer;
-      // Commit the question before starting optional work. Raw long answers never enter the outbox.
-      const finish = journal.ingest(last, !!summarize && !last.assistant);
+      // Persist just the question while generation is pending; keep the fallback in memory.
+      const finish = journal.ingest(last, summarize && !last.assistant ? answer : undefined);
       if (!scheduled || !last.assistant) summarize?.({ ...last, assistant: answer }, final, scheduled, finish);
     }
   };
