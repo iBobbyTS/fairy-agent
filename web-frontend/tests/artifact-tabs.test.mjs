@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   activateArtifactTab, addArtifactTab, artifactTabKey, artifactTabsKey, closeArtifactTab, emptyArtifactTabs,
-  mergeArtifactTab, previewArtifactTab, readArtifactTabs, sameArtifactTarget, writeArtifactTabs,
+  mergeArtifactTab, previewArtifactTab, readArtifactTabs, replacedDocument, sameArtifactTarget, writeArtifactTabs,
 } from '../apps/web/src/artifact-tabs.ts';
 
 const accountId = '0b5c5e2a-4b1e-4c84-9e39-1f6f0f9c2a11';
@@ -42,6 +42,35 @@ test('add activates an existing target in place', () => {
   const distinct = addArtifactTab(record, file('a'));
   assert.deepEqual(distinct.tabs.map(artifactTabKey), ['document:a', 'file:f', 'file:a']);
   assert.equal(distinct.active, 2);
+});
+
+test('opening an exact document save retargets one tab without disturbing the preview', () => {
+  const first = {...document('a'), revisionId: 'first'};
+  const middle = {...document('a'), revisionId: 'middle'};
+  const record = {tabs: [first, file('f')], active: 1, preview: 1};
+  const opened = previewArtifactTab(record, middle);
+  assert.deepEqual(opened, {tabs: [middle, file('f')], active: 0, preview: 1});
+  assert.deepEqual(record.tabs[0], first);
+  const storage = memoryStorage();
+  writeArtifactTabs(storage, 'chat:a', opened);
+  assert.deepEqual(readArtifactTabs(storage, 'chat:a'), opened);
+  const latest = addArtifactTab(opened, document('a'));
+  assert.deepEqual(latest, {...opened, tabs: [document('a'), file('f')]});
+  assert.deepEqual(addArtifactTab(latest, middle), opened);
+  const preview = previewArtifactTab(emptyArtifactTabs(), first);
+  assert.deepEqual(previewArtifactTab(preview, middle), {...preview, tabs: [middle]});
+  assert.deepEqual(addArtifactTab(preview, middle), {tabs: [middle], active: 0});
+});
+
+test('only a disappearing document preview needs to finish saving before replacement', () => {
+  const open = document('a');
+  const record = {tabs: [open, document('b')], active: 1, preview: 0};
+  assert.equal(replacedDocument(open, previewArtifactTab(record, file('f')).tabs), open);
+  assert.equal(replacedDocument(open, previewArtifactTab(record, document('b')).tabs), undefined);
+  assert.equal(replacedDocument(open, previewArtifactTab(record, {...open, revisionId: 'middle'}).tabs), undefined);
+  assert.equal(replacedDocument(open, addArtifactTab(record, file('f')).tabs), undefined);
+  assert.equal(replacedDocument(file('f'), [open]), undefined);
+  assert.equal(replacedDocument(open, [draft()]), open);
 });
 
 test('add keeps an existing title and fills a missing one', () => {

@@ -8,7 +8,7 @@
   import {ArtifactError, artifactTarget, fileResourceId, uploadFile, type ArtifactEdit, type ArtifactTarget} from './artifact-api.ts';
   import {artifactLinkTarget} from './artifact-links.ts';
   import {
-    addArtifactTab, artifactTabKey, closeArtifactTab, mergeArtifactTab, previewArtifactTab, readArtifactTabs,
+    addArtifactTab, artifactTabKey, closeArtifactTab, mergeArtifactTab, previewArtifactTab, readArtifactTabs, replacedDocument,
     writeArtifactTabs, type ArtifactTabStorage,
   } from './artifact-tabs.ts';
   import './artifact.css';
@@ -83,6 +83,8 @@
   let assistantTitle = $state('');
   let artifactRefresh = $state(0);
   let artifactChanged = false;
+  let artifactPanel = $state<ReturnType<typeof ArtifactPanel>>();
+  let artifactRequest = 0;
   let artifactTabs = $state<ArtifactTarget[]>([]);
   let artifactActive = $state(0);
   // The tab a single click opened for now; another single click takes its place and a double click keeps it.
@@ -192,6 +194,7 @@
     const widthChanged = wide !== desktopBefore;
     const scopeChanged = scope !== artifactScope;
     if (!widthChanged && !scopeChanged) return;
+    artifactRequest++;
     desktopBefore = wide;
     if (scopeChanged) artifactCreating = false;
     if (!wide) {
@@ -237,27 +240,29 @@
 
   // A single click opens the artifact in the one preview tab that the next single click replaces; an explicit open
   // (a link, an upload, a double click) keeps the tab until it is closed.
-  function openArtifactTarget(target: ArtifactTarget, preview = true) {
-    artifactCreating = false;
-    const show = (opened: ArtifactTarget) => showArtifactTarget(opened, preview);
-    if (target.kind === 'file' && !target.resourceId) {
-      void fileResource(target.id).then(resourceId => show({...target, resourceId}), () => show(target));
-      return;
-    }
-    show(target);
-  }
-
-  function showArtifactTarget(target: ArtifactTarget, preview = true) {
+  async function openArtifactTarget(target: ArtifactTarget, preview = true) {
     const scope = scopeKey;
     if (!scope) return;
+    const request = ++artifactRequest;
+    if (target.kind === 'file' && !target.resourceId) {
+      const resourceId = await fileResource(target.id).catch(() => undefined);
+      if (request !== artifactRequest) return;
+      if (resourceId) target = {...target, resourceId};
+    }
+    const record = preview ? previewArtifactTab(artifactTabsRecord(), target) : addArtifactTab(artifactTabsRecord(), target);
+    const previous = desktop ? artifactTabs[artifactPreview ?? -1] : artifactMobile?.target;
+    const replacing = replacedDocument(previous, desktop ? record.tabs : [target]);
+    // While a save finishes, another click or a scope change can supersede this open.
+    if (artifactPanel && !await artifactPanel.prepareOpen(target, replacing)) {
+      if (request === artifactRequest && !artifactCreating) selectArtifactTarget(replacing ?? target);
+      return;
+    }
+    if (request !== artifactRequest || scope !== scopeKey) return;
     artifactCreating = false;
     if (!desktop) {
       artifactMobile = {scope, target};
       return;
     }
-    const record = preview
-      ? previewArtifactTab(artifactTabsRecord(), target)
-      : addArtifactTab(artifactTabsRecord(), target);
     artifactTabs = record.tabs;
     artifactActive = record.active;
     artifactPreview = record.preview;
@@ -268,11 +273,13 @@
     if (!desktop) return;
     const index = artifactTabs.findIndex(item => artifactTabKey(item) === artifactTabKey(target));
     if (index < 0) return;
+    artifactRequest++;
     artifactActive = index;
     persistArtifactTabs();
   }
 
   function closeArtifactTarget(target: ArtifactTarget) {
+    artifactRequest++;
     if (!desktop) {
       artifactMobile = undefined;
       return;
@@ -287,6 +294,7 @@
   }
 
   function closeArtifactPanel() {
+    artifactRequest++;
     artifactCreating = false;
     if (!desktop) {
       artifactMobile = undefined;
@@ -767,7 +775,7 @@
           <ConversationLayout narrow={!desktop} listVisible={shelfVisible} class="artifact-layout">
             <aside class="artifact-shelf fairy-sidebar" class:desktop hidden={!shelfVisible}>
               <h2 class="fairy-sidebar-title">{t('artifacts')}</h2>
-              <button type="button" class="shelf-new" onclick={() => artifactCreating = true}>
+              <button type="button" class="shelf-new" onclick={() => { artifactRequest++; artifactCreating = true; }}>
                 <Icon name="add" />{at('newDocument')}
               </button>
               <button type="button" class="shelf-new" disabled={Boolean(uploading)} onclick={() => fileInput?.click()}>
@@ -778,7 +786,7 @@
               <ArtifactList sidebar refreshKey={artifactRefresh} active={panelTargets[panelActive]} onOpen={openArtifactTarget} />
             </aside>
             <section class="artifact-main" aria-label={at('openArtifacts')} hidden={!desktop && !libraryMobileOpen}>
-              <ArtifactPanel page targets={panelTargets} active={panelActive} preview={artifactPreview} {desktop} creating={artifactCreating}
+              <ArtifactPanel bind:this={artifactPanel} page targets={panelTargets} active={panelActive} preview={artifactPreview} {desktop} creating={artifactCreating}
                 onSelect={selectArtifactTarget} onClose={closeArtifactTarget} onOpen={openArtifactTarget}
                 onCloseCreating={() => artifactCreating = false} onCloseAll={closeArtifactPanel}
                 onEdit={editArtifact} onChange={artifactSaved}
@@ -868,7 +876,7 @@
         </div>
       </section>
       {#if sidePanel}
-        <ArtifactPanel targets={panelTargets} active={panelActive} preview={artifactPreview} {desktop} creating={artifactCreating}
+        <ArtifactPanel bind:this={artifactPanel} targets={panelTargets} active={panelActive} preview={artifactPreview} {desktop} creating={artifactCreating}
           onSelect={selectArtifactTarget} onClose={closeArtifactTarget} onOpen={openArtifactTarget}
           onCloseCreating={() => artifactCreating = false} onCloseAll={closeArtifactPanel}
           onEdit={editArtifact} onChange={artifactSaved}
@@ -899,7 +907,7 @@
 </AppShell>
 
 {#if overlayPanel}
-  <ArtifactPanel targets={panelTargets} active={panelActive} preview={artifactPreview} {desktop} creating={artifactCreating}
+  <ArtifactPanel bind:this={artifactPanel} targets={panelTargets} active={panelActive} preview={artifactPreview} {desktop} creating={artifactCreating}
     onClose={closeArtifactTarget} onOpen={openArtifactTarget}
     onCloseCreating={() => artifactCreating = false} onCloseAll={closeArtifactPanel}
     onEdit={editArtifact} onChange={artifactSaved}

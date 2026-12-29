@@ -32,8 +32,9 @@ export function sameArtifactTarget(one: ArtifactTarget, two: ArtifactTarget) {
     one.kind === 'file' && two.kind === 'file' && one.id === two.id && Boolean(one.resourceId) !== Boolean(two.resourceId);
 }
 
-// The tab that is open, with what the target that is opened now knows and it did not.
+// A document keeps one editor, but an explicit open replaces its requested save point (or returns to latest).
 function known(open: ArtifactTarget, target: ArtifactTarget): ArtifactTarget {
+  if (open.kind === 'document' && target.kind === 'document' && open.revisionId !== target.revisionId) return target;
   if (open.kind !== 'file') return target.title && !open.title ? {...open, title: target.title} : open;
   const resourceId = target.kind === 'file' ? target.resourceId ?? open.resourceId : open.resourceId;
   const title = open.title ?? target.title;
@@ -41,12 +42,16 @@ function known(open: ArtifactTarget, target: ArtifactTarget): ArtifactTarget {
     : {...open, ...(resourceId ? {resourceId} : {}), ...(title ? {title} : {})};
 }
 
+function reopened(record: ArtifactTabsRecord, target: ArtifactTarget, index: number) {
+  const open = known(record.tabs[index], target);
+  return open === record.tabs[index] ? record.tabs
+    : record.tabs.map((item, position) => position === index ? open : item);
+}
+
 export function addArtifactTab(record: ArtifactTabsRecord, target: ArtifactTarget): ArtifactTabsRecord {
   const index = record.tabs.findIndex(item => sameArtifactTarget(item, target));
   if (index >= 0) {
-    const open = known(record.tabs[index], target);
-    const tabs = open === record.tabs[index] ? record.tabs
-      : record.tabs.map((item, position) => position === index ? open : item);
+    const tabs = reopened(record, target, index);
     // Choosing a tab to open for keeps takes it out of the one place another single click replaces.
     return withPreview({tabs, active: index}, record.preview === index ? undefined : record.preview);
   }
@@ -57,7 +62,10 @@ export function addArtifactTab(record: ArtifactTabsRecord, target: ArtifactTarge
 // behind. A target that is already open is shown where it is, and keeps the place it has.
 export function previewArtifactTab(record: ArtifactTabsRecord, target: ArtifactTarget): ArtifactTabsRecord {
   const index = record.tabs.findIndex(item => sameArtifactTarget(item, target));
-  if (index >= 0) return {...record, active: index};
+  if (index >= 0) {
+    const tabs = target.kind === 'document' ? reopened(record, target, index) : record.tabs;
+    return {...record, tabs, active: index};
+  }
   const preview = record.preview !== undefined && record.preview >= 0 && record.preview < record.tabs.length
     ? record.preview : record.tabs.length;
   if (preview < record.tabs.length) {
@@ -65,6 +73,11 @@ export function previewArtifactTab(record: ArtifactTabsRecord, target: ArtifactT
     return {...record, tabs, active: preview};
   }
   return {...record, tabs: [...record.tabs, target], active: preview, preview};
+}
+
+// Only a document disappearing from the panel needs to finish saving before another preview can take its place.
+export function replacedDocument(preview: ArtifactTarget | undefined, next: ArtifactTarget[]) {
+  if (preview?.kind === 'document' && !next.some(item => sameArtifactTarget(item, preview))) return preview;
 }
 
 function withPreview(record: ArtifactTabsRecord, preview: number | undefined): ArtifactTabsRecord {

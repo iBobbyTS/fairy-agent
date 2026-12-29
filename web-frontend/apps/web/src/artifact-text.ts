@@ -1,7 +1,8 @@
+import {diffLines} from 'diff';
 import {
   ArtifactError, createDocument, listFileVersions, loadArtifact, loadDocument, readFileBytes, restoreDocument,
   listRevisions, saveDocument, saveFileVersion, type ArtifactDocument, type ArtifactFileRecord, type ArtifactMaker,
-  type ArtifactRevision,
+  type ArtifactRevision, type DocumentSave,
 } from './artifact-api.ts';
 import {decodeText, encodeText, lineEnds, readsAsText, type TextEncoding} from './text-files.ts';
 
@@ -11,8 +12,12 @@ import {decodeText, encodeText, lineEnds, readsAsText, type TextEncoding} from '
 export type ArtifactText = {
   // The document, or the resource of the file: what its versions are versions of.
   id: string;
-  // The version that is current.
+  // Only the immutable revision is a read address or a base for saving.
   revisionId: string;
+  versionId?: string;
+  changed?: boolean;
+  concurrentHuman?: true;
+  replayed?: true;
   title: string;
   text: string;
   updatedAt?: string | number;
@@ -31,27 +36,40 @@ export type ArtifactText = {
 };
 // One version of a document or of a file: what it holds, when it was made, and who made it. The history is one
 // timeline for the user, Chat and Ambient together, so the maker is part of what a version is.
-export type ArtifactVersion = {revisionId: string; title: string; at?: string | number; ordinal?: number; maker?: ArtifactMaker};
+export type ArtifactVersion = {
+  revisionId: string; title: string; at?: string | number; ordinal?: number; maker?: ArtifactMaker;
+  versionId?: string; startedAt?: string | number; saveCount?: number; restoredFrom?: string | null;
+};
 // Where something is read: the document or resource, and the file a link named.
 export type ArtifactWhere = {id: string; file?: ArtifactFileRecord};
 
 // A document as the editor holds it.
 const held = ({markdown, ...rest}: ArtifactDocument): ArtifactText => ({...rest, text: markdown});
-const version = ({revisionId, title, createdAt, createdBy}: ArtifactRevision): ArtifactVersion =>
-  ({revisionId, title, at: createdAt, ...(createdBy && {maker: createdBy})});
+const version = ({createdAt, createdBy, ...rest}: ArtifactRevision): ArtifactVersion =>
+  ({...rest, at: createdAt, ...(createdBy && {maker: createdBy})});
 
 export const documentText = {
   kind: 'document' as const,
-  async load(where: ArtifactWhere, versionId?: string): Promise<ArtifactText> {
-    return held(await loadDocument(where.id, versionId));
+  async load(where: ArtifactWhere, revisionId?: string): Promise<ArtifactText> {
+    return held(await loadDocument(where.id, revisionId));
   },
-  create: async (title: string, text: string) => held(await createDocument(title, text)),
-  save: async (record: ArtifactText, title: string, text: string) =>
-    held(await saveDocument(record.id, record.revisionId, title, text)),
-  versions: async (where: ArtifactWhere) => (await listRevisions(where.id)).items.map(version),
-  restore: async (record: ArtifactText, revisionId: string) =>
-    held(await restoreDocument(record.id, record.revisionId, revisionId)),
+  create: async (title: string, text: string, save: DocumentSave) => held(await createDocument(title, text, save)),
+  save: async (record: ArtifactText, title: string, text: string, save: DocumentSave) =>
+    held(await saveDocument(record.id, record.revisionId, title, text, save)),
+  versions: async (where: ArtifactWhere, versionId?: string) => (await listRevisions(where.id, versionId)).items.map(version),
+  restore: async (record: ArtifactText, revisionId: string, operationId: string) =>
+    held(await restoreDocument(record.id, record.revisionId, revisionId, operationId)),
 };
+
+// A comparison reads two immutable saves, even if the open editor or the group head has moved on.
+export async function compareSaves(where: ArtifactWhere, before: ArtifactVersion, after: ArtifactVersion) {
+  const [left, right] = await Promise.all([before, after].map(item => documentText.load(where, item.revisionId)));
+  // Bound diff work for large rewrites. In that case show both full bodies instead.
+  const changes = left.text === right.text ? [] : diffLines(left.text, right.text, {maxEditLength: 2048}) ?? [
+    {removed: true, added: false, value: left.text}, {removed: false, added: true, value: right.text},
+  ];
+  return {before, after, changes};
+}
 
 async function read(file: ArtifactFileRecord): Promise<ArtifactText> {
   const {bytes, truncated} = await readFileBytes(file);

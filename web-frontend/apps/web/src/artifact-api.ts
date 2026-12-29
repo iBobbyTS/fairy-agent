@@ -22,7 +22,11 @@ export type ArtifactListItem = ArtifactLabel & (
   | {kind: 'email_draft'; accountId: string; draftId: string}
 );
 
-export type ArtifactDocument = ArtifactLabel & {kind: 'document'; revisionId: string; markdown: string};
+export type ArtifactDocument = ArtifactLabel & {
+  kind: 'document'; revisionId: string; versionId: string; markdown: string; changed?: boolean;
+  concurrentHuman?: true; replayed?: true;
+};
+export type DocumentSave = {editSessionId: string; operationId: string; saveKind: 'auto' | 'explicit'};
 export type ArtifactFileRecord = ArtifactLabel & {
   kind: 'file'; revisionId?: string; resourceId?: string; mediaType?: string; bytes?: number; downloadUrl: string;
   previewUrl?: string;
@@ -40,7 +44,10 @@ export type ArtifactFileRecord = ArtifactLabel & {
 export type ArtifactMaker = 'user' | 'chat' | 'ambient';
 export type ArtifactRecord = ArtifactDocument | ArtifactFileRecord
   | (ArtifactLabel & {kind: 'email_draft'; accountId: string; draftId: string});
-export type ArtifactRevision = {revisionId: string; title: string; createdAt: string | number; createdBy?: ArtifactMaker};
+export type ArtifactRevision = {
+  revisionId: string; versionId: string; title: string; createdAt: string | number; createdBy?: ArtifactMaker;
+  startedAt: string | number; saveCount: number; restoredFrom?: string | null;
+};
 
 export type DraftBody = {format: 'text' | 'html'; content: string};
 export type DraftAttachment = {id: string; name: string; mediaType: string; bytes: number; inline?: boolean; contentId?: string; previewDataUrl?: string};
@@ -160,12 +167,17 @@ export async function listArtifacts(query = '', offset = 0, signal?: AbortSignal
 
 export const loadArtifact = (id: string, revisionId?: string) => request<ArtifactRecord>(documentPath(id, revisionId));
 export const loadDocument = (id: string, revisionId?: string) => request<ArtifactDocument>(documentPath(id, revisionId));
-// A document save in flight when the page is left still arrives, unless its content is too large for that.
-export const leavesWithSave = (title: string, markdown: string) => new Blob([JSON.stringify({title, markdown})]).size <= keepaliveLimit;
-export const createDocument = (title: string, markdown: string) => request<ArtifactDocument>(catalog, 'POST', {title, markdown}, undefined, true);
-export const saveDocument = (id: string, baseRevisionId: string, title: string, markdown: string) =>
-  request<ArtifactDocument>(documentPath(id), 'PATCH', {baseRevisionId, title, markdown}, undefined, true);
-export const listRevisions = (id: string) => request<{items: ArtifactRevision[]}>(documentPath(id) + '/revisions');
+// Allow for the full PATCH envelope, including the three UUIDs and the longer save kind, before leaving the page.
+const uuidLength = '0'.repeat(36);
+export const leavesWithSave = (title: string, markdown: string) => new Blob([JSON.stringify({
+  baseRevisionId: uuidLength, title, markdown, editSessionId: uuidLength, operationId: uuidLength, saveKind: 'explicit',
+})]).size <= keepaliveLimit;
+export const createDocument = (title: string, markdown: string, save: DocumentSave) =>
+  request<ArtifactDocument>(catalog, 'POST', {title, markdown, ...save}, undefined, true);
+export const saveDocument = (id: string, baseRevisionId: string, title: string, markdown: string, save: DocumentSave) =>
+  request<ArtifactDocument>(documentPath(id), 'PATCH', {baseRevisionId, title, markdown, ...save}, undefined, true);
+export const listRevisions = (id: string, versionId?: string) => request<{items: ArtifactRevision[]}>(
+  documentPath(id) + '/revisions' + (versionId ? '?versionId=' + encodeURIComponent(versionId) : ''));
 
 // A file is renamed as the resource it belongs to, and the service names that resource with the file itself: the
 // record it keeps of a revision carries the ID of the resource. So the resource is read by the ID of the file, and a
@@ -179,8 +191,8 @@ export async function fileResourceId(id: string): Promise<string> {
 }
 export const renameFile = (resourceId: string, name: string) =>
   request<{name: string}>('/api/chat/resources/' + encodeURIComponent(resourceId), 'PATCH', {name});
-export const restoreDocument = (id: string, baseRevisionId: string, revisionId: string) =>
-  request<ArtifactDocument>(documentPath(id) + '/restore', 'POST', {baseRevisionId, revisionId});
+export const restoreDocument = (id: string, baseRevisionId: string, revisionId: string, operationId: string) =>
+  request<ArtifactDocument>(documentPath(id) + '/restore', 'POST', {baseRevisionId, revisionId, operationId});
 
 // The bytes of a file, whole where it is no larger than the limit and otherwise its first part.
 export async function readFileBytes(record: {bytes?: number; downloadUrl: string; previewUrl?: string}, limit = maxTextBytes) {

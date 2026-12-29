@@ -1,14 +1,15 @@
 <script lang="ts">
   import {onMount} from 'svelte';
-  import {mergeText} from '@agent/contracts/document-merge';
+  import {DocumentSaves, SaveTimer} from './document-save.ts';
+  import ArtifactHistory from './ArtifactHistory.svelte';
   import DOMPurify from 'dompurify';
   import TimeText from '@agent/ui/TimeText.svelte';
   import {
     ArtifactError, fileLeavesWithSave, leavesWithSave, renameFile,
     type ArtifactEdit, type ArtifactFileRecord, type ArtifactTarget, type ArtifactUse,
   } from './artifact-api.ts';
-import {chatMessageHash} from './artifact-links.ts';
-  import {documentText, fileBytes, fileText, type ArtifactText, type ArtifactVersion, type ArtifactWhere} from './artifact-text.ts';
+  import {chatMessageHash} from './artifact-links.ts';
+  import {documentText, fileBytes, fileText, type ArtifactText, type ArtifactWhere} from './artifact-text.ts';
   import {language, translate} from './i18n/index.ts';
   import {artifactText} from './i18n/artifacts.ts';
   import {documentName, documentStem} from './artifact-names.ts';
@@ -48,7 +49,12 @@ import {chatMessageHash} from './artifact-links.ts';
   let title = $state('');
   let text = $state('');
   let version = $state<string>();
-  let versions = $state<ArtifactVersion[]>();
+  const saves = new DocumentSaves();
+  const timer = new SaveTimer();
+  let uncertain = $state(false);
+  let composing = $state(false);
+  let composed: (() => void) | undefined;
+  let restoreRequest: {base: string; revision: string; operationId: string} | undefined;
   let showVersions = $state(false);
   let loading = $state(true);
   let writing = $state(false);
@@ -57,9 +63,8 @@ import {chatMessageHash} from './artifact-links.ts';
   let conflict = $state(false);
   let alive = true;
   let requestGeneration = 0;
-  let queued = false;
+  let queued = false; // File saves still follow defocus alone.
   let settling: Promise<void> | undefined;
-  let listing = false;
   let bodyField = $state<HTMLElement>();
   let sourceField = $state<HTMLTextAreaElement>();
 
@@ -82,11 +87,12 @@ import {chatMessageHash} from './artifact-links.ts';
   let body = $derived(plain ? draft : active ? replaceBlock(text, active, draft) : text);
   let rendered = $derived(markdownBlocks(text).map(sanitized));
   let blocks = $derived(active ? opened : rendered);
-  let dirty = $derived(title !== (record?.title ?? '') || body !== (record?.text ?? ''));
+  let dirty = $derived(uncertain || (!file && conflict) || title !== (record?.title ?? '') || body !== (record?.text ?? ''));
   let historical = $derived(Boolean(version && version !== original?.revisionId));
-  // Changes too large for the browser to send while the page closes could only be lost, so leaving asks first.
-  let stranded = $derived(Boolean(dirty && !conflict && !historical &&
-    !(file ? fileLeavesWithSave(fileBytes(record, body)) : leavesWithSave(title.trim() || untitled, body))));
+  // An unconfirmed operation, a conflict or unfinished IME input cannot safely be sent on exit.
+  let stranded = $derived(!historical && (file
+    ? dirty && !conflict && !fileLeavesWithSave(fileBytes(record, body))
+    : writing || dirty && (composing || conflict || uncertain || error === 'saveError' || !leavesWithSave(title.trim() || untitled, body))));
 
   const cleaned = new Map<string, string>();
   // Only what Markdown produces is kept, and nothing is loaded from another address.
@@ -102,6 +108,10 @@ import {chatMessageHash} from './artifact-links.ts';
   }
 
   function apply(value: ArtifactText) {
+    timer.cancel();
+    saves.reject();
+    uncertain = false;
+    restoreRequest = undefined;
     record = original = value;
     targetId = value.id;
     title = value.title;
@@ -130,7 +140,11 @@ import {chatMessageHash} from './artifact-links.ts';
       apply(latest);
       // A document opens the version it was asked for. A file opens the version that is current, whatever version
       // named it.
-      if (!file && revisionId && revisionId !== latest.revisionId) await selectVersion(revisionId);
+      if (!file && revisionId) {
+        if (revisionId !== latest.revisionId && !await selectVersion(revisionId)) return false;
+        showVersions = true;
+        onToolsChange(true);
+      }
       return true;
     } catch {
       if (alive && generation === requestGeneration) error = 'loadError';
@@ -183,6 +197,8 @@ import {chatMessageHash} from './artifact-links.ts';
     void document.fonts.ready.then(() => { if (alive && sourceField) size(sourceField); });
     return () => {
       alive = false;
+      timer.cancel();
+      composed?.();
       window.removeEventListener('pagehide', leave);
       window.removeEventListener('pointerdown', press, true);
       window.removeEventListener('pointerup', release, true);
@@ -214,42 +230,70 @@ import {chatMessageHash} from './artifact-links.ts';
     active = {index, start, end, trailing};
   }
 
-  // Every save writes a version. Explicit saves run at once; the automatic ones wait for a defocus or a disconnect.
-  async function persist(renamed = false): Promise<boolean> {
-    flush();
-    if (writing || loading || conflict || historical) return false;
-    if (!dirty) return Boolean(record);
-    const capturedTitle = file ? title : title.trim() || untitled;
-    const capturedText = body;
-    const initialTitle = title;
+  const currentDraft = () => ({title: title.trim() || untitled, text: body});
+
+  async function writeDocument() {
+    for (let item; (item = saves.next(record));) {
+      const {title: name, text: content, request} = item;
+      const saved = record
+        ? await documentText.save(record, name, content, request)
+        : await documentText.create(name, content, request);
+      // Moving a block can discard an IME pre-edit. Wait for the final input before merging.
+      if (alive && composing) await new Promise<void>(resolve => { composed = resolve; });
+      if (!alive) return false;
+      uncertain = false;
+      const merged = saves.accept(saved, currentDraft());
+      if (!merged) {
+        conflict = true;
+        saves.reject();
+        return false;
+      }
+      if (merged.text !== body) showMerged(merged.text);
+      title = merged.title;
+      const nameChanged = record ? saved.title !== record.title : saved.title !== untitled;
+      record = original = saved;
+      targetId = saved.id;
+      if (nameChanged) onTitle(saved.title);
+      if (saved.changed !== false || nameChanged) onChange(nameChanged);
+    }
+    return true;
+  }
+
+  async function persist(explicit = false): Promise<boolean> {
+    if (!alive || loading || conflict || historical || composing) return false;
+    timer.cancel();
+    if (!file) {
+      if (!dirty && !writing) {
+        if (explicit) saves.endVersion();
+        return Boolean(record);
+      }
+      saves.enqueue(currentDraft(), explicit);
+      // The running writer will consume this snapshot after applying the previous receipt.
+      if (writing) return false;
+    } else {
+      if (writing || !record) return false;
+      if (!dirty) return true;
+    }
     writing = true;
     error = undefined;
     let settled!: () => void;
     settling = new Promise<void>(resolve => { settled = resolve; });
     try {
-      const saved = record
-        ? await store.save(record, capturedTitle, capturedText)
-        : await documentText.create(capturedTitle, capturedText);
+      if (!file) return await writeDocument();
+      const saved = await fileText.save(record!, title, body);
       if (!alive) return false;
-      // A model may have edited the document before this save landed. Only edits made since submission
-      // should be replayed on top of the reply, before a queued save uses its revision as the new base.
-      if (!file && saved.text !== capturedText) {
-        const merged = mergeText(capturedText, saved.text, body, true);
-        if (merged === undefined) {
-          conflict = true;
-          return false;
-        }
-        if (merged !== body) showMerged(merged);
-      }
-      const nameChanged = renamed || Boolean(!file && record && saved.title !== record.title);
       record = original = saved;
       targetId = saved.id;
-      if (title === initialTitle) title = saved.title;
-      if (nameChanged) onTitle(saved.title);
-      versions = undefined;
-      onChange(nameChanged);
+      onChange(false);
       return true;
     } catch (reason) {
+      if (!file) {
+        // Validation and concurrency errors reject the candidate. A timeout, broken connection
+        // or server error can hide a committed save: replay exactly that operation first.
+        uncertain = !(reason instanceof ArtifactError && reason.status >= 400 && reason.status < 500 && reason.status !== 408);
+        if (!uncertain) saves.reject();
+        timer.cancel();
+      }
       if (reason instanceof ArtifactError && reason.status === 409) conflict = true;
       else error = 'saveError';
       return false;
@@ -257,24 +301,47 @@ import {chatMessageHash} from './artifact-links.ts';
       writing = false;
       settling = undefined;
       settled();
-      const again = queued;
-      queued = false;
-      // A defocus during a save was turned away, so its changes are saved once the save has ended.
-      if (again && alive && dirty) void persist();
+      if (queued) {
+        queued = false;
+        if (alive && dirty) void persist();
+      }
     }
   }
 
-  // Clicking a control of the editor moves the focus there and starts the save. The action waits for that save instead
-  // of being turned away by it.
   async function settle() {
     while (settling) await settling;
   }
 
-  // A defocus during a running save is kept until that save has ended. A page being left is not kept: the browser
-  // reports such a save as failed although it delivers it.
   function automatic(later: boolean) {
-    if (!writing) void persist();
-    else if (later) queued = true;
+    if (file && writing) queued ||= later;
+    else if (file || error !== 'saveError') void persist();
+  }
+
+  function explicitSave() {
+    // A click on Save also blurs the block. Capture it once, as an explicit submission.
+    if (held) { held = false; commit(); }
+    return persist(true);
+  }
+
+  function schedule() {
+    if (file || !alive || conflict || historical || loading) return;
+    if (!dirty && !writing) timer.cancel();
+    else timer.input(() => automatic(true));
+  }
+
+  function input() {
+    if (file) return;
+    if (error === 'saveError' && !uncertain) error = undefined;
+    // Svelte updates the bound value after the input handler.
+    queueMicrotask(schedule);
+  }
+
+  function finishComposition() {
+    if (!composing) return;
+    composing = false;
+    composed?.();
+    composed = undefined;
+    queueMicrotask(schedule);
   }
 
   // A pointer that is still pressed may be about to choose where the focus goes. The block that is left waits until
@@ -303,7 +370,7 @@ import {chatMessageHash} from './artifact-links.ts';
   // Any defocus of the block that is edited leaves it: the block joins the document and a version is written.
   function defocus(event: FocusEvent) {
     // Moving the editor to a different index while restoring its caret also blurs the old textarea.
-    if (event.target !== sourceField || !active || caret) return;
+    if (event.target !== sourceField || !active || caret || composing) return;
     leaveOrHold();
   }
 
@@ -341,7 +408,6 @@ import {chatMessageHash} from './artifact-links.ts';
     title = value;
     // A file of Markdown that is renamed to other text is its Markdown as text from then on.
     if (!isMarkdown(value, file?.mediaType)) draft = text;
-    versions = undefined;
     onTitle(value);
     onChange(true);
   }
@@ -357,7 +423,7 @@ import {chatMessageHash} from './artifact-links.ts';
     await settle();
     if (!alive || writing || conflict || historical) return t('saveError');
     title = value;
-    if (await persist(true) && !dirty) return;
+    if (await persist() && !dirty) return;
     return t('saveError');
   }
 
@@ -366,28 +432,53 @@ import {chatMessageHash} from './artifact-links.ts';
   export async function requestClose() {
     flush();
     await settle();
-    if (!alive || writing) return;
+    if (!alive || writing || composing) return;
     if (dirty && !historical) closing = true;
     else onClose();
   }
 
-  async function selectVersion(next: string): Promise<boolean> {
+  // A new preview must not evict a pending or failed draft. The user can still retry or discard it.
+  export async function canReplace(): Promise<boolean> {
+    flush();
+    await settle();
+    if (!alive || writing || composing || conflict || error === 'saveError' || error === 'restoreError') return false;
+    if (dirty && !historical && !await persist()) return false;
+    return alive && !dirty && !writing && !composing && !conflict;
+  }
+
+  // A card can name another exact save of an already open document. Its old head may no longer be current.
+  export async function openRevision(next?: string): Promise<boolean> {
+    if (file || !alive) return false;
+    if (!next) {
+      if (historical || (loading && (revisionId || record))) return openLatest();
+      return true;
+    }
+    if (!await selectVersion(next, true)) return false;
+    showVersions = true;
+    onToolsChange(true);
+    return true;
+  }
+
+  async function selectVersion(next: string, refreshHead = false): Promise<boolean> {
     if (!targetId) return false;
     flush();
     await settle();
     if (!alive || writing) return false;
-    if (dirty && !historical && (!await persist() || dirty)) return false;
+    if (conflict || composing || (dirty && !historical && (error === 'saveError' || !await persist() || dirty))) return false;
+    commit();
     const generation = ++requestGeneration;
     loading = true;
     try {
-      const value = await store.load(kept, next);
+      const [value, latest] = await Promise.all([store.load(kept, next), refreshHead ? store.load(kept) : original]);
       if (!alive || generation !== requestGeneration) return false;
+      if (refreshHead && latest && latest.title !== original?.title) onTitle(latest.title);
+      original = latest;
       record = value;
       title = value.title;
       text = value.text;
       // A plain text file that is only read stands as the version that was chosen says.
       if (file && !isMarkdown(value.title, file.mediaType)) draft = value.text;
-      version = next;
+      version = next === latest?.revisionId ? undefined : next;
       error = undefined;
       return true;
     } catch {
@@ -399,22 +490,27 @@ import {chatMessageHash} from './artifact-links.ts';
   }
 
   async function openLatest() {
-    if (!targetId || writing || loading) return;
+    if (!targetId || writing || composing) return false;
+    const generation = ++requestGeneration;
     loading = true;
     try {
       const latest = await store.load(kept);
-      if (alive) apply(latest);
+      if (!alive || generation !== requestGeneration) return false;
+      if (!file && title !== latest.title) onTitle(latest.title);
+      apply(latest);
+      return true;
     } catch {
-      if (alive) error = 'loadError';
+      if (alive && generation === requestGeneration) error = 'loadError';
+      return false;
     } finally {
-      loading = false;
+      if (alive && generation === requestGeneration) loading = false;
     }
   }
 
   // The version history stays open after a choice. On a phone the sheet closes instead, so the chosen version shows.
   function chooseVersion(next: string, after?: () => void) {
-    if (next !== original?.revisionId) {
-      void selectVersion(next).then(shown => { if (shown) after?.(); });
+    if (!file || next !== original?.revisionId) {
+      void selectVersion(next, !file).then(shown => { if (shown) after?.(); });
     } else if (historical) {
       void openLatest();
     } else {
@@ -422,43 +518,23 @@ import {chatMessageHash} from './artifact-links.ts';
     }
   }
 
-  async function loadVersions() {
-    if (!targetId || listing) return;
-    listing = true;
-    try {
-      const items = await store.versions(kept);
-      if (alive) versions = items;
-    } catch {
-      if (alive) {
-        showVersions = false;
-        error = 'loadError';
-      }
-    } finally {
-      listing = false;
+  async function toggleVersions() {
+    if (showVersions || file || historical) {
+      showVersions = !showVersions;
+      return;
     }
+    flush();
+    await settle();
+    if (!alive || conflict || composing || writing || error === 'saveError') return;
+    if (dirty && (!await persist() || dirty)) return;
+    if (alive) showVersions = true;
   }
-
-  function toggleVersions() {
-    showVersions = !showVersions;
-  }
-
-  // Who made a version. The history is one timeline for the user, Chat and Ambient, so each version says its maker;
-  // one recorded before the service kept this says nothing.
-  function maker(value: ArtifactVersion) {
-    return value.maker === 'user' ? t('byUser') : value.maker === 'chat' ? t('byChat')
-      : value.maker === 'ambient' ? t('byAmbient') : '';
-  }
-
-  // Every save resets the list, so it is read whenever it is shown without one and no save is running.
-  $effect(() => {
-    if (showVersions && targetId && !versions && !writing) void loadVersions();
-  });
 
   // A chat that carries the artifact opens at the message that carries it last. What is written is saved first, as
   // before any other action of the tools, and the page stays where it is where that save did not go through.
   async function openUse(use: ArtifactUse, tools: {compact: boolean; close: () => void}, element: HTMLButtonElement) {
     const hash = chatMessageHash(use);
-    if (!hash) return;
+    if (!hash || composing) return;
     flush();
     // A block that still holds the focus, as in a browser that gives none to a clicked button, is left as by a defocus.
     if (active) {
@@ -466,7 +542,7 @@ import {chatMessageHash} from './artifact-links.ts';
       automatic(true);
     }
     await settle();
-    if (alive && dirty && !historical && !conflict) await persist();
+    if (alive && dirty && !historical && !conflict && error !== 'saveError') await persist();
     await settle();
     if (!alive || (dirty && !historical)) return;
     // On a phone the tools are a sheet over the page, which goes first.
@@ -477,14 +553,19 @@ import {chatMessageHash} from './artifact-links.ts';
   }
 
   async function restore() {
-    if (!targetId || !version || !original || writing) return;
+    if (!targetId || !version || !original || writing || loading) return;
     writing = true;
     try {
-      const saved = await store.restore(original, version);
+      if (!file && (restoreRequest?.base !== original.revisionId || restoreRequest.revision !== version)) {
+        restoreRequest = {base: original.revisionId, revision: version, operationId: crypto.randomUUID()};
+      }
+      const saved = file ? await fileText.restore(original, version)
+        : await documentText.restore(original, version, restoreRequest!.operationId);
       if (alive) {
+        const renamed = !file && saved.title !== original.title;
         apply(saved);
-        versions = undefined;
-        onChange();
+        if (renamed) onTitle(saved.title);
+        onChange(renamed);
       }
     } catch {
       if (alive) error = 'restoreError';
@@ -496,7 +577,7 @@ import {chatMessageHash} from './artifact-links.ts';
   async function ask(instruction: string) {
     flush();
     await settle();
-    if (!alive || file) return;
+    if (!alive || file || conflict || composing || error === 'saveError') return;
     if (dirty && !await persist()) return;
     if (targetId && original && !dirty) onEdit({kind:'document', id:targetId, revisionId:original.revisionId, instruction});
   }
@@ -516,7 +597,7 @@ import {chatMessageHash} from './artifact-links.ts';
   async function linkTarget(): Promise<ArtifactTarget | undefined> {
     flush();
     await settle();
-    if (!alive || writing || conflict) return;
+    if (!alive || writing || conflict || composing || (!file && error === 'saveError')) return;
     if (!record || dirty) {
       if (historical || !await persist() || dirty) return;
     }
@@ -633,7 +714,7 @@ import {chatMessageHash} from './artifact-links.ts';
       follow(event, link);
       return;
     }
-    if (historical || loading || !bodyField || target === sourceField) return;
+    if (historical || loading || composing || !bodyField || target === sourceField) return;
     if (String(window.getSelection?.() ?? '')) return;
     const child = blockElement(target);
     if (child) {
@@ -658,6 +739,11 @@ import {chatMessageHash} from './artifact-links.ts';
 
   // The document can be reached by keyboard: Enter opens its first block.
   function keyBody(event: KeyboardEvent) {
+    if (!file && !historical && (event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      if (!event.isComposing && !event.repeat) void explicitSave();
+      return;
+    }
     if (event.target !== bodyField || historical || loading || active) return;
     if (event.key !== 'Enter' && event.key !== ' ') return;
     event.preventDefault();
@@ -733,7 +819,7 @@ import {chatMessageHash} from './artifact-links.ts';
             <button type="button" class="artifact-btn quiet" onclick={() => closing = false}>{t('cancel')}</button>
             <button type="button" class="artifact-btn" onclick={onClose}>{t('discard')}</button>
             <button type="button" class="artifact-btn primary" disabled={writing || conflict}
-              onclick={async () => { if (await persist() && !dirty) onClose(); }}>{t('save')}</button>
+              onclick={async () => { if (await explicitSave() && !dirty) onClose(); }}>{t('save')}</button>
           </div>
         </div>
       {/if}
@@ -751,7 +837,7 @@ import {chatMessageHash} from './artifact-links.ts';
       {/if}
       {#if historical}
         <div class="artifact-alert">
-          <p>{t('oldVersion')}</p>
+          <p>{t('oldVersion')}{#if !file} {t('restoreHint')}{/if}</p>
           <div class="artifact-actions">
             <button type="button" class="artifact-btn" disabled={loading || writing} onclick={openLatest}>{t('openCurrent')}</button>
             <button type="button" class="artifact-btn primary" disabled={loading || writing} onclick={restore}>
@@ -777,7 +863,8 @@ import {chatMessageHash} from './artifact-links.ts';
         {/if}
       {:else}
       {#snippet editor()}
-        <textarea class="doc-source" bind:this={sourceField} bind:value={draft} onfocusout={defocus}
+        <textarea class="doc-source" bind:this={sourceField} bind:value={draft} onfocusout={defocus} oninput={input}
+          oncompositionstart={() => { if (!file) composing = true; }} oncompositionend={finishComposition}
           maxlength="1000000" spellcheck="true" aria-label={t('markdown')} placeholder={record || typed ? undefined : t('bodyPlaceholder')}></textarea>
       {/snippet}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex (The document is reached with Tab.) -->
@@ -795,10 +882,16 @@ import {chatMessageHash} from './artifact-links.ts';
       {/if}
       <div class="artifact-actions status">
         <small class="artifact-note" aria-live="polite">
-          {#if !historical}{writing ? t('saving') : dirty ? t('unsaved') : ''}{/if}
+          {#if !historical}
+            {#if writing}{t('saving')}
+            {:else if dirty}{t('unsaved')}
+            {:else if !file && record}{t('saved')}{#if savedAt} <TimeText value={savedAt} locale={$language} />{/if}
+            {/if}
+          {/if}
         </small>
-        {#if dirty && !historical}
-          <button type="button" class="artifact-btn quiet artifact-end" onclick={() => void persist()} disabled={writing || conflict}>{t('save')}</button>
+        {#if !historical && (dirty || !file && record)}
+          <button type="button" class="artifact-btn quiet artifact-end" onclick={() => void explicitSave()}
+            disabled={loading || conflict || composing || Boolean(file && writing)}>{t(dirty || writing ? 'save' : 'endVersion')}</button>
         {/if}
       </div>
       {#if !file && !historical && (record || dirty)}
@@ -824,20 +917,9 @@ import {chatMessageHash} from './artifact-links.ts';
       <button type="button" class="tool-row tool-expander" aria-expanded={showVersions} onclick={toggleVersions}>
         <Icon name="tasks" /><span>{t('versions')}</span><Icon name="chevron" />
       </button>
-      {#if showVersions}
-        <div class="versions" role="group" aria-label={t('versions')}>
-          {#if !versions}
-            <p role="status">{t('loading')}</p>
-          {:else}
-            {#each versions as entry (entry.revisionId)}
-              <button type="button" class="tool-row version" disabled={loading}
-                onclick={() => chooseVersion(entry.revisionId, close.compact ? close.close : undefined)}>
-                <span>{file ? entry.title : documentName(entry.title)}</span>
-                <small>{#if entry.revisionId === original?.revisionId}{t('current')}{:else}{maker(entry)}{#if maker(entry) && entry.at !== undefined} · {/if}{#if entry.at === undefined}{t('version', {number: String(entry.ordinal)})}{:else}<TimeText value={entry.at} locale={$language} />{/if}{/if}</small>
-              </button>
-            {/each}
-          {/if}
-        </div>
+      {#if showVersions && original && (!close.compact || sheet)}
+        <ArtifactHistory where={kept} current={original.revisionId} selected={record} disabled={loading || writing || conflict}
+          onselect={next => chooseVersion(next, close.compact ? close.close : undefined)} />
       {/if}
       {#if targetId}
         <ArtifactUses kind={file ? 'file' : 'document'} id={targetId} active={close.compact ? sheet : toolsOpen}
@@ -898,11 +980,6 @@ import {chatMessageHash} from './artifact-links.ts';
     background:var(--agent-surface);font:14px/1.56 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
   .tool-note{padding:2px 8px;font-size:12px;white-space:nowrap}
   .status .artifact-note{padding:0;min-height:19px}
-  .versions{max-height:min(46vh,380px);overflow:auto;display:grid;gap:1px;padding-inline-start:12px}
-  .version{justify-content:space-between}
-  .version span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .version small{flex:none;color:var(--agent-text-muted)}
-  .versions p{margin:0;padding:6px 8px;font-size:13px;color:var(--agent-text-muted)}
   .tools-saved{margin:0;padding:2px 8px 6px;font-size:12px;color:var(--agent-text-muted);white-space:nowrap}
   .visually-hidden{position:absolute;clip-path:inset(50%);height:1px;width:1px;overflow:hidden;white-space:nowrap}
 </style>

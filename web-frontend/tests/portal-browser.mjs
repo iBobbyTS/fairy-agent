@@ -194,7 +194,14 @@ try {
   // What the Portal asks for: the searches of the list, and the requests that find the resource a file is renamed as.
   const artifactQueries = [];
   const resourceRequests = [];
-  // Document saves reach the service as one PATCH per version; one that mentions a slow save answers late.
+  // Each write carries its editor, logical operation and boundary, including saves sent on page exit.
+  const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+  function savedContent({editSessionId, operationId, saveKind, ...content}) {
+    assert.match(editSessionId, uuid);
+    assert.match(operationId, uuid);
+    assert.ok(saveKind === 'auto' || saveKind === 'explicit');
+    return content;
+  }
   const documentSaves = [];
   let documentSaveArrived;
   const firstRevision = {revisionId: 'rev-1', title: 'Weekly plan', createdAt: '2026-12-04T10:00:00Z'};
@@ -356,7 +363,7 @@ try {
         return;
       }
       if (request.method === 'GET' && id.endsWith('/revisions')) {
-        response.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify({items: artifactRevisions}));
+        response.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify({items: artifactRevisions.toReversed()}));
         return;
       }
       if (request.method === 'PATCH') {
@@ -367,11 +374,11 @@ try {
         documentSaveArrived?.();
         // A save the service refuses is reported, and what was typed stays in the editor.
         if (change.markdown.includes('refused on leaving')) {
-          response.writeHead(500, {'content-type': 'application/json'}).end('{}');
+          response.writeHead(422, {'content-type': 'application/json'}).end('{}');
           return;
         }
         Object.assign(artifactDocuments[id], change, {revisionId: 'rev-' + (documentSaves.length + 2)});
-        artifactRevisions.push({revisionId: artifactDocuments[id].revisionId, title: change.title, createdAt: '2026-12-10T02:00:00Z'});
+        if (id === 'doc-1') artifactRevisions.push({revisionId: artifactDocuments[id].revisionId, title: change.title, createdAt: '2026-12-10T02:00:00Z'});
         const reply = () => response.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(artifactDocuments[id]));
         if (change.markdown.includes('slow save')) setTimeout(reply, 800); else reply();
         return;
@@ -803,10 +810,7 @@ try {
     assert.equal(await source.inputValue(), '# Weekly plan');
     assert.equal(await caret(), 'Weekly plan');
     // A save leaves no status text: the time of the last save lives in the tools column.
-    const saved = () => panelDesktop.waitForFunction(() => {
-      const note = document.querySelector('.artifact-pane:not([hidden]) .status .artifact-note');
-      return Boolean(note) && note.textContent.trim() === '';
-    });
+    const saved = () => pane.locator('.status .artifact-note:visible').filter({hasText: 'All changes saved'}).waitFor();
     const versions = desktopPanel.locator('.versions');
     // Rename stands in the tools column above Download. In its place it opens a field with the name, as the list
     // shows it: with its extension, and with the name without the extension selected, so that what is typed replaces
@@ -838,7 +842,7 @@ try {
     await nameField.press('Enter');
     await nameField.waitFor({state: 'detached'});
     await saved();
-    assert.deepEqual(documentSaves, [{baseRevisionId: 'rev-1', title: 'Weekly plan v2.md', markdown: '# Weekly plan\n'}]);
+    assert.deepEqual(documentSaves.map(savedContent), [{baseRevisionId: 'rev-1', title: 'Weekly plan v2.md', markdown: '# Weekly plan\n'}]);
     await desktopPanel.getByRole('tab', {name: 'Weekly plan v2.md'}).waitFor();
     // The list is where the name is read, so it shows the new name at once.
     await shelf.getByRole('button', {name: 'Weekly plan v2.md'}).waitFor();
@@ -859,7 +863,7 @@ try {
     assert.equal(documentSaves.length, 1);
     assert.equal(await desktopPanel.getByRole('tab', {name: 'Weekly plan v2'}).count(), 1);
     assert.equal(await shownTools().getByRole('button', {name: 'Rename'}).evaluate(node => document.activeElement === node), true);
-    // The editor writes a version when it loses focus or its page is left. Typing alone writes nothing.
+    // Defocus and leaving still save immediately. Typing alone waits three seconds.
     await documentBody.locator('h1').click();
     await source.fill('# Weekly plan\n\nFirst note');
     await panelDesktop.waitForTimeout(2200);
@@ -869,7 +873,7 @@ try {
     await tab.click();
     await saved();
     assert.equal(documentSaves.length, 2);
-    assert.deepEqual(documentSaves[1], {baseRevisionId: 'rev-3', title: 'Weekly plan v2.md', markdown: '# Weekly plan\n\nFirst note'});
+    assert.deepEqual(savedContent(documentSaves[1]), {baseRevisionId: 'rev-3', title: 'Weekly plan v2.md', markdown: '# Weekly plan\n\nFirst note'});
     // Leaving a block by clicking another one saves the first and opens the second. The click lands although the
     // block it leaves changes height, and what was written in place of the heading becomes the blocks it names.
     const head = '# Weekly plan v2\n\nAnother line\n\nand another\n\n';
@@ -887,6 +891,9 @@ try {
     await saved();
     assert.equal(documentSaves.length, 4);
     assert.equal(documentSaves[3].markdown, head + 'Second note');
+    assert.equal(documentSaves[3].saveKind, 'explicit');
+    assert.equal(new Set(documentSaves.map(save => save.editSessionId)).size, 1);
+    assert.equal(new Set(documentSaves.map(save => save.operationId)).size, 4);
     // A control that is clicked right after editing starts a save with its own click and still works: the version
     // history opens on that click and lists every version, and so does the form that asks for an edit.
     let written = documentSaves.length;
@@ -894,7 +901,8 @@ try {
     await source.fill('Fourth note');
     await desktopPanel.getByRole('button', {name: 'Version history'}).click();
     await versions.getByRole('button', {name: /Current version/}).waitFor();
-    assert.equal(await versions.getByRole('button').count(), written + 2);
+    assert.equal(await versions.locator('.version').count(), written + 2);
+    assert.notEqual(documentSaves.at(-1).editSessionId, documentSaves[3].editSessionId);
     await desktopPanel.getByRole('button', {name: 'Version history'}).click();
     await documentBody.getByText('Fourth note').click();
     await source.fill('Fifth note');
@@ -973,7 +981,7 @@ try {
     await panelDesktop.goto('about:blank');
     await created;
     await delay(300);
-    assert.deepEqual(documentSaves.slice(written), [{title: 'Untitled document.md', markdown: 'Written without leaving the editor'}]);
+    assert.deepEqual(documentSaves.slice(written).map(savedContent), [{title: 'Untitled document.md', markdown: 'Written without leaving the editor'}]);
     // A document that is being created is named the same way. Its name is saved at once, so the document exists from
     // its name, and the tab of the new document carries it.
     await panelDesktop.goto(origin + '/#artifacts');
@@ -989,7 +997,7 @@ try {
     await nameField.press('Enter');
     await nameField.waitFor({state: 'detached'});
     await saved();
-    assert.deepEqual(documentSaves.slice(written), [{title: 'Named before it was written.md', markdown: ''}]);
+    assert.deepEqual(documentSaves.slice(written).map(savedContent), [{title: 'Named before it was written.md', markdown: ''}]);
     await desktopPanel.locator('.artifact-tab.active').filter({hasText: 'Named before it was written'}).waitFor();
     await desktopPanel.getByRole('button', {name: 'Close Named before it was written'}).click();
     // Changes too large for the browser to send while the page closes ask before the page is left.
@@ -1205,9 +1213,9 @@ try {
     await shownTools().getByRole('button', {name: 'Version history'}).click();
     await desktopPanel.locator('.versions').getByRole('button', {name: /Current version/}).click();
     assert.equal(await shownTools().getByRole('button', {name: 'Version history'}).getAttribute('aria-expanded'), 'true');
-    assert.equal(await desktopPanel.locator('.versions').getByRole('button').count(), artifactRevisions.length);
+    assert.equal(await desktopPanel.locator('.versions .version').count(), artifactRevisions.length);
     // Every version is listed under its name with the extension.
-    for (const name of await desktopPanel.locator('.versions').getByRole('button').allInnerTexts()) assert.match(name, /^.+\.md\n/);
+    for (const name of await desktopPanel.locator('.versions .version').allInnerTexts()) assert.match(name, /^.+\.md\n/);
     // Under the version history the tools count the chats that carry the document and unfold them, the one that carried
     // it last first. A chat opens at the message that carries the document last in it.
     const uses = () => desktopPanel.locator('aside.artifact-tools .uses');
@@ -1363,6 +1371,206 @@ try {
     await panelDesktop.close();
   }
 
+  // A card can name a save inside an open version. Compare exact saves and restore one without
+  // replacing the group head. If the restore reply goes missing, retry the same operation.
+  const historyPage = await browser.newPage({viewport: {width: 1280, height: 820}, locale: 'en-US'});
+  try {
+    await historyPage.clock.install();
+    const {id} = linkedDocument;
+    const versionId = crypto.randomUUID();
+    const points = ['First', 'Pinned', 'Latest'].map((label, i) => ({...linkedDocument, versionId,
+      revisionId: crypto.randomUUID(), markdown: label + ' body', title: label, createdBy: 'user',
+      createdAt: '2026-12-04T10:0' + i + ':00Z', saveCount: 1}));
+    const [start, pinned, end] = points;
+    let current = end;
+    const groups = [{...end, startedAt: start.createdAt, saveCount: points.length}];
+    const restores = [];
+    const requests = [];
+    const path = '/api/chat/artifacts/' + id;
+    await historyPage.route(url => url.pathname === path, route => {
+      if (route.request().method() === 'PATCH') {
+        const change = route.request().postDataJSON();
+        current = {...current, revisionId: crypto.randomUUID(), markdown: change.markdown, changed: true};
+        groups.unshift(current);
+        return route.fulfill({json: current});
+      }
+      const revision = new URL(route.request().url()).searchParams.get('revisionId');
+      const value = revision ? [...points, ...groups].find(point => point.revisionId === revision) : current;
+      return value ? route.fulfill({json: value}) : route.fulfill({status: 404});
+    });
+    await historyPage.route(url => url.pathname === path + '/revisions', route => {
+      const group = new URL(route.request().url()).searchParams.get('versionId');
+      requests.push(group);
+      return route.fulfill({json: {items: group === versionId ? points.toReversed() : groups}});
+    });
+    await historyPage.route(url => url.pathname === path + '/restore', route => {
+      restores.push(route.request().postDataJSON());
+      if (restores.length === 1) {
+        current = {...pinned, versionId: crypto.randomUUID(), revisionId: crypto.randomUUID(), restoredFrom: pinned.revisionId};
+        groups.unshift(current);
+        return route.fulfill({status: 503, json: {}});
+      }
+      return route.fulfill({json: {...current, replayed: true, changed: true}});
+    });
+    await historyPage.goto(origin + '/#artifacts');
+    await historyPage.getByRole('button', {name: 'New Markdown document'}).waitFor();
+    const panel = historyPage.locator('aside.artifact-panel');
+    const body = panel.locator('.document-body');
+    const versions = panel.locator('aside.artifact-tools .versions');
+    const open = revisionId => historyPage.evaluate(detail => document.dispatchEvent(
+      new CustomEvent('fairy:open-artifact', {detail})), {kind: 'document', id, revisionId});
+    await open(pinned.revisionId);
+    await body.getByText('Pinned body').waitFor();
+    await versions.locator('.points [aria-current=true]').getByText('Pinned.md').waitFor();
+    assert.deepEqual(requests, [null, versionId]);
+    assert.equal(await versions.locator('.version').count(), 3);
+    const expand = versions.getByRole('button', {name: '3 saves'});
+    await expand.click();
+    assert.equal(await versions.locator('.version').count(), 1);
+    await expand.click();
+    const old = versions.locator('.points .version').filter({hasText: 'First.md'});
+    await old.click();
+    await body.getByText('First body').waitFor();
+    await open(pinned.revisionId);
+    await body.getByText('Pinned body').waitFor();
+    assert.equal(await panel.getByRole('tab').count(), 1);
+    await versions.getByRole('checkbox', {name: /Latest.md/}).check();
+    await versions.getByRole('checkbox', {name: /Pinned.md/}).check();
+    await panel.getByRole('button', {name: 'Compare (2/2)'}).click();
+    const comparison = panel.getByRole('dialog', {name: 'Compare saves'});
+    await comparison.locator('pre.removed').filter({hasText: 'Pinned body'}).waitFor();
+    await comparison.locator('pre.added').filter({hasText: 'Latest body'}).waitFor();
+    await comparison.getByRole('button', {name: 'Close'}).click();
+    const restore = panel.getByRole('button', {name: 'Restore this version'});
+    await restore.click();
+    await panel.getByRole('alert').waitFor();
+    await restore.click();
+    await versions.getByText(/Restored from/).waitFor();
+    assert.equal(restores.length, 2);
+    assert.match(restores[0].operationId, uuid);
+    assert.deepEqual(restores[0], {baseRevisionId: end.revisionId, revisionId: pinned.revisionId, operationId: restores[0].operationId});
+    assert.deepEqual(restores[1], restores[0]);
+    assert.equal(await panel.getByRole('button', {name: 'Open latest'}).count(), 0);
+    assert.equal(await body.innerText(), 'Pinned body');
+    // Selecting the current row returns to live editing, even after the next autosave moves the head.
+    await versions.locator('.version').filter({hasText: 'Latest.md'}).click();
+    await body.getByText('Latest body').waitFor();
+    await versions.getByRole('button', {name: /Current version/}).click();
+    await body.getByText('Pinned body').click();
+    const source = body.locator('.doc-source');
+    await source.fill('After restoring');
+    await historyPage.clock.fastForward(3_100);
+    await panel.locator('.status').getByText('All changes saved', {exact: false}).waitFor();
+    assert.equal(current.markdown, 'After restoring');
+    assert.equal(await source.isEditable(), true);
+    assert.equal(await restore.count(), 0);
+  } finally {
+    await historyPage.close();
+  }
+
+  // A composition can outlast the autosave timer. An explicit boundary during the first request must
+  // neither send overlapping requests nor include text entered after the shortcut.
+  const writing = await browser.newPage({viewport: {width: 1200, height: 820}, locale: 'en-US'});
+  try {
+    await writing.clock.install();
+    const doc = {...linkedDocument, versionId: 'first', markdown: 'Start'};
+    const changes = [];
+    const first = Promise.withResolvers();
+    await writing.route('**/api/chat/artifacts/' + doc.id, async route => {
+      if (route.request().method() === 'GET') return route.fulfill({json: doc});
+      const change = route.request().postDataJSON();
+      changes.push(change);
+      if (changes.length === 1) await first.promise;
+      Object.assign(doc, {revisionId: 'point-' + changes.length, markdown: change.markdown, changed: true});
+      await route.fulfill({json: doc});
+    });
+    await writing.goto(origin + '/#artifacts/document/' + doc.id);
+    const panel = writing.locator('aside.artifact-panel');
+    const source = panel.locator('.doc-source');
+    const saved = () => panel.locator('.status').getByText('All changes saved', {exact: false}).waitFor();
+    await panel.locator('.document-body').getByText('Start').click();
+    await source.dispatchEvent('compositionstart');
+    await source.fill('pre-edit');
+    await writing.clock.fastForward(3_500);
+    await source.press('Control+s');
+    assert.equal(changes.length, 0);
+    await source.dispatchEvent('compositionend');
+    const arrived = writing.waitForRequest(request => request.method() === 'PATCH', {timeout: 5000});
+    await source.fill('输入');
+    await writing.clock.fastForward(3_100);
+    assert.equal((await arrived).postDataJSON().markdown, '输入');
+    await source.fill('At the boundary');
+    await source.press('Control+s');
+    await source.fill('After the boundary');
+    await writing.clock.fastForward(3_100);
+    assert.equal(changes.length, 1);
+    first.resolve();
+    await saved();
+    assert.deepEqual(changes.map(({markdown, saveKind, baseRevisionId}) => [markdown, saveKind, baseRevisionId]), [
+      ['输入', 'auto', 'rev-3'], ['At the boundary', 'explicit', 'point-1'], ['After the boundary', 'auto', 'point-2'],
+    ]);
+    assert.equal(changes[0].editSessionId, changes[1].editSessionId);
+    assert.notEqual(changes[1].editSessionId, changes[2].editSessionId);
+    assert.equal(await source.inputValue(), 'After the boundary');
+    assert.ok(await source.evaluate(field => document.activeElement === field));
+    await source.press('Meta+s');
+    await source.press('Control+s');
+    await writing.clock.fastForward(31_000);
+    assert.equal(changes.length, 3);
+    await source.fill('Another version');
+    await writing.clock.fastForward(3_100);
+    await saved();
+    assert.notEqual(changes[2].editSessionId, changes[3].editSessionId);
+    assert.equal(await panel.getByRole('tab').count(), 1);
+    await panel.getByRole('button', {name: 'End this version'}).click();
+    assert.equal(changes.length, 4);
+  } finally {
+    await writing.close();
+  }
+
+  // The first POST committed but lost its response. A retry must recover its ID, then PATCH newer input.
+  const creating = await browser.newPage({viewport: {width: 1200, height: 820}, locale: 'en-US'});
+  try {
+    await creating.clock.install();
+    const creates = [], updates = [];
+    const doc = {...linkedDocument, title: 'Untitled document.md', markdown: 'First draft', versionId: 'created'};
+    await creating.route('**/api/chat/artifacts', route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      creates.push(route.request().postDataJSON());
+      return creates.length === 1 ? route.fulfill({status: 503, json: {}})
+        : route.fulfill({json: {...doc, changed: true, replayed: true}});
+    });
+    await creating.route('**/api/chat/artifacts/' + doc.id, route => {
+      const change = route.request().postDataJSON();
+      updates.push(change);
+      return route.fulfill({json: {...doc, markdown: change.markdown, revisionId: 'updated', changed: true}});
+    });
+    await creating.goto(origin + '/#artifacts');
+    await creating.getByRole('button', {name: 'New Markdown document'}).click();
+    const panel = creating.locator('aside.artifact-panel');
+    const source = panel.locator('.doc-source');
+    await source.waitFor();
+    await creating.clock.fastForward(31_000);
+    assert.equal(creates.length, 0);
+    await source.fill('First draft');
+    await creating.clock.fastForward(3_100);
+    await panel.getByRole('alert').waitFor();
+    await source.fill('Newer draft');
+    await panel.getByRole('button', {name: 'Try again'}).click();
+    await panel.locator('.status').getByText('All changes saved', {exact: false}).waitFor();
+    assert.equal(creates.length, 2);
+    assert.deepEqual(creates[1], creates[0]);
+    assert.equal(creates[0].markdown, 'First draft');
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].baseRevisionId, doc.revisionId);
+    assert.equal(updates[0].markdown, 'Newer draft');
+    assert.equal(updates[0].editSessionId, creates[0].editSessionId);
+    assert.notEqual(updates[0].operationId, creates[0].operationId);
+    assert.equal(await panel.locator('.artifact-tab').count(), 1);
+  } finally {
+    await creating.close();
+  }
+
   // While the reply is in flight a different block can already be in use. The next save must extend the
   // returned revision, including changes made by Chat, without discarding what was typed in the meantime.
   const collaborating = await browser.newPage({viewport: {width: 1100, height: 820}, locale: 'en-US'});
@@ -1408,9 +1616,9 @@ try {
     await tab.click();
     second.resolve();
     await body.getByText('From Ambient').waitFor();
-    await panel.locator('.status button').waitFor({state: 'detached'});
+    await panel.locator('.status').getByText('All changes saved', {exact: false}).waitFor();
     assert.deepEqual(await body.locator('.doc-block').allInnerTexts(), ['From Ambient', 'From Chat', 'Today', 'Queued edit']);
-    assert.deepEqual(changes, [
+    assert.deepEqual(changes.map(savedContent), [
       {baseRevisionId: 'rev-2', title: 'Backlog', markdown: '# Today\n\nDraft'},
       {baseRevisionId: 'team', title: 'Team backlog', markdown: 'From Chat\n\n# Today\n\nFirst edit!'},
       {baseRevisionId: 'shared', title: 'Team backlog', markdown: 'From Ambient\n\nFrom Chat\n\n# Today\n\nQueued edit'},
@@ -1536,6 +1744,13 @@ try {
     assert.deepEqual(await previewTabs(), ['report.pdf']);
     await previewRow(/Backlog/).click();
     await previewPanel.getByText('kept when the preview is replaced').waitFor();
+    // A failed save must not let a preview replacement silently discard the draft.
+    await previewPanel.locator('.document-body').getByText('kept when the preview is replaced').click();
+    await previewSource.fill('refused on leaving');
+    await previewRow(/report\.pdf/).click();
+    await previewPanel.getByRole('alert').waitFor();
+    assert.deepEqual(await previewTabs(), ['Backlog.md']);
+    await previewPanel.getByText('refused on leaving').waitFor();
     // The library is put back as it was for the tests that follow.
     artifactRevisions.length = previewRevisionsBefore;
     documentSaves.length = previewSavesBefore;

@@ -35,8 +35,13 @@
   let t = $derived((key: keyof typeof artifactText, values?: Record<string, string>) =>
     translate($language, artifactText[key], values));
   let resolved = $state<Record<string, {title?: string; unavailable?: boolean}>>({});
-  let editors = $state<Record<string, {requestClose: () => void}>>({});
-  let creatingEditor = $state<{requestClose: () => void}>();
+  type Editor = {
+    requestClose: () => void;
+    canReplace?: () => Promise<boolean>;
+    openRevision?: (revisionId?: string) => Promise<boolean>;
+  };
+  let editors = $state<Record<string, Editor>>({});
+  let creatingEditor = $state<ReturnType<typeof ArtifactDocument>>();
   let picking = $state(false);
   let dialog = $state<HTMLDialogElement>();
   let tabList = $state<HTMLDivElement>();
@@ -137,10 +142,20 @@
     return target.kind === 'email_draft' ? 'mail' : target.kind === 'file' ? 'artifact-file' : 'artifact-document';
   }
 
+  // A click on a card is a new request, even if an earlier click named the same revision: the editor may
+  // since have returned to latest. Pinning the tab itself is not a request to navigate.
+  export async function prepareOpen(target: ArtifactTarget, replacing?: ArtifactTarget) {
+    const pending = replacing ? editors[artifactTabKey(replacing)]?.canReplace?.()
+      : target.kind === 'document' && !targets.includes(target)
+        ? editors[artifactTabKey(target)]?.openRevision?.(target.revisionId) : undefined;
+    if (pending && !await pending) return false;
+    return !creating || !creatingEditor || creatingEditor.canReplace();
+  }
+
   function close(target: ArtifactTarget) {
     const key = artifactTabKey(target);
     const index = targets.findIndex(item => artifactTabKey(item) === key);
-    if (index === active && editors[key]) editors[key].requestClose();
+    if ((!creating && index === active || target.kind === 'document') && editors[key]) editors[key].requestClose();
     else onClose(target);
   }
 
@@ -155,15 +170,10 @@
   }
 
   // The button beside the tools button in the artifact page's tab bar closes every tab, each as its own close button
-  // does: the editor that is shown is asked about unsaved changes first, so that keeping them keeps its tab, and the
-  // others close at once.
+  // does. An unsaved document keeps its tab even when a different tab is visible.
   function closeAll() {
-    if (creating) {
-      for (const target of targets) onClose(target);
-      closeCreating();
-    } else {
-      for (const target of targets) close(target);
-    }
+    for (const target of targets) close(target);
+    if (creating) closeCreating();
   }
 
   // Leaving the artifact page on a phone closes the open artifact like a tab, so an editor can ask about unsaved changes first.
