@@ -1,6 +1,6 @@
 import { artifactItems, checkOutputs, outputDeclarations, outputItems, reference, type Output, type PublishedFile } from './execution-files.mjs';
 import { addAbortListener } from 'node:events';
-import { defineTool } from '@deepseek-ai/dsh-tools';
+import { defineTool } from '../../../../packages/runtime/tools.mjs';
 import {
   createBrokerClient, hash, isSafeFilename, isTransferBytes, isWorkspaceGeneration, readScope, runInWorkspace,
   type DeclaredOutput, type ScopeInput, type WorkspaceScope,
@@ -19,7 +19,7 @@ type Tracking = { sessionId: string; ids: string[]; retiring?: boolean; turnWork
 type Delivery = DeclaredOutput & { declaration: Output };
 type InputAccess = { file: ChatFile; open: () => Promise<AsyncIterable<Buffer>> };
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '../../../../packages/runtime/llm.mjs' {
   interface MessageSourceMap {
     [NATIVE_CONTEXT]: { kind: typeof NATIVE_CONTEXT; generation: string };
   }

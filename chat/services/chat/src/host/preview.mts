@@ -1,5 +1,5 @@
 import { sidecar } from './sidecar.mjs';
-import { defineTool } from '@deepseek-ai/dsh-tools';
+import { defineTool } from '../../../../packages/runtime/tools.mjs';
 
 export async function inspectWidget(socketPath: string, source: string, signal: AbortSignal) {
   const program = source.trim();

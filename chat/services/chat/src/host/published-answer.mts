@@ -1,5 +1,5 @@
-import type { SessionEvent } from '@deepseek-ai/dsh-session';
-import { defineTool } from '@deepseek-ai/dsh-tools';
+import type { SessionEvent } from '../../../../packages/runtime/session.mjs';
+import { defineTool } from '../../../../packages/runtime/tools.mjs';
 
 export const PUBLISH_PART = 'publish_answer_part';
 const kind = 'chat-answer-part';

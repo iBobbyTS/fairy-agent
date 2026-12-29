@@ -1,5 +1,5 @@
-import { defineTool } from '@deepseek-ai/dsh-tools';
-import type { SessionId } from '@deepseek-ai/dsh-session';
+import { defineTool } from '../../../../packages/runtime/tools.mjs';
+import type { SessionId } from '../../../../packages/runtime/session.mjs';
 import { identifier, type createDelegations, type Target } from './delegations.mjs';
 
 type Delegations = Pick<ReturnType<typeof createDelegations>, 'remote' | 'enqueue' | 'get'>;

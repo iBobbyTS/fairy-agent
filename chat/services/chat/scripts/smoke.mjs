@@ -237,6 +237,6 @@ if (process.env.CHAT_SANDBOX_PROBE === '1') {
   assert.deepEqual(inherited.rows, result.rows);
   assert.deepEqual(inherited.interactions, []);
   assert.equal(inherited.busy, false);
-  console.log('Native DSH ran Python without approval. Fork retained the result without rerunning it.');
+  console.log('Fairy ran Python without approval. Fork retained the result without rerunning it.');
 }
 console.log('Restore endpoint', original.replace(origin, ''));

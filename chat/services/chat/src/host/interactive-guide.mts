@@ -1,5 +1,5 @@
-import type { Agent } from '@deepseek-ai/dsh-agent';
-import { defineTool } from '@deepseek-ai/dsh-tools';
+import type { Agent } from '../../../../packages/runtime/index.mjs';
+import { defineTool } from '../../../../packages/runtime/tools.mjs';
 import type { Personalization } from './personalization.mjs';
 import { isDeepSeekChat } from './provider-tools.mjs';
 

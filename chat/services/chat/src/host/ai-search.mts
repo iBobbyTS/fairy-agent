@@ -1,4 +1,4 @@
-import { ReasoningEffortId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm';
+import { ReasoningEffortId, type GenerateOptions, type StreamChunk } from '../../../../packages/runtime/llm.mjs';
 import { z } from 'zod';
 import type { Highlight } from './search.mjs';
 import { compactMinutes } from './chat-references.mjs';

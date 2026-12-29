@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AskUserQuestionAnswer, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions';
+import type { AskUserQuestionAnswer, AskUserQuestionItem } from '../../../../packages/runtime/index.mjs';
 
 interface Question {
   id: string;

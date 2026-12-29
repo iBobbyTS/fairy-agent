@@ -65,7 +65,7 @@ export function createResourceUploads(directory: string, files: ReturnType<typeo
       const scope = uploadScope(job.owner, target);
       try {
         const upload = await uploads.complete(scope, job.id, { signal: lifetime.signal });
-        // The current DSH store streams a second copy before the staging file can be released.
+        // The current attachment store streams a second copy before the staging file can be released.
         const volume = await statfs(directory, { bigint: true });
         if (volume.bavail * volume.bsize < BigInt(upload.bytes)) {
           throw new UploadError(507, 'insufficient_space', 'More space is needed to save this upload.');

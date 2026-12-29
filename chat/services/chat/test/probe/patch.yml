@@ -1,3 +1,0 @@
-- insert:
-    - id: agent-chat-probe
-      name: /app/test/probe/observer.mjs

@@ -1,5 +1,5 @@
-import { defineTool } from '@deepseek-ai/dsh-tools';
-import type { JsonValue } from '@deepseek-ai/dsh-util-values';
+import { defineTool } from '../../../../packages/runtime/tools.mjs';
+import type { JsonValue } from '../../../../packages/runtime/index.mjs';
 import type { ScheduledTask, ScheduledTasksService } from './scheduled-tasks.mjs';
 
 const output = {

@@ -1,12 +1,7 @@
-import type { Context } from '@deepseek-ai/cordis';
-import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { FairyRuntime, Agent } from '../../../../packages/runtime/index.mjs';
 import { BlockAssembler, createSystemMessage, isAgentLoopRequest, LlmError,
-  type GenerateOptions, type RequestMessage, type StreamChunk } from '@deepseek-ai/dsh-llm';
+  type GenerateOptions, type RequestMessage, type StreamChunk } from '../../../../packages/runtime/llm.mjs';
 import { READ_CHAT_EXCERPT_TOOL, SEARCH_CHATS_TOOL } from './chat-search.mjs';
-
-declare module '@deepseek-ai/dsh-llm/types' {
-  interface LlmRequestPurposeMap { 'chat-tool-closure': true }
-}
 
 const lookups = new Set<string>([SEARCH_CHATS_TOOL, READ_CHAT_EXCERPT_TOOL]);
 const instruction = [
@@ -16,7 +11,6 @@ const instruction = [
   'Do not invent actions, request another tool, or output call syntax.',
 ].join(' ');
 
-// The runtime-context source is contributed by the loop at runtime, not by dsh-llm.
 function runtimeContext(message: RequestMessage) {
   const kind: string | undefined = message.source?.kind;
   return message.role === 'user' && kind === 'runtime-context';
@@ -108,7 +102,7 @@ async function* guardToolReply(stream: AsyncIterable<StreamChunk>, prepare: () =
     }
     if (!blocked || chunk.type === 'usage') yield chunk;
   }
-  // DSH otherwise defaults a missing finish to stop. Never infer admission from EOF.
+  // Never infer successful completion from EOF.
   if (!finish) throw new LlmError('The model stream ended without a finish.', 'STREAM_CLOSED');
   const incomplete = scanning && pending.length > 0;
   if (finish.reason.kind === 'error' || finish.reason.kind === 'aborted') {
@@ -157,8 +151,8 @@ async function* answerOnly(stream: AsyncIterable<StreamChunk>): AsyncIterable<St
   yield { type: 'finish', reason: { kind: 'stop' } };
 }
 
-export function registerToolClosure(ctx: Context, activeTurn: (agent: Agent) => object | undefined) {
-  // Give each physical request its own DSH attempt, stream, and final usage. The
+export function registerToolClosure(ctx: FairyRuntime, activeTurn: (agent: Agent) => object | undefined) {
+  // Give each physical request its own model attempt, stream, and final usage. The
   // loop's retry boundary is used only to start the new answer-only request; the
   // original dispatch is never invoked a second time, even if admission changes.
   const attempts = new WeakMap<AbortSignal, 'spent' | {
@@ -182,7 +176,7 @@ export function registerToolClosure(ctx: Context, activeTurn: (agent: Agent) => 
   ctx.on('llm/stream', (options, next) => {
     if (!isAgentLoopRequest(options)) return next();
     const { sessionId, provider, model, signal } = options;
-    const agent = sessionId && ctx.agents.get(sessionId);
+    const agent = sessionId ? ctx.agents.get(sessionId) : undefined;
     const route = agent && agent.model.current();
     const turn = agent && route?.provider === provider && route.model === model && activeTurn(agent);
     const attempt = signal && attempts.get(signal);

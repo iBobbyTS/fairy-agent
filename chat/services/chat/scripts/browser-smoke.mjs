@@ -69,7 +69,7 @@ try {
   browser = undefined;
 
   const offline = await (await fetch(base + path)).json();
-  assert.equal(offline.busy, true, 'The DSH turn must still be active after the browser exits.');
+  assert.equal(offline.busy, true, 'The Fairy turn must still be active after the browser exits.');
   const deadline = Date.now() + 90000;
   let settled;
   do {

@@ -17,6 +17,7 @@ import * as ambient from "../ambient/src/search-providers.mjs";
 
 import {projectionWriter} from "../model-management/src/projections.mjs";
 import {openAssignments} from "../model-management/src/assignments.mjs";
+import {createRuntime} from "../chat/packages/runtime/index.mjs";
 import {readModelProjection} from "../chat/services/chat/dist/host/model-projection.mjs";
 import {createModelSelector} from "../ambient/src/model.mjs";
 
@@ -35,9 +36,10 @@ test("published search order, exclusions and cooldowns agree on both surfaces", 
   assignments.update([model], {chat: selection, ambient: selection, memory: {models: [], defaultModel: null}});
   const providers = {project: async () => ({[model.provider]: {}})};
   const publish = projectionWriter({directories, assignments, providers});
-  const ctx = {get() {}, llm: {listProviders: () => [{id: model.provider}]}};
-  const reader = readModelProjection(ctx, () => {}, join(directories.chat, "models.json"));
-  const select = createModelSelector(ctx, {AMBIENT_MODEL_PROJECTION: join(directories.ambient, "models.json")});
+  const chatRuntime = createRuntime(), ambientRuntime = createRuntime();
+  t.after(() => Promise.all([chatRuntime.dispose(), ambientRuntime.dispose()]));
+  const reader = readModelProjection(chatRuntime, () => {}, join(directories.chat, "models.json"));
+  const select = createModelSelector(ambientRuntime, {AMBIENT_MODEL_PROJECTION: join(directories.ambient, "models.json")});
   assert.deepEqual(chat.searchTools, ambient.searchTools);
   for (const [order, now, expected] of [
     [defaultOrder, until - 1, "deepseek"],
@@ -55,6 +57,10 @@ test("published search order, exclusions and cooldowns agree on both surfaces", 
     assert.equal(select.search(), undefined);
     assert.equal((await reader.catalog()).defaultModel, model.id);
     assert.equal((await select()).model, model.model);
+    for (const runtime of [chatRuntime, ambientRuntime]) {
+      assert.equal((await runtime.llm.resolveModelInfo(model.provider, model.model)).id, model.model);
+      await assert.rejects(runtime.llm.resolveModelInfo(model.provider, "unassigned"), {code: "MODEL_UNAVAILABLE"});
+    }
   }
 });
 

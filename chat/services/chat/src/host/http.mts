@@ -7,8 +7,8 @@ import type { loadModelSettings } from './model-settings.mjs';
 import type { createModelProviders } from './model-providers.mjs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import type { Context } from '@deepseek-ai/cordis';
-import type { LlmReasoningEffortInfo } from '@deepseek-ai/dsh-llm';
+import type { FairyRuntime } from '../../../../packages/runtime/index.mjs';
+import type { LlmReasoningEffortInfo } from '../../../../packages/runtime/llm.mjs';
 import type { project } from './projection.mjs';
 import type { TranscriptCursor } from './transcript.mjs';
 import { GET as wiki } from './openui-media/wiki.mjs';
@@ -250,7 +250,7 @@ function admit(req: IncomingMessage) {
   return new URL(req.url, 'http://' + authority).pathname;
 }
 
-export function startHttp(ctx: Context, chat: ChatRoutes) {
+export function startHttp(ctx: FairyRuntime, chat: ChatRoutes) {
   const appOrigin = sandboxOrigin(process.env.CHAT_HTML_SANDBOX_ORIGIN);
   if (process.env.CHAT_HTML_SANDBOX_ORIGIN && !appOrigin) throw new Error('Invalid Chat HTML sandbox origin.');
   if (appOrigin) ctx.systemPrompt.section({ name: 'chat-html-app', order: 82, interpolate: false, text: appPrompt });

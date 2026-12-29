@@ -10,8 +10,6 @@ cd "$service"
 export PATH="$HOME/.local/replay/bin:$HOME/.local/bin:$repo/chat/node_modules/.bin:$PATH"
 export PLAYWRIGHT_BROWSERS_PATH="$HOME/.agent-work/tooling/playwright/transfer" PYTHONDONTWRITEBYTECODE=1
 tooling=$repo/.agent-work/tooling/windows-dev
-vendor=$tooling/vendor-8ffd58929c4b/node_modules
-runtime=sha256:8ffd58929c4bedac83ff826b15a36fb81fba8cd45eab4c7cb31c3c61675a4e1b
 docker=(docker.exe --context desktop-linux)
 case $action in
   shell) cd "$repo"; exec bash --noprofile --norc -i ;;
@@ -54,13 +52,6 @@ task=$service/executor/task
 key=$(cd "$task"; sha256sum Dockerfile runner.py capabilities.py file-guide.md | sha256sum | cut -c1-64)
 tag=fairy-dev-local:task-$key
 if [[ $action == setup ]]; then
-  if [[ ! -e $vendor/dsh-codex ]]; then
-    mkdir -p "$vendor" "$session/vendor"
-    "${docker[@]}" run --rm --pull never --read-only --network none --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges --entrypoint tar "$runtime" -C /opt/fairy/dsh/node_modules/dsh-codex -cf - package.json cordis.patch.yml lib node_modules LICENSE | tar --no-same-owner -xf - -C "$session/vendor"
-    [[ -d $session/vendor/lib && ! -e $vendor/dsh-codex ]]
-    mv -T "$session/vendor" "$vendor/dsh-codex"
-    ln -s "$repo/chat/node_modules/@deepseek-ai" "$vendor/@deepseek-ai"
-  fi
   build_task(){
     tar -C "$task" -cf - Dockerfile runner.py capabilities.py file-guide.md |
       "${docker[@]}" build --progress plain --tag "$tag" -
@@ -137,7 +128,7 @@ if [[ $action == bench ]]; then
   echo "Offline benchmark verified"; exit
 fi
 node -e 'if(+process.versions.node.split(".")[0]<24)process.exit(1)'
-[[ -x $repo/chat/node_modules/.bin/dsh && -d $vendor/dsh-codex/lib ]] || { echo "Missing Chat dependencies. See Windows setup." >&2; exit 1; }
+[[ -x $repo/chat/node_modules/.bin/tsc && -f $repo/chat/packages/runtime/index.mjs ]] || { echo "Missing Chat dependencies. See Windows setup." >&2; exit 1; }
 if [[ $action == setup || $action == doctor || $action == smoke ]]; then
   [[ -f $tooling/$key.id ]] || { echo "Run setup to build the task image." >&2; exit 1; }
   image=$(<"$tooling/$key.id")
@@ -148,7 +139,7 @@ if [[ $action == setup || $action == doctor ]]; then
   node -v; npm -v; python -V; git --version
   "${docker[@]}" version --format "Docker Server {{.Server.Version}}"
   "${docker[@]}" compose version
-  "${docker[@]}" image inspect "$runtime" --format "Pinned Chat: {{.Id}}"
+  node --input-type=module -e 'import {createRuntime} from "../../packages/runtime/index.mjs"; await createRuntime().dispose()'
   echo "Local task: $image"
   node --input-type=module -e 'import {chromium,webkit} from "playwright";for (const engine of [chromium,webkit]){const b=await engine.launch(); console.log(engine.name(),b.version()); await b.close()}'
   run image-tests "${docker[@]}" run -i --rm --pull never --network none --read-only --user 20001:20001 --cap-drop ALL --security-opt no-new-privileges --memory 1g --memory-swap 1g --pids-limit 128 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,uid=20001,gid=20001,mode=0700 --tmpfs /work:rw,nosuid,nodev,size=256m,uid=20001,gid=20001,mode=0700 --entrypoint /usr/bin/python3 "$image" -I -B - <"$task/test_image.py"
@@ -159,10 +150,14 @@ app=$session/tree/services/chat
 mkdir -p "$app" "$session/home"
 ln -s "$repo/chat/node_modules" "$repo/chat/packages" "$session/tree/"
 cp -a src runtime scripts executor package.json tsconfig.host.json tsconfig.ui.json vite.config.ts "$app/"
+if [[ ! -f $app/runtime/tokenizer/tokenizer.json ]]; then
+  ln -s "$repo/memory/services/memory/tokenizer" "$app/runtime/tokenizer"
+fi
 export HOME=$session/home npm_config_offline=true
 cd "$app"
 if [[ $action == debug ]]; then
   run build-host tsc -p tsconfig.host.json --inlineSourceMap --inlineSources --sourceRoot "file://$service/src/host/"
+  run build-prompt node scripts/build.mjs --prompt
   run build-ui npm run build:ui
 else
   run build npm run build
@@ -176,7 +171,7 @@ case $action in
     share=$(wslpath -u "${2:?Pass Windows project path}")
     share=$(realpath "$share")/.agent-work/tmp
     mkdir -p "$share"
-    run smoke node "$here/local.mjs" smoke "$app" "$vendor" "$share" "$image" ;;
-  start|debug) node "$here/local.mjs" "$action" "$app" "$vendor" ;;
+    run smoke node "$here/local.mjs" smoke "$app" "$share" "$image" ;;
+  start|debug) node "$here/local.mjs" "$action" "$app" ;;
 esac
 echo "$action passed"

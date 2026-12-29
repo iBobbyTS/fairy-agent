@@ -8,28 +8,19 @@ import { documentKey, fileKey, lastUses, newest, type ArtifactUse, type ChatUse 
 import { load as loadSqliteVec } from 'sqlite-vec';
 import { createDocuments, structuredDocument } from './documents.mjs';
 import { ARTIFACT_SAVED, ARTIFACT_UNSAVED, createArtifactEdits } from './artifact-edits.mjs';
-import type { JsonValue } from '@deepseek-ai/dsh-util-values';
-import type {} from '@deepseek-ai/dsh-compaction';
-import type {} from '@deepseek-ai/dsh-token-meter';
+import type { JsonValue, FairyRuntime, AgentHandle, CreateAgentOptions, ModelSelection, AskUserQuestionAnswer } from '../../../../packages/runtime/index.mjs';
 import { clipExcerpt, frozenReferences, localMinute, referenceBlock, referenceTargets, type ChatReference } from './chat-references.mjs';
 import { readFileSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import type { Context } from '@deepseek-ai/cordis';
-import type {} from '@deepseek-ai/dsh-credentials';
-import type { AgentHandle, CreateAgentOptions, ModelSelection } from '@deepseek-ai/dsh-agent';
-import { createUserMessage, type LlmAttemptId, type ContentBlock, type UserMessage } from '@deepseek-ai/dsh-llm';
-import { buildForkSeed, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session';
-import type {} from '@deepseek-ai/dsh-session-query';
-import type {} from '@deepseek-ai/dsh-system-prompt';
-import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools';
+import { createUserMessage, type LlmAttemptId, type ContentBlock, type UserMessage } from '../../../../packages/runtime/llm.mjs';
+import { buildForkSeed, SessionId, SessionLogOffset } from '../../../../packages/runtime/session.mjs';
+import { defineTool, type ToolDefinition, AgentToolRegistry } from '../../../../packages/runtime/tools.mjs';
 import { convertTimeTool } from './convert-time.mjs';
 import { calculateTool } from './calculate.mjs';
 import { previewTool } from './preview.mjs';
 import { createInteractiveGuide } from './interactive-guide.mjs';
-import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
-import type { AskUserQuestionAnswer } from '@deepseek-ai/dsh-user-questions';
 import { loadPersonalization, personalizationPrompt, type Personalization } from './personalization.mjs';
 import { historySourceId } from './history-sources.mjs';
 import { dreamClient, dreamTurn, memoryAdmin, registerMemoryPrompt, updateMemory, visibleDreams, type DreamClient } from './dream-client.mjs';
@@ -73,9 +64,6 @@ import { createResourceLibrary } from './resource-library.mjs';
 import { AMBIENT_REQUEST, DELEGATION_NOTICE, createDelegations } from './delegations.mjs';
 import { ambientMessageSearch, delegationTools } from './delegation-tools.mjs';
 
-export const name = 'agent-chat';
-export const inject = ['agentLoop', 'agents', 'sessions', 'sessionQuery', 'systemPrompt', 'tools', 'userQuestions', 'llm', 'attachments', 'compaction', 'tokenMeter'];
-
 const official = process.env.CHAT_MODEL_PROVIDER === 'deepseek-official';
 const route = {
   provider: official ? 'deepseek-official' : 'opencode-go',
@@ -111,6 +99,7 @@ interface BranchState {
   queue: QueuedMessage[];
   queueActive?: string;
   queuePromotion?: string;
+  promoted: Set<string>;
   queueOwner?: { threadId: string; branchId: string };
   // Set while a turn that a scheduled task started in this existing chat runs.
   scheduledTurn?: boolean;
@@ -208,9 +197,9 @@ export function memoryPreferencesTool(client: Pick<DreamClient, 'preferences'>,
   });
 }
 
-// DSH snapshots the tool registry before agent/pre-step. Do not also register these
+// Keep turn-scoped tools separate. Do not register these
 // tools unconditionally: an inherited definition would survive a revoked permission.
-export function registerTurnTools(ctx: Context, connectors: ReturnType<typeof createConnectorTools>['tools'],
+export function registerTurnTools(ctx: FairyRuntime, connectors: ReturnType<typeof createConnectorTools>['tools'],
   native?: ToolDefinition, delegate?: ToolDefinition, guide?: ReturnType<typeof createInteractiveGuide>,
   preferences?: ToolDefinition) {
   const registry = new AgentToolRegistry();
@@ -251,9 +240,9 @@ function evidence(hits: ChatReference[], nextCursor?: number) {
   };
 }
 
-export function apply(ctx: Context) {
-  const home = process.env.DSH_HOME;
-  if (home === undefined) throw new Error('DSH_HOME is required for the Chat thread index.');
+export function configureChat(ctx: FairyRuntime) {
+  const home = ctx.home;
+  if (home === undefined) throw new Error('FAIRY_HOME is required for the Chat thread index.');
   const store = new ThreadStore(join(home, 'chat-threads.json'));
   const resourceCatalog = createResourceCatalog(join(home, 'chat-resources.sqlite'));
   ctx.effect(() => () => resourceCatalog.close());
@@ -341,7 +330,7 @@ export function apply(ctx: Context) {
     signal.throwIfAborted();
     if (!available(threadId)) return { status: 'failed' as const, detail: 'The chat of this task was deleted or archived.' };
     const startSeq = state.agent.session.seq;
-    const stop = () => state.task?.abort();
+    const stop = () => { state.task?.abort(); state.agent.cancel({ kind: 'user' }); };
     signal.addEventListener('abort', stop, { once: true });
     try {
       submit(state, thread.id, branch.id, 'Scheduled task: ' + task.name + '\n\n' + task.prompt, { scheduledTurn: true });
@@ -423,7 +412,7 @@ export function apply(ctx: Context) {
     const cached = fileReferences.get(sessionId);
     if (cached) return cached;
     const pending = (async (): Promise<BranchContent> => {
-      using cut = await ctx.sessionQuery.observeSession(SessionId(sessionId), { projectionMode: 'none' });
+      using cut = await ctx.sessions.observeSession(SessionId(sessionId));
       const { rows } = project(cut.events, { busy: true, canStop: false, draft: null, interactions: [],
         filesForMessage: files.forMessage });
       const times = new Map(cut.events.map(event => [Number(event.seq), event.time]));
@@ -701,11 +690,12 @@ export function apply(ctx: Context) {
   const taskTools = scheduledTaskTools(scheduledTasks, sessionId =>
     scheduledSessions.has(SessionId(sessionId)) ? undefined : store.threads.find(thread =>
       thread.branches.some(branch => branch.sessionId === sessionId))?.id);
-  const taskToolNames = new Set(taskTools.map(tool => tool.name));
-  for (const tool of taskTools) {
-    allowedTools.push(tool.name);
-    ctx.tools.register(tool);
-  }
+  // No human is available to answer questions or authorize changes to schedules in a background run.
+  const interactive = new AgentToolRegistry();
+  const interactiveNames = [QUESTION_TOOL, ...taskTools.map(tool => tool.name)];
+  interactive.register(withToolDescription(ctx.tools.get(QUESTION_TOOL)!));
+  for (const tool of taskTools) interactive.register(withToolDescription(tool));
+  allowedTools.push(...taskTools.map(tool => tool.name));
   ctx.systemPrompt.context({
     name: 'chat-date', order: 87, interpolate: false, required: true, text: () => chatDateContext(),
   });
@@ -753,7 +743,7 @@ export function apply(ctx: Context) {
     const cached = searchCache.get(id);
     if (cached) return cached;
     const lookup = (async () => {
-      using cut = await ctx.sessionQuery.observeSession(id, { projectionMode: 'none' });
+      using cut = await ctx.sessions.observeSession(id);
       return searchableMessages(cut.events);
     })().catch(error => {
       if (searchCache.get(id) === lookup) searchCache.delete(id);
@@ -784,7 +774,7 @@ export function apply(ctx: Context) {
   modelSettings.onChange(summaries.invalidate);
   modelSettings.onChange(queueRetries.changed);
   ctx.effect(() => queueRetries.close);
-  ctx.on('agent/pre-step', async ({ agent, messages, signal, modelSelection }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
     const state = states.get(agent.id);
     if (!state) return next();
     const attachmentRemoved = () => messages.some(message => files.hasRemovedAttachment(message.id));
@@ -808,31 +798,13 @@ export function apply(ctx: Context) {
         if (scope && !scope.references.some(item => item.id === ref.id && item.through === ref.through)) scope.references.unshift(ref);
       }
     }
-    const previous = agent.session.requestHeader();
-    if (previous && messages.length && ctx.compaction && ctx.tokenMeter && !signal.aborted) {
-      const model = await ctx.llm.resolveModelInfo(modelSelection.provider ?? route.provider, modelSelection.model ?? route.model);
-      const added = messages.reduce((total, message) => total + Math.max(ctx.tokenMeter.estimateMessage(message),
-        message.content.reduce((bytes, block) => bytes + (block.type === 'text' ? Buffer.byteLength(block.text) : block.type === 'image' ? 8192 : 0), 0)), 0);
-      const pressure = ctx.tokenMeter.measure(agent.session).totalTokens;
-      const capacity = model.context?.contextWindow ?? Infinity;
-      // Match the Chat compaction profile's headroom when admitting another user message.
-      const threshold = Math.min(capacity * 0.8, capacity - 1024 - (model.defaultMaxTokens ?? 0));
-      if (added && pressure < threshold && pressure + added >= threshold) {
-        try {
-          await ctx.compaction.compactIfNeeded(agent, 'context-overflow', signal);
-        } catch {
-          signal.throwIfAborted();
-          ctx.logger.warn('Could not compact Chat history before admitting new input.');
-        }
-      }
-    }
     const decision = await next();
     if (attachmentRemoved()) return { kind: 'reject' };
     if (!nativeExecution || decision.kind !== 'enter' || signal.aborted) return decision;
     const [ready, notice] = await Promise.all([nativeExecution.ready(signal), nativeExecution.observe(agent.id, signal)]);
     state.nativeReady = ready && !nativeExecution.suspended(agent.id);
     if (!notice || signal.aborted) return decision;
-    using cut = await ctx.sessionQuery.observeSession(agent.id, { projectionMode: 'none' });
+    using cut = await ctx.sessions.observeSession(agent.id);
     if (cut.events.some(event => event.type === 'user/message' && event.data.source.kind === NATIVE_CONTEXT &&
         event.data.source.generation === notice.generation)) return decision;
     return { ...decision, messages: [...decision.messages, createUserMessage({
@@ -849,7 +821,7 @@ export function apply(ctx: Context) {
     const existing = answerTimes.get(sessionId);
     if (existing) return existing;
     const lookup = (async () => {
-      using cut = await ctx.sessionQuery.observeSession(sessionId, { projectionMode: 'none' });
+      using cut = await ctx.sessions.observeSession(sessionId);
       return lastAnswerEndAt(cut.events);
     })().catch(() => {
       if (answerTimes.get(sessionId) === lookup) answerTimes.delete(sessionId);
@@ -891,7 +863,7 @@ export function apply(ctx: Context) {
 
   // The artifact_search of a chat follows where the chat is filed. A chat inside a project gets the form that also
   // chooses a scope, swapped in as soon as the chat moves into or out of a project.
-  const searchVariants = new Map<SessionId, { ctx: Context; scoped: boolean; dispose: () => void }>();
+  const searchVariants = new Map<SessionId, { ctx: FairyRuntime; scoped: boolean; dispose: () => void }>();
   function syncSearchVariant(sessionId: SessionId) {
     const entry = searchVariants.get(sessionId);
     if (!entry) return;
@@ -913,10 +885,10 @@ export function apply(ctx: Context) {
     for (const sessionId of searchVariants.keys()) syncSearchVariant(sessionId);
   };
 
-  function setup(agentCtx: Context, agent: AgentHandle['agent']) {
+  function setup(agentCtx: FairyRuntime, agent: AgentHandle['agent']) {
     const preferences = (id?: SessionId) =>
       (id && states.get(id)?.personalization) || personalization.get();
-    // Variable sections follow DSH tool guidance and precede its host-specific metadata.
+    // Variable sections follow the stable tool guidance.
     agentCtx.systemPrompt.section({
       name: 'chat-personalization', order: 9902, interpolate: false,
       text: ({ agent }) => personalizationPrompt(preferences(agent?.id)),
@@ -977,9 +949,10 @@ export function apply(ctx: Context) {
       const thread = threadForSession(agent.id);
       return thread && dream?.current(chatScope(thread));
     } : undefined);
-    providers.setup(agentCtx, allowedTools);
+    providers.setup(agentCtx, allowedTools.filter(name => !interactiveNames.includes(name)));
+    agentCtx.tools.include(interactive);
     for (const name of allowedTools) {
-      if (providerTools.has(name) || turnTools.has(name)) continue;
+      if (providerTools.has(name) || turnTools.has(name) || interactiveNames.includes(name)) continue;
       // The library search of a chat inside a project also chooses a scope.
       const scoped = name === 'artifact_search' && Boolean(currentProject(threadForSession(agent.id)));
       const tool = name === 'artifact_search' ? (scoped ? artifactToolkit.projectSearch : artifactToolkit.search) : ctx.tools.get(name);
@@ -990,7 +963,7 @@ export function apply(ctx: Context) {
     agentCtx.tools.guard(execution =>
       allowedTools.includes(execution.name) && !execution.parent &&
         !(execution.agent && (scheduledSessions.has(execution.agent.id) || states.get(execution.agent.id)?.scheduledTurn) &&
-          taskToolNames.has(execution.name))
+          interactiveNames.includes(execution.name))
         ? undefined : 'This tool is unavailable in this chat.');
   }
 
@@ -1079,7 +1052,7 @@ export function apply(ctx: Context) {
     const state = request.agent && states.get(request.agent.id);
     if (!state) return next();
     const skip: AskUserQuestionAnswer = { answers: request.questions.map(({ id }) => ({ id, selected: [] })) };
-    if (scheduledSessions.has(state.agent.id)) return Promise.resolve(skip);
+    if (scheduledSessions.has(state.agent.id) || state.scheduledTurn) return Promise.resolve(skip);
     const questions = questionView(request.questions);
     if (!questions) return Promise.resolve(skip);
     return requestInteraction(state.interactions, questions, request.signal, () => notify(state), skip);
@@ -1093,6 +1066,10 @@ export function apply(ctx: Context) {
     if (event.type === 'user/message' || event.type === 'tool/result') fileReferences.delete(session.id);
     const state = states.get(session.id);
     if (!state) return;
+    if (event.type === 'user/message' && state.promoted.delete(event.data.id)) {
+      replaceQueue(state, state.queue.filter(item => item.message.id !== event.data.id));
+    }
+    if (event.type === 'turn/end') state.promoted.clear();
     // A connector may have reloaded account permissions while executing this step.
     if (event.type === 'step/end') {
       if (nativeExecution?.suspended(state.agent.id)) state.nativeReady = false;
@@ -1152,7 +1129,7 @@ export function apply(ctx: Context) {
   const loading = new Map<SessionId, Promise<BranchState>>();
   function attach(handle: AgentHandle) {
     const state: BranchState = { agent: handle.agent, handle, interactions: new Map(), watchers: new Set(), draft: null,
-      queue: queues.read(handle.agent.id) ?? [] };
+      promoted: new Set(), queue: queues.read(handle.agent.id) ?? [] };
     states.set(handle.agent.id, state);
     return state;
   }
@@ -1187,10 +1164,14 @@ export function apply(ctx: Context) {
     const resume = initialSelection().then(agentOptions => ctx.agents.resume({ resumeSessionId: branch.sessionId, agentOptions, setup }))
       .then(async handle => {
         const state = attach(handle);
+        const previous = state.agent.session.requestHeader()?.config;
+        if (previous) {
+          try { state.agent.model.select(await modelChoice({}, previous)); }
+          catch (error) { if (!(error instanceof HttpError && error.status === 503)) throw error; }
+        }
         if (state.queue.length) {
           using cut = await observe(state);
-          const submitted = new Set(cut.events.flatMap(event => event.type === 'agent/inbox/spliced'
-            ? event.data.inserted.map(item => item.id) : []));
+          const submitted = new Set(cut.events.flatMap(event => event.type === 'user/message' ? [event.data.id] : []));
           replaceQueue(state, state.queue.filter(item => !submitted.has(item.message.id)));
         }
         state.queueOwner = { threadId, branchId: branch.id };
@@ -1202,7 +1183,7 @@ export function apply(ctx: Context) {
   }
 
   async function observe(state: BranchState) {
-    return ctx.sessionQuery.observeSession(state.agent.id, { projectionMode: 'none' });
+    return ctx.sessions.observeSession(state.agent.id);
   }
 
   async function projected(state: BranchState) {
@@ -1323,7 +1304,7 @@ export function apply(ctx: Context) {
   }
 
   function pendingQueueItem(state: BranchState, id: string) {
-    if (id === state.queueActive || id === state.queuePromotion) return;
+    if (id === state.queueActive || id === state.queuePromotion || state.promoted.has(id)) return;
     return state.queue.find(item => item.message.id === id);
   }
 
@@ -1338,7 +1319,7 @@ export function apply(ctx: Context) {
       artifacts: frozenArtifacts(message.content),
     }));
     return {
-      queued: state.queue.filter(item => item.message.id !== state.queueActive && item.message.id !== state.queuePromotion).map(({ message, files: ids }) => ({
+      queued: state.queue.filter(item => item.message.id !== state.queueActive && item.message.id !== state.queuePromotion && !state.promoted.has(item.message.id)).map(({ message, files: ids }) => ({
         id: message.id, text: textOf(message), files: ids.filter(files.available).map(files.info),
         artifacts: frozenArtifacts(message.content),
       })),
@@ -1479,6 +1460,7 @@ export function apply(ctx: Context) {
         await providers.begin(state.agent);
         if (controller.signal.aborted) return;
         turnTools.set(state.agent, state);
+        interactive.set(state.agent, scheduled ? [] : interactiveNames);
         if (!delegationId) state.captureMemory = captureTurn(journal, threadId, branchId, message.id, scheduled,
           summaries.begin(state.agent.id));
         state.agent.followup(projected);
@@ -1489,8 +1471,9 @@ export function apply(ctx: Context) {
         // Keep unsent messages when there is temporarily no available Chat model.
         holdQueued = Boolean(queued && error instanceof HttpError && error.status === 503);
         state.failed = !controller.signal.aborted;
-        if (state.failed && !holdQueued) console.error('[agent-chat] DSH turn or durability checkpoint failed');
+        if (state.failed && !holdQueued) console.error('[agent-chat] Fairy turn or durability checkpoint failed');
       } finally {
+        interactive.set(state.agent, []);
         turnTools.set(state.agent);
         providers.clear(state.agent);
         await nativeExecution?.finishTurn(state.agent.id).catch(error => {
@@ -2203,17 +2186,9 @@ export function apply(ctx: Context) {
             files.assign(id, queued.files);
             for (const fileId of queued.files) resourceCatalog.recordOrigin(fileId, currentProject(thread)?.id ?? null);
             state.agent.steer({ ...message, source: { kind: STEER_SOURCE } });
-            try {
-              // Checkpoint the inbox before removing its queue entry. Resume deduplicates by message ID.
-              await ctx.sessions.flush(state.agent.session);
-            } catch (error) {
-              if (!state.agent.inbox.remove(queued.message.id)) {
-                state.queue = state.queue.filter(item => item !== queued);
-              }
-              throw error;
-            }
-            state.queue = state.queue.filter(item => item !== queued);
-            replaceQueue(state, state.queue);
+            // Keep the persisted queue item until the steering message is in the session log.
+            // If this turn fails before admission, runQueue handles it as an ordinary pending message.
+            state.promoted.add(id);
             for (const fileId of queued.files.filter(files.available)) queueChatFile(files.info(fileId));
           } finally {
             state.queuePromotion = undefined;
@@ -2232,7 +2207,8 @@ export function apply(ctx: Context) {
           }
           const steering = state.agent.inbox.nextStep.find(message => message.id === id && message.source.kind === STEER_SOURCE);
           if (!steering || !state.agent.inbox.remove(steering.id)) throw new HttpError(409, 'This message is no longer pending.');
-          await ctx.sessions.flush(state.agent.session);
+          state.promoted.delete(id);
+          replaceQueue(state, state.queue.filter(item => item.message.id !== id));
         },
         async continueAnswer(body) {
           dispatchable(state);
@@ -2263,45 +2239,42 @@ export function apply(ctx: Context) {
       };
     },
   });
-  // The local credential provider reads its persisted data before publishing its service.
-  ctx.inject(['credentials'], () => {
-    ctx.effect(() => scheduledTasks.start());
-    if (delegations) ctx.effect(() => delegations.start());
-    if (projection) ctx.effect(() => cooldowns.start());
-    ctx.effect(() => {
-      const controller = new AbortController();
-      const rebuild = (async () => {
-        for (const thread of store.threads) {
+  ctx.effect(() => scheduledTasks.start());
+  if (delegations) ctx.effect(() => delegations.start());
+  if (projection) ctx.effect(() => cooldowns.start());
+  ctx.effect(() => {
+    const controller = new AbortController();
+    const rebuild = (async () => {
+      for (const thread of store.threads) {
+        controller.signal.throwIfAborted();
+        for (const branch of thread.branches) {
+          const refs = await referencesFor(branch.sessionId).catch(() => undefined);
           controller.signal.throwIfAborted();
-          for (const branch of thread.branches) {
-            const refs = await referencesFor(branch.sessionId).catch(() => undefined);
-            controller.signal.throwIfAborted();
-            const live = store.get(thread.id);
-            if (!refs || !live?.branches.some(item => item.sessionId === branch.sessionId)) continue;
-            for (const id of refs.keys()) if (files.available(id)) {
-              const file = files.info(id);
-              resourceCatalog.recordOrigin(id, currentProject(live)?.id ?? null);
-              queueChatFile(file);
-            }
-            await new Promise<void>(resolve => setImmediate(resolve));
+          const live = store.get(thread.id);
+          if (!refs || !live?.branches.some(item => item.sessionId === branch.sessionId)) continue;
+          for (const id of refs.keys()) if (files.available(id)) {
+            const file = files.info(id);
+            resourceCatalog.recordOrigin(id, currentProject(live)?.id ?? null);
+            queueChatFile(file);
           }
-        }
-        if (vectors.embed && embedAttachments) await artifacts.backfill(controller.signal);
-      })().catch(() => {
-        if (!controller.signal.aborted) console.warn('[agent-chat] Could not backfill the file index');
-      });
-      return () => {
-        controller.abort();
-        return rebuild;
-      };
-    });
-    for (const thread of store.threads) {
-      if (typeof thread.firstMessage === 'string') void organize(thread.id).catch(() => console.warn('[agent-chat] Filing unavailable.'));
-      for (const branch of thread.branches) {
-        if (queues.read(branch.sessionId)?.length) {
-          void load(thread.id, branch).catch(error => console.error('[agent-chat] Could not resume queued messages', error));
+          await new Promise<void>(resolve => setImmediate(resolve));
         }
       }
-    }
+      if (vectors.embed && embedAttachments) await artifacts.backfill(controller.signal);
+    })().catch(() => {
+      if (!controller.signal.aborted) console.warn('[agent-chat] Could not backfill the file index');
+    });
+    return () => {
+      controller.abort();
+      return rebuild;
+    };
   });
+  for (const thread of store.threads) {
+    if (typeof thread.firstMessage === 'string') void organize(thread.id).catch(() => console.warn('[agent-chat] Filing unavailable.'));
+    for (const branch of thread.branches) {
+      if (queues.read(branch.sessionId)?.length) {
+        void load(thread.id, branch).catch(error => console.error('[agent-chat] Could not resume queued messages', error));
+      }
+    }
+  }
 }

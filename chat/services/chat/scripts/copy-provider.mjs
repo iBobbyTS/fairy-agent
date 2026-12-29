@@ -4,17 +4,16 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parse } from 'yaml';
 
 try {
   const args = process.argv.slice(2);
   const deepseek = args[0] === '--deepseek';
   if (deepseek) args.shift();
-  const [path = join(process.env.DSH_HOME || join(homedir(), '.dsh'), '.credentials.yaml')] = args;
+  const [path = join(process.env.FAIRY_HOME || join(homedir(), '.fairy'), 'models.json')] = args;
   const key = deepseek ? 'DEEPSEEK_API_KEY' : 'OPENCODE_GO_API_KEY';
   let value;
   try {
-    value = parse(await readFile(path, 'utf8'))?.refs?.[key];
+    value = JSON.parse(await readFile(path, 'utf8'))?.refs?.[key];
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
@@ -29,7 +28,7 @@ try {
   }
   const child = spawn('docker', [
     'compose', ...compose, 'run', '--rm', '-T', '--no-deps',
-    '--entrypoint', 'node', 'chat', '/app/runtime/install-provider.mjs',
+    '--entrypoint', 'node', 'chat', '/app/chat/services/chat/runtime/install-provider.mjs',
   ], { stdio: ['pipe', 'inherit', 'inherit'] });
   child.stdin.on('error', () => {});
   child.stdin.end(JSON.stringify({ refs: { [key]: value } }));
@@ -37,6 +36,6 @@ try {
   if (code !== 0) throw Error();
   console.log(`Installed the ${deepseek ? 'DeepSeek Official' : 'OpenCode Go'} credential in the Chat Docker volume.`);
 } catch {
-  console.error('Could not import the selected provider credential from the local DSH store.');
+  console.error('Could not import the selected provider credential from the local Fairy store.');
   process.exitCode = 1;
 }

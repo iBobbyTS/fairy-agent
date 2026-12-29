@@ -1,9 +1,7 @@
-import type { Context } from '@deepseek-ai/cordis';
-import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
-import { credentialRef, credentialRefConfigured } from '@deepseek-ai/dsh-credentials';
-import { isJsonSchemaRecord, type ToolDefinition } from '@deepseek-ai/dsh-tools';
-import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
+import type { FairyRuntime, Agent } from '../../../../packages/runtime/index.mjs';
+import type { ImageAttachmentRef } from '../../../../packages/runtime/attachments.mjs';
+import { credentialRef, credentialRefConfigured } from '../../../../packages/runtime/llm.mjs';
+import { isJsonSchemaRecord, type ToolDefinition, AgentToolRegistry } from '../../../../packages/runtime/tools.mjs';
 import { NATIVE_DELIVERY } from './native-execution.mjs';
 import { registerToolClosure } from './tool-closure.mjs';
 import { searchTools, type searchProviders, type SearchPolicy, type SearchProvider } from './search-providers.mjs';
@@ -34,8 +32,8 @@ export function withToolDescription(tool: ToolDefinition): ToolDefinition {
 
 export const providerTools = new Set<string>([...searchTools.codex, ...searchTools.deepseek, 'imagegen']);
 
-export async function codexExpiry(ctx: Context): Promise<number> {
-  const codex = ctx.get('openAICodex') as { authStatus(): Promise<{ authenticated: boolean; expiresAt?: Date }> } | undefined;
+export async function codexExpiry(ctx: FairyRuntime): Promise<number> {
+  const codex = ctx.openAICodex as { authStatus(): Promise<{ authenticated: boolean; expiresAt?: Date }> } | undefined;
   try {
     const status = await codex?.authStatus();
     return status?.authenticated ? status.expiresAt?.getTime() ?? Infinity : 0;
@@ -85,7 +83,7 @@ function evidenceNote(name: string, value: unknown, meta: unknown) {
   return briefLookup;
 }
 
-function imageTool(ctx: Context, tool: ToolDefinition, deliver: DeliverImage): ToolDefinition {
+function imageTool(ctx: FairyRuntime, tool: ToolDefinition, deliver: DeliverImage): ToolDefinition {
   // Chat has no host workspace. Only conversation images are valid references.
   const properties = isJsonSchemaRecord(tool.parameters.properties) ? tool.parameters.properties : {};
   const { output_path, referenced_image_paths, ...options } = properties;
@@ -110,7 +108,7 @@ function imageTool(ctx: Context, tool: ToolDefinition, deliver: DeliverImage): T
   };
 }
 
-export function registerProviderTools(ctx: Context, cooldowns: ReturnType<typeof searchProviders>,
+export function registerProviderTools(ctx: FairyRuntime, cooldowns: ReturnType<typeof searchProviders>,
   deliver: DeliverImage, projected?: () => SearchPolicy | undefined) {
   const registry = new AgentToolRegistry();
   const turns = new WeakMap<Agent, { expiry: number; standalone?: SearchPolicy }>();
@@ -126,7 +124,7 @@ export function registerProviderTools(ctx: Context, cooldowns: ReturnType<typeof
   }
 
   function searchTool(tool: ToolDefinition, id: SearchProvider): ToolDefinition {
-    // DSH otherwise aborts exec.signal at the tool deadline and replaces our
+    // The runtime otherwise aborts exec.signal at the tool deadline and replaces our
     // retry hint. Give the provider the same budget, distinct from user cancellation.
     const { timeoutMs, ...definition } = tool;
     return {
@@ -137,7 +135,7 @@ export function registerProviderTools(ctx: Context, cooldowns: ReturnType<typeof
         try { return await tool.execute(args, { ...exec, signal }); }
         catch (error) {
           if (exec.signal.aborted || !exec.agent) throw error;
-          // These DSH errors happen before dispatch. Compare stable codes across bundle copies.
+          // Argument and context errors precede provider dispatch.
           if (error && typeof error === 'object' && 'code' in error &&
               (error.code === 'INVALID_ARGS' || error.code === 'TOOL_CONTEXT_UNAVAILABLE')) throw error;
           const current = policy(exec.agent, await codexExpiry(ctx));
@@ -161,7 +159,7 @@ export function registerProviderTools(ctx: Context, cooldowns: ReturnType<typeof
     registry.set(agent, names.filter(name => registry.get(name)));
   }
 
-  // DSH awaits post-execute before step/end, but captures the next tool set
+  // The runtime awaits post-execute before step/end, then captures the next tool set
   // synchronously after that event. Read the rotated credential here and publish
   // only at the boundary, after all calls in this step have finished.
   ctx.on('tools/post-execute', async ({ agent, signal, name }, result, next) => {
@@ -182,7 +180,7 @@ export function registerProviderTools(ctx: Context, cooldowns: ReturnType<typeof
   });
 
   return {
-    setup(agentCtx: Context, allowedTools: string[]) {
+    setup(agentCtx: FairyRuntime, allowedTools: string[]) {
       // A scope restriction masks *inherited* names only. Include our registry in
       // the Agent scope so a provider’s original never leaks past deselection.
       agentCtx.tools.restrict({ allow: allowedTools.filter(name => !providerTools.has(name)) });

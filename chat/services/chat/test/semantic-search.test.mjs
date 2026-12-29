@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import fs from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
@@ -17,20 +16,19 @@ const concept = 'reduce infrastructure costs';
 const visible = '将服务器搬到家中以节约租金';
 const vector = text => Array.from({ length: 256 }, (_, i) => Number(i === (text === concept || text.includes(visible) ? 0 : 1)));
 
-// Exercise the real plugin, HTTP handler, projection, backfill, provider client and sqlite-vec.
-// Only the host runtime, transport and remote model are fixtures. No real profile or socket is used.
+// Exercise the Fairy entry point, sessions, tool registry, HTTP handler, backfill and sqlite-vec.
+// Only the network and model are fixtures. No real socket or credential is used.
 async function host(t, { history, files, dream = false, select = visible }) {
   const home = await mkdtemp(join(tmpdir(), 'search-host-'));
   const previous = process.env;
-  process.env = { PATH: previous.PATH, DSH_HOME: home, CHAT_HTTP_PORT: '8781', FAIRY_INTEROP_TOKEN: token,
+  process.env = { PATH: previous.PATH, FAIRY_HOME: home, CHAT_MODEL_PROJECTION: join(home, 'projection.json'), CHAT_HTTP_PORT: '8781', FAIRY_INTEROP_TOKEN: token,
     CHAT_PROJECT_EMBEDDING_URL: endpoint, CHAT_PROJECT_EMBEDDING_KEY: randomUUID(),
     CHAT_HISTORY_EMBEDDING_ENABLED: history ? '1' : '', CHAT_FILE_EMBEDDING_ENABLED: files ? '1' : '' };
   if (dream) Object.assign(process.env, { FAIRY_DREAM_URL: 'https://dream.invalid', FAIRY_DREAM_TOKEN: randomUUID() });
-  let handler;
-  const cleanup = [], outbound = [], tools = new Map(), listeners = [];
+  let handler, ctx, session;
+  const outbound = [];
   const models = [], contexts = [];
-  const llm = {
-    listProviders: () => [{ id: 'opencode-go' }],
+  const adapter = {
     listModels: async () => [{ id: 'deepseek-v4.1-flash' }],
     resolveModelInfo: async (_, id) => ({ id }),
     async *stream(options) {
@@ -44,7 +42,7 @@ async function host(t, { history, files, dream = false, select = visible }) {
     },
   };
   t.after(async () => {
-    for (const stop of cleanup.reverse()) await stop?.();
+    await ctx?.dispose();
     t.mock.restoreAll();
     syncBuiltinESMExports();
     process.env = previous;
@@ -54,9 +52,6 @@ async function host(t, { history, files, dream = false, select = visible }) {
     handler = handle;
     return { listen() {}, close() {}, closeAllConnections() {} };
   });
-  const read = fs.readFileSync;
-  t.mock.method(fs, 'readFileSync', (path, ...args) => path instanceof URL && path.pathname.endsWith('/openui-prompt.txt')
-    ? 'Test renderer' : read(path, ...args));
   syncBuiltinESMExports();
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     if (String(url) === 'https://dream.invalid/v1/dream/context') {
@@ -74,7 +69,7 @@ async function host(t, { history, files, dream = false, select = visible }) {
     if (input.includes('offline')) return new Response(null, { status: 429 });
     return Response.json({ data: input.map((text, index) => ({ index, embedding: vector(text) })).reverse() });
   });
-  const { apply } = await import('../dist/host/plugin.mjs');
+  const { startChat } = await import('../dist/host/main.mjs');
   const { createArtifactStore } = await import('../dist/host/artifact-store.mjs');
   const store = createArtifactStore(join(home, 'chat-artifacts.sqlite'));
   const doc = store.create({ title: 'Cost memo', markdown: visible }, 'user');
@@ -83,27 +78,23 @@ async function host(t, { history, files, dream = false, select = visible }) {
   const branch = { id: randomUUID(), sessionId: 'session-test', title: 'Original' };
   const thread = { id: randomUUID(), title: 'Hosting', archived: true, branches: [branch] };
   await writeFile(join(home, 'chat-threads.json'), JSON.stringify([thread]));
-  const events = [
+  const seed = [
+    { type: 'turn/start', time: 90, seq: 0, data: { turn: 'original' } },
     { type: 'user/message', time: 100, seq: 1, data: { source: { kind: 'user' }, content: [
       { type: 'text', text: visible }, { type: 'text', text: 'Chat attachment handles:\nprivate-attachment' }] } },
     { type: 'assistant/message', time: 200, seq: 2, data: { message: { content: [
       { type: 'text', text: 'private-commentary' }, { type: 'tool-call' }] } } },
   ];
-  apply({
-    llm,
-    attachments: {
-      async saveFileStream({ name, data }) {
-        const path = join(home, randomUUID());
-        await writeFile(path, data);
-        return { path, name, bytes: fs.statSync(path).size };
-      },
-      fileHostPath: file => file.path,
-    }, systemPrompt: { context() {} },
-    on(name, fn) { if (name === 'session/event') listeners.push(fn); },
-    tools: { register(tool) { tools.set(tool.name, tool); }, include() {} },
-    effect(fn) { cleanup.push(fn()); }, inject(_, fn) { fn(); },
-    sessionQuery: { async observeSession() { return { events, [Symbol.dispose]() {} }; } },
-  });
+  const provider = 'opencode-go', model = 'deepseek-v4.1-flash';
+  await writeFile(process.env.CHAT_MODEL_PROJECTION, JSON.stringify({
+    revision: 'fixture', providers: { [provider]: {} },
+    catalog: { defaultModel: model, models: [{ id: model, provider, model, efforts: [], defaultEffort: null }] },
+  }));
+  ctx = startChat({ setup(runtime) {
+    runtime.llm.registerAdapter([provider], adapter);
+    session = runtime.sessions.create({ sessionId: branch.sessionId, seed });
+  } });
+  const tools = new Map(ctx.tools.getAll().map(tool => [tool.name, tool]));
   for (const name of ['search_chats', 'artifact_search']) {
     assert.deepEqual(tools.get(name).parameters.properties.search_type.enum, ['exact_text', 'semantic']);
   }
@@ -120,8 +111,7 @@ async function host(t, { history, files, dream = false, select = visible }) {
     return result;
   }
   function append(event) {
-    events.push(event);
-    for (const notify of listeners) notify({ id: branch.sessionId }, event);
+    assert.equal(session.append(event.type, event.data).seq, event.seq);
   }
   return { thread, branch, doc, request, outbound, tools, append, contexts, models, home };
 }
@@ -224,7 +214,7 @@ test('semantic assistant summaries locate details only available in the original
   journal.user(turn);
   journal.summary(turn, summary);
   journal.close();
-  append({ type: 'assistant/message', time: 300, seq: 3, data: { message: { content: [{ type: 'text', text: answer }] } } });
+  append({ type: 'assistant/message', seq: 3, data: { message: { content: [{ type: 'text', text: answer }] } } });
   const search = () => request('/internal/v1/chats/search', { query: concept, search_type: 'semantic' });
   await t.waitFor(async () => {
     const result = await search();
@@ -248,7 +238,7 @@ test('semantic assistant summaries locate details only available in the original
   assert.ok(models[1].candidates.some(row => row.text === answer));
   // A branch invalidated between stages must not be sent to the selector.
   assert.equal((await request(path, input)).data.kind, 'pending');
-  append({ type: 'user/message', time: 450, seq: 4, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'changed' }] } });
+  append({ type: 'user/message', seq: 4, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'changed' }] } });
   const stale = (await request(path, { ...input, step: 1 })).data;
   assert.deepEqual(stale.result.sources, []);
   assert.equal(models.length, 3);
@@ -259,7 +249,7 @@ test('a new final reply invalidates the visible session and becomes searchable w
   const search = () => request('/internal/v1/chats/search', { query: concept, search_type: 'semantic' });
   await t.waitFor(async () => assert.equal((await search()).data.incomplete, false));
   const reply = visible + '。';
-  append({ type: 'assistant/message', time: 300, seq: 3, data: { message: { content: [
+  append({ type: 'assistant/message', seq: 3, data: { message: { content: [
     { type: 'reasoning', text: 'private-reasoning' }, { type: 'text', text: reply }] } } });
   await t.waitFor(async () => {
     const result = (await search()).data;

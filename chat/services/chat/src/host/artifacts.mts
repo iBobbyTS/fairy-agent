@@ -1,6 +1,6 @@
 import { setImmediate as yieldToIo } from 'node:timers/promises';
-import type { AgentHandle } from '@deepseek-ai/dsh-agent';
-import { defineTool } from '@deepseek-ai/dsh-tools';
+import type { AgentHandle } from '../../../../packages/runtime/index.mjs';
+import { defineTool } from '../../../../packages/runtime/tools.mjs';
 import type { ChatsUsing } from './artifact-uses.mjs';
 import type { ArtifactEdit, ArtifactWorking, createArtifactEdits } from './artifact-edits.mjs';
 import { replaceText } from './artifact-edits.mjs';

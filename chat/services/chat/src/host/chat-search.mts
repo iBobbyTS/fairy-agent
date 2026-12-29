@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, basename } from 'node:path';
-import type { SessionId } from '@deepseek-ai/dsh-session';
+import type { SessionId } from '../../../../packages/runtime/session.mjs';
 import { compactMinutes, localMinute, type ChatReference } from './chat-references.mjs';
 import { createChatSemanticIndex } from './chat-semantic-index.mjs';
 import { searchType, type SearchType, type VectorOptions } from './semantic-search.mjs';

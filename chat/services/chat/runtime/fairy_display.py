@@ -8,7 +8,7 @@ from itertools import islice
 from pathlib import Path
 
 
-_output = Path('/work/.dsh-display-tables.jsonl')
+_output = Path('/work/.fairy-display-tables.jsonl')
 _max_bytes = 256 * 1024
 _max_tables = 4
 _max_rows = 200

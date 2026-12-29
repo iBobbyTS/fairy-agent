@@ -1,17 +1,13 @@
 import { addAbortListener } from 'node:events';
-import type { Context } from '@deepseek-ai/cordis';
-import { BlockAssembler, createUserMessage, isAgentLoopRequest, type AssistantMessage } from '@deepseek-ai/dsh-llm';
-import type { SessionId } from '@deepseek-ai/dsh-session';
+import type { FairyRuntime } from '../../../../packages/runtime/index.mjs';
+import { BlockAssembler, createUserMessage, isAgentLoopRequest, type AssistantMessage } from '../../../../packages/runtime/llm.mjs';
+import type { SessionId } from '../../../../packages/runtime/session.mjs';
 import { z } from 'zod';
 import type { DreamClient, DreamEvent } from './dream-client.mjs';
 import type { DreamJournal } from './dream-journal.mjs';
 import { answerSummaryLimit as limit, isAnswerSummary, isSafeAnswer } from './memory-turn.mjs';
 
 export { isAnswerSummary };
-
-declare module '@deepseek-ai/dsh-llm/types' {
-  interface LlmRequestPurposeMap { 'chat-answer-summary': true }
-}
 
 const memoryLimit = 65_536;
 const system = [
@@ -28,7 +24,7 @@ const system = [
 
 type Route = Pick<AssistantMessage['source'], 'provider' | 'model'>;
 
-async function localSummary(ctx: Context, { provider, model }: Route, answer: string, signal: AbortSignal) {
+async function localSummary(ctx: FairyRuntime, { provider, model }: Route, answer: string, signal: AbortSignal) {
   // Paraphrases cannot be checked against the original verbatim. Give the model only safe prose,
   // never the session, tool definitions, history, reasoning or any request metadata.
   const messages = [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: answer }] })];
@@ -57,7 +53,7 @@ async function attempt(parent: AbortSignal, generate: (signal: AbortSignal) => P
   } catch { /* Transport, incomplete stream or invalid model output. */ }
 }
 
-export function answerSummaries(ctx: Context, journal: Pick<DreamJournal, 'canSummarize' | 'summary'>,
+export function answerSummaries(ctx: FairyRuntime, journal: Pick<DreamJournal, 'canSummarize' | 'summary'>,
   memory?: Pick<DreamClient, 'summary'>,
   onSummary?: (sessionId: SessionId, answer: string, summary: string) => void) {
   const active = new Map<SessionId, Route | undefined>();

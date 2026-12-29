@@ -3,7 +3,7 @@ import { constants, createReadStream } from 'node:fs';
 import { open, readFile, stat } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { pipeline } from 'node:stream/promises';
-import type { AttachmentStore, FileAttachmentRef, ImageAttachmentRef, SaveImageAttachment } from '@deepseek-ai/dsh-attachment';
+import type { AttachmentStore, FileAttachmentRef, ImageAttachmentRef, SaveImageAttachment } from '../../../../packages/runtime/attachments.mjs';
 import { chatData } from './chat-data.mjs';
 import { HttpError } from './http.mjs';
 import { readTextPage, textPreview } from './text-files.mjs';
@@ -91,7 +91,7 @@ export function createFiles(directory: string, store: AttachmentStore, catalog?:
     const mediaType = typeOf(displayName);
     const metadata = { id, name: displayName, bytes: ref.bytes, mediaType };
     if (replaces || createdBy) catalog?.register(metadata, { replaces, createdBy, producer });
-    // The underlying attachment path includes ref.name. A presentation title is not a storage rename.
+    // The display title is independent of the immutable content-addressed object.
     files.write(id, { ref, mediaType, ...(displayName !== ref.name && { displayName }) });
     const file = info(id);
     if (createdBy === 'user') onUpload?.(file);

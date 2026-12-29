@@ -1,15 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Context } from '@deepseek-ai/cordis';
-import AgentRegistry from '@deepseek-ai/dsh-agent';
-import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm';
-import SessionData from '@deepseek-ai/dsh-session-data-persisted';
-import SessionStore from '@deepseek-ai/dsh-session-store';
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import Tools, { defineTool, ToolArgsError, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools';
-import * as native from '@deepseek-ai/dsh-tool-registry-native';
+import { createRuntime, createUserMessage, defineTool, ToolArgsError, ToolContextUnavailableError } from '../../../packages/runtime/index.mjs';
 import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,11 +14,8 @@ import { registerMemoryPrompt } from '../dist/host/dream-client.mjs';
 async function fixture(t) {
   const home = await mkdtemp(join(tmpdir(), 'chat-provider-tools-'));
   t.after(() => rm(home, { recursive: true, force: true }));
-  const ctx = new Context();
-  t.after(() => ctx.fiber.dispose());
-  for (const plugin of [SessionData, SessionProjectionRegistry, SessionStore, AgentRegistry, SystemPrompt, Tools, native, LlmRuntime, AgentLoop]) {
-    await ctx.plugin(plugin);
-  }
+  const ctx = createRuntime();
+  t.after(() => ctx.dispose());
   const policy = {
     order: ['codex', 'deepseek'], cooldownMs: 3_600_000,
     providers: { codex: { available: true, unavailableUntil: null }, deepseek: { available: true, unavailableUntil: null } },
@@ -37,7 +25,7 @@ async function fixture(t) {
 
 function recordRequests(ctx, steps, providers = ['synthetic']) {
   const requests = [];
-  class Synthetic extends LlmAdapter {
+  ctx.llm.registerAdapter(providers, {
     async *stream({ tools, messages }) {
       const name = steps[requests.length];
       requests.push({ tools: tools.map(tool => tool.name).sort(), messages });
@@ -51,8 +39,7 @@ function recordRequests(ctx, steps, providers = ['synthetic']) {
         yield { type: 'finish', reason: { kind: 'stop' } };
       }
     }
-  }
-  ctx.llm.registerAdapter(providers, new Synthetic());
+  });
   return requests;
 }
 
@@ -137,7 +124,7 @@ test('DeepSeek post-tool markup is not a draft, a successful answer or an execut
     let executions = 0;
     const frames = [];
     ctx.on('agent/assistant-stream', ({ frame }) => frames.push(frame));
-    class Synthetic extends LlmAdapter {
+    ctx.llm.registerAdapter([provider], {
       async *stream({ tools = [] }) {
         requests.push(tools.map(tool => tool.name));
         if (requests.length === 1) {
@@ -153,8 +140,7 @@ test('DeepSeek post-tool markup is not a draft, a successful answer or an execut
         yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 } };
         yield { type: 'finish', reason: error ? { kind: 'error', failure: { code: error, message: 'upstream' } } : { kind: 'stop' } };
       }
-    }
-    ctx.llm.registerAdapter([provider], new Synthetic());
+    });
     ctx.tools.register(defineTool({
       name: 'web_search', description: 'Search', parameters: {},
       output: { schema: { type: 'json' }, render: () => [{ type: 'text', text: 'results' }] },
@@ -221,7 +207,7 @@ async function runLookup(t, original, closure, invalidate, withdraw = false) {
   const requests = [], frames = [];
   let executions = 0, retries = 0;
   ctx.on('agent/assistant-stream', ({ frame }) => frames.push(frame));
-  class Synthetic extends LlmAdapter {
+  ctx.llm.registerAdapter(['deepseek-official'], {
     async *stream(options) {
       requests.push(options);
       const count = requests.length;
@@ -235,8 +221,7 @@ async function runLookup(t, original, closure, invalidate, withdraw = false) {
       if (count === 2 && withdraw) recent = 'kept-preference';
       yield* (count === 2 ? original : count === 3 ? closure : [block('Unexpected replay'), stop]);
     }
-  }
-  ctx.llm.registerAdapter(['deepseek-official'], new Synthetic());
+  });
   ctx.tools.register(defineTool({
     name: 'search_chats', description: 'Read', parameters: { query: { type: 'string' } },
     output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
@@ -345,7 +330,7 @@ test('post-lookup normal text, incomplete protocol, missing stop and route inval
 
 test('local validation and context errors preserve the original error without penalizing any search provider', async t => {
   const { ctx, home, policy } = await fixture(t);
-  ctx.provide('openAICodex', { authStatus: async () => ({ authenticated: true }) });
+  ctx.openAICodex = { authStatus: async () => ({ authenticated: true }) };
   const reports = [];
   const cooldowns = searchProviders(home, { url: 'http://model.invalid', token: 'test',
     request: async (...args) => { reports.push(args); return new Response(); } });
@@ -383,7 +368,7 @@ test('local validation and context errors preserve the original error without pe
 test('a token replaced during a tool call changes the next step and failure hint without a new turn', async t => {
   const { ctx, home, policy } = await fixture(t);
   let expiry = 0;
-  ctx.provide('openAICodex', { authStatus: async () => ({ authenticated: true, expiresAt: new Date(expiry) }) });
+  ctx.openAICodex = { authStatus: async () => ({ authenticated: true, expiresAt: new Date(expiry) }) };
   const requests = recordRequests(ctx, ['web_search', 'web_run', 'web_fetch']);
   for (const name of providerTools) ctx.tools.register(defineTool({
     name, description: name, parameters: {},
@@ -410,29 +395,26 @@ test('a token replaced during a tool call changes the next step and failure hint
 
 test('an invalid projected search policy exposes no search tools and does not reuse an earlier policy', async t => {
   const { ctx, home } = await fixture(t);
-  ctx.provide('openAICodex', { authStatus: async () => ({ authenticated: true }) });
+  ctx.openAICodex = { authStatus: async () => ({ authenticated: true }) };
   for (const name of ['web_run', 'web_search', 'web_fetch']) ctx.tools.register(defineTool({
     name, description: name, parameters: {},
     output: { schema: { type: 'json' }, render: () => [] },
     async execute() { return []; },
   }));
-  const model = { id: 'text-only', provider: 'synthetic', model: 'text-only', efforts: [], defaultEffort: null };
+  const model = { id: 'text-only', provider: 'deepseek-official', model: 'text-only', efforts: [], defaultEffort: null };
   const catalog = { defaultModel: model.id, models: [model] };
-  const providers = { synthetic: {} };
+  const providers = { [model.provider]: {} };
   const policy = { order: ['codex', 'deepseek'], cooldownMs: 3_600_000, providers: {
     codex: { available: true, unavailableUntil: null }, deepseek: { available: true, unavailableUntil: null },
   } };
   const path = join(home, 'models.json');
   const write = (revision, search) => writeFile(path, JSON.stringify({ revision, catalog, providers, search }), { mode: 0o600 });
   await write('valid', policy);
-  const reader = readModelProjection({
-    llm: { listProviders: () => [{ id: 'synthetic' }] },
-    get: () => undefined,
-  }, () => {}, path);
+  const reader = readModelProjection(ctx, () => {}, path);
   assert.deepEqual(await reader.catalog(), catalog);
   const projected = registerProviderTools(ctx, searchProviders(home, { url: '' }), undefined, () => reader.search());
   const { agent } = await ctx.agents.create({
-    sessionId: 'projected-search-policy', agentOptions: { provider: 'synthetic', model: 'text-only' },
+    sessionId: 'projected-search-policy', agentOptions: { provider: model.provider, model: model.model },
     setup(agentCtx) { projected.setup(agentCtx, ['web_run', 'web_search', 'web_fetch']); },
   });
   const visible = () => ctx.tools.getAll(agent).map(tool => tool.name).sort();
@@ -449,14 +431,14 @@ test('an invalid projected search policy exposes no search tools and does not re
   assert.deepEqual(visible(), ['web_fetch', 'web_search']);
 });
 
-test('DSH switches providers within one turn, keeps imagegen independent and projects only the delivery', async t => {
+test('Fairy switches providers within one turn, keeps imagegen independent and projects only the delivery', async t => {
   const { ctx, home, policy } = await fixture(t);
   let auth = { authenticated: true };
   ctx.systemPrompt.section({ name: 'tool:web_search', order: 2000, text: 'hidden-search-guidance' });
   ctx.systemPrompt.section({ name: 'tool:web_fetch', order: 2100, text: 'hidden-fetch-guidance' });
-  ctx.provide('openAICodex', { authStatus: async () => auth });
+  ctx.openAICodex = { authStatus: async () => auth };
   const image = { attachmentId: 'private-attachment', mediaType: 'image/png' };
-  ctx.provide('attachments', { readImage: async ref => ({ ref, data: Buffer.from('private-image') }) });
+  ctx.attachments = { readImage: async ref => ({ ref, data: Buffer.from('private-image') }) };
   const requests = recordRequests(ctx, ['web_run', 'web_search', 'imagegen']);
   const executions = [];
   for (const name of [...providerTools, 'audio_understanding', 'video_understanding', 'video_view']) {

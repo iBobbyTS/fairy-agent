@@ -1,6 +1,4 @@
-import { Context } from '@deepseek-ai/cordis';
-import { LocalCredentialProvider } from '@deepseek-ai/dsh-credentials-local';
-import { join } from 'node:path';
+import { createModels } from '../../../packages/runtime/llm.mjs';
 
 try {
   let input = '';
@@ -14,10 +12,11 @@ try {
   const [[key, value]] = entries;
   if (!['OPENCODE_GO_API_KEY', 'DEEPSEEK_API_KEY'].includes(key) ||
       typeof value !== 'string' || !value.trim()) throw Error();
-  const path = join(process.env.DSH_HOME, '.credentials.yaml');
-  const provider = new LocalCredentialProvider(new Context(), { path, watch: false });
-  await provider.set(key, value);
+  const home = process.env.FAIRY_HOME;
+  if (!home) throw Error('Set FAIRY_HOME.');
+  const { credentials } = createModels({home});
+  await credentials.set(key, value);
 } catch {
-  console.error('No valid OpenCode Go credential was installed.');
+  console.error('No valid Fairy credential was installed.');
   process.exitCode = 1;
 }

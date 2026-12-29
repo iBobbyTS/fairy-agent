@@ -1,4 +1,4 @@
-export const displayTableFilename = '.dsh-display-tables.jsonl';
+export const displayTableFilename = '.fairy-display-tables.jsonl';
 export const maxDisplayTableBytes = 256 * 1024;
 const maxTables = 4;
 const maxRows = 200;

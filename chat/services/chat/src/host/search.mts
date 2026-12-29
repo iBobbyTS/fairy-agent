@@ -1,4 +1,4 @@
-import type { SessionEvent } from '@deepseek-ai/dsh-session';
+import type { SessionEvent } from '../../../../packages/runtime/session.mjs';
 import { answerParts } from './answer-parts.mjs';
 import { buildTranscript, callsTools, STEER_SOURCE, textOf } from './projection.mjs';
 import { PUBLISH_PART } from './published-answer.mjs';

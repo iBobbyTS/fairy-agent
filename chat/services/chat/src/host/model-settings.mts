@@ -1,5 +1,5 @@
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
-import type { LlmReasoningEffortInfo } from '@deepseek-ai/dsh-llm';
+import type { LlmReasoningEffortInfo } from '../../../../packages/runtime/llm.mjs';
 import { HttpError, type RequestBody } from './http.mjs';
 import { ORGANIZER_EFFORT } from './classification.mjs';
 import { deadline } from './deadline.mjs';

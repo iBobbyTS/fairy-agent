@@ -1,6 +1,5 @@
-import type { Context } from '@deepseek-ai/cordis';
-import { credentialRef, isCredentialRefName, normalizeApiKey } from '@deepseek-ai/dsh-credentials';
-import type { SettingsDescriptor } from '@deepseek-ai/dsh-settings';
+import type { FairyRuntime } from '../../../../packages/runtime/index.mjs';
+import { credentialRef, isCredentialRefName, normalizeApiKey, type SettingsDescriptor } from '../../../../packages/runtime/llm.mjs';
 import { HttpError, type RequestBody } from './http.mjs';
 import type { ModelEntry } from './model-settings.mjs';
 import { defaultEffort, selectableEfforts } from './reasoning-effort.mjs';
@@ -20,7 +19,7 @@ function atPath(value: unknown, path: readonly string[]): unknown {
   return value;
 }
 
-export function createModelProviders(ctx: Context) {
+export function createModelProviders(ctx: FairyRuntime) {
   const idFor = (provider: string, model: string) =>
     provider === 'opencode-go' && !model.includes(':') ? model : provider + ':' + model;
   let recent: { until: number; entries: Promise<ModelEntry[]> } | undefined;
@@ -56,9 +55,9 @@ export function createModelProviders(ctx: Context) {
 
   function directory() {
     const active = new Map(ctx.llm.listProviders().map(item => [item.id, item]));
-    const settings = ctx.get('settings');
+    const settings = ctx.settings;
     const descriptions = new Map<string, SettingsDescriptor>(settings?.describe({ redactSecrets: true }).map(item => [item.ns, item]));
-    const credentials = ctx.get('credentials');
+    const credentials = ctx.credentials;
     return ctx.llm.listConfigurableProviders().flatMap(entry => {
       const id = entry.provider;
       const provider = active.get(id);
@@ -106,7 +105,7 @@ export function createModelProviders(ctx: Context) {
       }
       if (!descriptor.configuredRef) {
         if (!descriptor.canEditProfile || !descriptor.settings || !descriptor.settingsEntry) {
-          throw new HttpError(409, 'Configure this provider in the DSH profile first.');
+          throw new HttpError(409, 'Configure this provider in model settings first.');
         }
         try {
           await descriptor.settings.mutate(piAiNamespace, [{
@@ -119,7 +118,7 @@ export function createModelProviders(ctx: Context) {
           if (error instanceof Error && 'code' in error && error.code === 'SETTINGS_CONFLICT') {
             throw new HttpError(409, 'Provider settings changed. Reload and try again.');
           }
-          throw new HttpError(409, 'DSH could not enable this provider.');
+          throw new HttpError(409, 'Fairy could not enable this provider.');
         }
       }
       await descriptor.credentials.set(reference, key.value);

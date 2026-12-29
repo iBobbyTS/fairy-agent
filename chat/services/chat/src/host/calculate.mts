@@ -1,4 +1,4 @@
-import { defineTool } from '@deepseek-ai/dsh-tools';
+import { defineTool } from '../../../../packages/runtime/tools.mjs';
 
 // Exact rational arithmetic keeps thresholds such as ceil(0.07 * 100) independent
 // of binary floating-point rounding. No source text is executed.

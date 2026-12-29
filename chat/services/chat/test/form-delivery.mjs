@@ -10,7 +10,6 @@ import { join, resolve } from "node:path";
 import { parseEnv } from "node:util";
 import { buffer } from "node:stream/consumers";
 import { Readable } from "node:stream";
-import YAML from "yaml";
 
 const [mode, arm] = process.argv.slice(2);
 const paid = mode === "--live-deepseek-high";
@@ -38,10 +37,10 @@ if (paid) {
 mkdirSync(home); // no restart, even on unknown rejection
 process.chdir(home);
 for (const key of Object.keys(process.env)) delete process.env[key];
-Object.assign(process.env, { DSH_HOME: home, TMPDIR: home, HOME: home, CHAT_HTTP_PORT: "0", PATH: "/usr/bin" });
+Object.assign(process.env, { FAIRY_HOME: home, TMPDIR: home, HOME: home, CHAT_HTTP_PORT: "0", PATH: "/usr/bin" });
 const worker = join(dataset, "replay/form_delivery.py");
 const python = resolve(root, "../../.local/replay/bin/python");
-const patch = read(resolve(import.meta.dirname, "../runtime/chat.patch.yml"));
+const persona = read(resolve(import.meta.dirname, "../runtime/persona.md"));
 const host = name => import(`../dist/host/${name}.mjs`);
 const { createFiles } = await host("files");
 const { createArtifactStore } = await host("artifact-store");
@@ -53,7 +52,7 @@ const { startHttp } = await host("http");
 const { pythonTool } = await host("sandbox");
 const { project } = await host("projection");
 const { withToolDescription } = await host("provider-tools");
-const { createUserMessage } = await import("@deepseek-ai/dsh-llm");
+const { createRuntime, createUserMessage } = await import("../../../packages/runtime/index.mjs");
 
 // File artifacts use the actual file store + resource catalog. Storage backend
 // and unused project/index lookups are local fixtures, not a production volume.
@@ -180,7 +179,7 @@ if (paid && arm === "plain") {
   markers.push(json(join(other,"start.json")).canary, ...json(join(other,"files.json")).map(f=>f.id));
 }
 save("start.json", { provider, model, effort, arm, canary, started: new Date(),
-  planSha256: sha(JSON.stringify(plan)), patchSha256: sha(patch), adapterSha256: sha(read(import.meta.filename)),
+  planSha256: sha(JSON.stringify(plan)), personaSha256: sha(persona), adapterSha256: sha(read(import.meta.filename)),
   workerSha256: sha(read(worker)), node: process.version });
 
 let current;
@@ -283,16 +282,6 @@ globalThis.fetch = async (url, init) => {
 };
 
 async function generate(ctx) {
-  const config = YAML.parse(patch);
-  for (const name of ["session-data-persisted", "session-projection", "session-store", "agent", "system-prompt",
-    "tools", "tool-registry-native", "llm", "agent-loop", "deepseek-auth", "llm-deepseek-api-key"]) {
-    const lib = await import(`@deepseek-ai/dsh-${name}`);
-    const options = name === "system-prompt" ? config.find(x => x.id === name).config :
-      name === "llm-deepseek-api-key" ? { maxTokens: 16384, reasoningEffort: effort,
-        models: [{ id: model, inputModalities: ["text"], contextWindow: 1000000 }] } : undefined;
-    await ctx.plugin(lib.default ?? lib, options);
-  }
-  assert(!ctx.get("sessionPersistence"));
   const { agent } = await ctx.agents.create({ sessionId: randomUUID(),
     agentOptions: { provider, model, reasoningEffort: effort }, setup(scope) {
       scope.tools.register(withToolDescription({ ...tool, description:
@@ -354,8 +343,8 @@ try {
     const key = probe ? randomUUID() : parseEnv(read(join(root, ".env"))).deepseek_develop;
     assert(key && key.trim() === key);
     process.env.DEEPSEEK_API_KEY = key;
-    const { Context } = await import("@deepseek-ai/cordis");
-    ctx = new Context();
+    ctx = createRuntime({ persona, includeRuntimeContext: false, env: { DEEPSEEK_API_KEY: key } });
+    assert.equal(ctx.home, undefined, "delivery experiments use in-memory sessions");
   }
   if (paid || probe) await generate(ctx); else await fixture();
   if (probe) assert.equal(json("probe.json").effort,"high");
@@ -374,5 +363,5 @@ try {
   documents.close();
   catalog.close();
   store.close();
-  await ctx?.fiber.dispose();
+  await ctx?.dispose();
 }

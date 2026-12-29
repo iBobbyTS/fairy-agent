@@ -43,7 +43,7 @@ function reply(body) {
     if (file?.id !== id || file.name !== 'executor-fixture.bin') return hint;
     issued.add(request);
     return {
-      command: upload,
+      description: '校验上传的测试文件', command: upload,
       inputs: [{ revision_id: id, alias: 'sample.bin' }],
       outputs: [{ name: 'executor-smoke.txt' }],
       timeout_seconds: 300,
@@ -52,7 +52,7 @@ function reply(body) {
   if (!issued.has(`fairy-smoke:upload ${id}`)) return hint;
   issued.add(request);
   return {
-    command: reuse,
+    description: '复用已校验的测试文件', command: reuse,
     inputs: [],
     outputs: [{ name: 'executor-reuse.txt' }],
     timeout_seconds: 300,

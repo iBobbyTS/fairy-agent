@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
-import type { PromptContext } from '@deepseek-ai/dsh-system-prompt';
-import type { AttachmentStore } from '@deepseek-ai/dsh-attachment';
+import type { PromptContext } from '../../../../packages/runtime/index.mjs';
+import type { AttachmentStore } from '../../../../packages/runtime/attachments.mjs';
 import { chatData } from './chat-data.mjs';
 import { createFiles, fileIdPattern, type ChatFile } from './files.mjs';
 import { HttpError } from './http.mjs';

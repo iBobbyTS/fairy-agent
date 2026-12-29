@@ -3,6 +3,7 @@ import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { createRuntime, createUserMessage } from '../../../packages/runtime/index.mjs';
 import { readModelProjection } from '../dist/host/model-projection.mjs';
 import { loadModelSettings } from '../dist/host/model-settings.mjs';
 
@@ -14,37 +15,12 @@ test('the Chat model policy comes from an atomically replaced local projection',
   const directory = await mkdtemp(join(tmpdir(), 'chat-model-projection-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, 'models.json');
-  const localKeys = new Map();
-  const providers = {};
-  const configured = new Set(['deepseek-official']);
-  const mutations = [];
-  const writes = [];
-  const context = {
-    llm: { listProviders: () => [...configured].map(id => ({ id })) },
-    get(name) {
-      if (name === 'credentials') return {
-        resolve: ref => localKeys.has(ref) ? { value: localKeys.get(ref) } : undefined,
-        set: (ref, value) => { writes.push(ref); localKeys.set(ref, value); },
-      };
-      if (name === 'settings') return {
-        writable: true,
-        describe: () => [{ ns: 'llm-pi-ai', value: { providers }, revision: 1 }],
-        mutate(ns, operations, revision) {
-          assert.equal(ns, 'llm-pi-ai');
-          assert.equal(revision, 1);
-          for (const { op, path: [entry, provider], value } of operations) {
-            assert.equal(op, 'set');
-            assert.equal(entry, 'providers');
-            providers[provider] = value;
-            configured.add(provider);
-            mutations.push(provider);
-          }
-        },
-      };
-    },
-  };
+  const ctx = createRuntime();
+  t.after(() => ctx.dispose());
+  const key = async ref => (await ctx.credentials.resolve(ref))?.value;
+  const apply = t.mock.method(ctx.llm, 'applyProjection');
   const updates = [];
-  const reader = readModelProjection(context, () => { updates.push(true); }, path);
+  const reader = readModelProjection(ctx, () => { updates.push(true); }, path);
   const go = model('opencode-go', 'flash');
   const deepseek = model('deepseek-official', 'deepseek-flash');
   const goRef = 'OPENCODE_GO_API_KEY';
@@ -67,8 +43,10 @@ test('the Chat model policy comes from an atomically replaced local projection',
     { defaultModel: go.id, models: [go, deepseek] },
     { defaultModel: go.id, models: [go, deepseek] },
   ]);
-  assert.deepEqual(mutations, ['opencode-go']);
-  assert.deepEqual(writes, [goRef, 'DEEPSEEK_API_KEY']);
+  assert.equal(apply.mock.callCount(), 1);
+  assert.equal(await key(goRef), 'test-go-1');
+  assert.equal(await key('DEEPSEEK_API_KEY'), 'test-ds');
+  assert.equal((await ctx.llm.resolveModelInfo('opencode-go', go.model)).id, go.model);
   assert.equal(updates.length, 1);
 
   const settings = loadModelSettings(join(directory, 'organizer.json'), async () => {
@@ -81,18 +59,38 @@ test('the Chat model policy comes from an atomically replaced local projection',
   await assert.rejects(settings.forSurface('ambient'), { status: 404 });
   await assert.rejects(settings.change({ assignments: {} }), { status: 400 });
 
+  // Revocation must prevent new use, not invalidate a response already admitted.
+  const transport = t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    assert.equal(new Headers(init.headers).get('x-api-key'), 'test-ds');
+    const frames = [
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'in flight' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' } }, { type: 'message_stop' },
+    ];
+    return new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join(''));
+  });
+  const active = ctx.llm.stream({ provider: deepseek.provider, model: deepseek.model,
+    messages: [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] })] });
+  assert.equal((await active.next()).value.type, 'block-start');
+
   sources['opencode-go'].apiKey = 'test-go-2';
   await write('second', [go]);
   assert.deepEqual(await reader.catalog(), { defaultModel: go.id, models: [go] });
-  assert.equal(configured.has('deepseek-official'), true, 'a running turn can finish after removal');
-  assert.equal(localKeys.get(goRef), 'test-go-2');
+  assert.equal(await key('DEEPSEEK_API_KEY'), undefined, 'withdrawn credentials must not survive replacement');
+  await assert.rejects(ctx.llm.resolveModelInfo(deepseek.provider, deepseek.model));
+  const remaining = await Array.fromAsync(active);
+  assert.equal(remaining.find(frame => frame.type === 'block-end').block.text, 'in flight');
+  assert.equal(remaining.at(-1).reason.kind, 'stop');
+  assert.equal(transport.mock.callCount(), 1);
+  assert.equal(await key(goRef), 'test-go-2');
   assert.equal((await settings.get()).organizerModel, go.id);
   assert.equal(updates.length, 2);
-  assert.deepEqual(mutations, ['opencode-go']);
+  assert.equal(apply.mock.callCount(), 2);
 
   await write('invalid', [go], { 'deepseek-official': sources['deepseek-official'] });
   await assert.rejects(reader.catalog(), { status: 503 });
-  assert.deepEqual(writes, [goRef, 'DEEPSEEK_API_KEY', goRef]);
+  assert.equal(await key(goRef), 'test-go-2');
+  assert.equal(apply.mock.callCount(), 2);
   await rm(path);
   await assert.rejects(reader.catalog(), { status: 503 });
 });
@@ -101,12 +99,10 @@ test('Codex uses external credentials and DeepSeek Search works without assignin
   const directory = await mkdtemp(join(tmpdir(), 'chat-model-search-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, 'models.json');
-  const writes = [];
+  const ctx = createRuntime();
+  t.after(() => ctx.dispose());
   let changes = 0;
-  const reader = readModelProjection({
-    llm: { listProviders: () => [{ id: 'deepseek-official' }, { id: 'openai-codex' }] },
-    get: name => name === 'credentials' ? { resolve: () => undefined, set: (...args) => writes.push(args) } : undefined,
-  }, () => changes++, path);
+  const reader = readModelProjection(ctx, () => changes++, path);
   const codex = model('openai-codex', 'codex-model');
   const catalog = { defaultModel: codex.id, models: [codex] };
   const providers = {
@@ -118,7 +114,8 @@ test('Codex uses external credentials and DeepSeek Search works without assignin
   };
   await writeFile(path, JSON.stringify({ revision: 'initial', providers, catalog, search }));
   assert.deepEqual(await reader.catalog(), catalog);
-  assert.deepEqual(writes, [['DEEPSEEK_API_KEY', 'search-only']]);
+  assert.equal((await ctx.credentials.resolve('DEEPSEEK_API_KEY')).value, 'search-only');
+  assert.equal(await ctx.credentials.resolve('OPENAI_API_KEY'), undefined);
   assert.deepEqual(reader.search(), search);
   search.order.reverse();
   await writeFile(path, JSON.stringify({ revision: 'reordered', providers, catalog, search }));
@@ -141,10 +138,9 @@ test('invalid models or credentials still reject the projection when search is v
   const directory = await mkdtemp(join(tmpdir(), 'chat-model-search-validation-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, 'models.json');
-  const reader = readModelProjection({
-    llm: { listProviders: () => [{ id: 'openai-codex' }, { id: 'deepseek-official' }] },
-    get: () => undefined,
-  }, () => {}, path);
+  const ctx = createRuntime();
+  t.after(() => ctx.dispose());
+  const reader = readModelProjection(ctx, () => {}, path);
   const codex = model('openai-codex', 'codex-model');
   const catalog = { defaultModel: codex.id, models: [codex] };
   const providers = { 'openai-codex': {}, 'deepseek-official': {} };
@@ -170,34 +166,15 @@ test('invalid models or credentials still reject the projection when search is v
   await assert.rejects(reader.catalog(), { status: 503 });
 });
 
-test('a partly applied revision is re-imported when the projection rolls back', async t => {
+test('a rejected revision never publishes partial credentials and a rollback retains the previous route', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'chat-model-rollback-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, 'models.json');
-  const localKeys = new Map();
-  const writes = [];
-  const providers = {};
-  const context = {
-    llm: { listProviders: () => [{ id: 'opencode-go' }] },
-    get(name) {
-      if (name === 'credentials') return {
-        resolve: ref => localKeys.has(ref) ? { value: localKeys.get(ref) } : undefined,
-        set: (ref, value) => { writes.push(ref); localKeys.set(ref, value); },
-      };
-      if (name === 'settings') return {
-        writable: true,
-        describe: () => [{ ns: 'llm-pi-ai', value: { providers }, revision: 1 }],
-        mutate(ns, operations) {
-          assert.equal(ns, 'llm-pi-ai');
-          for (const { path: [entry, provider], value } of operations) {
-            assert.equal(entry, 'providers');
-            providers[provider] = value;
-          }
-        },
-      };
-    },
-  };
-  const reader = readModelProjection(context, () => {}, path);
+  const ctx = createRuntime();
+  t.after(() => ctx.dispose());
+  const key = async ref => (await ctx.credentials.resolve(ref))?.value;
+  const apply = t.mock.method(ctx.llm, 'applyProjection');
+  const reader = readModelProjection(ctx, () => {}, path);
   const go = model('opencode-go', 'flash');
   const later = model('later-provider', 'later-flash');
   const goRef = 'OPENCODE_GO_API_KEY';
@@ -213,18 +190,28 @@ test('a partly applied revision is re-imported when the projection rolls back', 
 
   await write('revision-a', [go], { 'opencode-go': { apiKey: 'go-key-a', credentialRef: goRef } });
   assert.deepEqual(await reader.catalog(), { defaultModel: go.id, models: [go] });
-  assert.equal(localKeys.get(goRef), 'go-key-a');
+  assert.equal(await key(goRef), 'go-key-a');
 
   await write('revision-b', [go, later], {
     'opencode-go': { apiKey: 'go-key-b', credentialRef: goRef },
     'later-provider': { apiKey: 'later-key', credentialRef: laterRef },
   });
   await assert.rejects(reader.catalog(), { status: 503 });
-  assert.equal(localKeys.get(goRef), 'go-key-b', 'the failing revision was applied locally before it was rejected');
-  assert.equal(localKeys.get(laterRef), 'later-key');
+  assert.equal(await key(goRef), 'go-key-a');
+  assert.equal(await key(laterRef), undefined);
+  assert.equal((await ctx.llm.resolveModelInfo(go.provider, go.model)).id, go.model);
 
   await write('revision-a', [go], { 'opencode-go': { apiKey: 'go-key-a', credentialRef: goRef } });
   assert.deepEqual(await reader.catalog(), { defaultModel: go.id, models: [go] });
-  assert.equal(localKeys.get(goRef), 'go-key-a', 'rolling back re-imports the previous revision');
-  assert.ok(writes.filter(ref => ref === goRef).length >= 3);
+  assert.equal(await key(goRef), 'go-key-a');
+  assert.equal(await key(laterRef), undefined);
+  assert.equal(apply.mock.callCount(), 2, 'the failed revision never displaced the active one');
+
+  await write('revision-c', [go], { 'opencode-go': { apiKey: 'go-key-c', credentialRef: goRef } });
+  await reader.catalog();
+  assert.equal(await key(goRef), 'go-key-c');
+  await write('revision-a', [go], { 'opencode-go': { apiKey: 'go-key-a', credentialRef: goRef } });
+  await reader.catalog();
+  assert.equal(await key(goRef), 'go-key-a');
+  assert.equal(apply.mock.callCount(), 4);
 });

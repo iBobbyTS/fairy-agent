@@ -1,6 +1,6 @@
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import type { SessionId } from '@deepseek-ai/dsh-session';
+import type { SessionId } from '../../../../packages/runtime/session.mjs';
 import { HttpError } from './http.mjs';
 import type { Organization } from './classification.mjs';
 

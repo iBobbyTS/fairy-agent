@@ -46,7 +46,7 @@ assert.equal(missing.ok, false);
 assert.equal(missing.files, undefined);
 
 const displayed = await run(`
-from dsh_display import display_dataframe, display_table
+from fairy_display import display_dataframe, display_table
 from pathlib import Path
 
 class ExampleFrame:
@@ -66,7 +66,7 @@ assert.deepEqual(displayed.tables, [
   { columns: ['Day', 'Active'], rows: [['Tuesday', true]] },
 ]);
 assert.deepEqual(displayed.files, [{ name: 'summary.txt', data: Buffer.from('two tables').toString('base64') }]);
-const reserved = '.dsh-display-tables.jsonl';
+const reserved = '.fairy-display-tables.jsonl';
 await run("print('never executed')", undefined, { outputs: [reserved] }, 400);
 await run("print('never executed')", undefined, { inputs: [{ name: reserved, data: '' }] }, 400);
 const malformed = await run(`open('/work/${reserved}', 'w').write('{"columns":["item"],"rows":[[{"nested":1}]]}')`);
@@ -78,7 +78,7 @@ assert.match(badEntry.reason, /invalid or oversized displayed tables/);
 const oversizedTable = await run(`open('/work/${reserved}', 'w').write('x' * (256 * 1024 + 1))`);
 assert.equal(oversizedTable.ok, false);
 assert.match(oversizedTable.reason, /invalid or oversized displayed tables/);
-const failedTable = await run("from dsh_display import display_table; display_table([[1]]); raise ValueError('failed')");
+const failedTable = await run("from fairy_display import display_table; display_table([[1]]); raise ValueError('failed')");
 assert.equal(failedTable.ok, false);
 assert.equal(failedTable.tables, undefined);
 console.log('Isolated dataframe output, deliverable coexistence, and table payload validation passed.');

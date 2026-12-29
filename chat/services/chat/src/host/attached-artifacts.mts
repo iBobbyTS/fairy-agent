@@ -1,4 +1,4 @@
-import type { ContentBlock } from '@deepseek-ai/dsh-llm';
+import type { ContentBlock } from '../../../../packages/runtime/llm.mjs';
 import { HttpError } from './http.mjs';
 
 // Artifacts the user attached to a message from their internal links. A document is read when the message is sent,

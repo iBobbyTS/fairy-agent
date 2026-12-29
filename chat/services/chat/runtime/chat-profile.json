@@ -1,9 +1,0 @@
-{
-  "name": "dsh-profile-agent-chat",
-  "private": true,
-  "dsh": {
-    "profile": {
-      "bundles": ["@deepseek-ai/dsh-base", "@fairy/chat-model-defaults", "dsh-codex"]
-    }
-  }
-}

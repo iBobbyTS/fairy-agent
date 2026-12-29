@@ -1,4 +1,4 @@
-import type { LlmReasoningEffortInfo } from '@deepseek-ai/dsh-llm';
+import type { LlmReasoningEffortInfo } from '../../../../packages/runtime/llm.mjs';
 
 const defaultPriority = ['medium', 'high', 'low', 'off', 'xhigh', 'max'];
 

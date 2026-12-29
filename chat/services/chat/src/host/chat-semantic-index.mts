@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as yieldToIo } from 'node:timers/promises';
-import type { SessionId } from '@deepseek-ai/dsh-session';
+import type { SessionId } from '../../../../packages/runtime/session.mjs';
 import type { VisibleMessage } from './chat-search.mjs';
 import { isAnswerSummary } from './answer-summary.mjs';
 import { HttpError } from './http.mjs';

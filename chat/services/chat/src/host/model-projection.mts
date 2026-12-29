@@ -1,10 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
-import type { Context } from '@deepseek-ai/cordis';
-import { credentialRef, isCredentialRefName } from '@deepseek-ai/dsh-credentials';
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
+import type { FairyRuntime } from '../../../../packages/runtime/index.mjs';
+import { isCredentialRefName, ReasoningEffortId } from '../../../../packages/runtime/llm.mjs';
 import { z } from 'zod';
 import { HttpError } from './http.mjs';
 import type { ModelCatalog } from './model-settings.mjs';
@@ -21,6 +19,8 @@ const model = z.object({
   id: modelId,
   provider: providerId,
   model: modelId,
+  contextWindow: z.number().int().positive().optional(),
+  inputModalities: z.array(z.string()).optional(),
   name: z.string().optional(),
   efforts: z.array(effort),
   defaultEffort: z.string().nullable(),
@@ -38,7 +38,7 @@ const runtime = z.object({
 type Projection = z.infer<typeof runtime>;
 const unavailable = () => new HttpError(503, 'The model configuration is unavailable.');
 
-export function readModelProjection(ctx: Context, notify: () => void, path = process.env.CHAT_MODEL_PROJECTION) {
+export function readModelProjection(ctx: FairyRuntime, notify: () => void, path = process.env.CHAT_MODEL_PROJECTION) {
   if (path === undefined) return;
   if (!isAbsolute(path)) throw new Error('Set CHAT_MODEL_PROJECTION to the absolute path of the Chat model configuration.');
   const filename = path;
@@ -63,44 +63,12 @@ export function readModelProjection(ctx: Context, notify: () => void, path = pro
   let pending: Promise<ModelCatalog> | undefined;
   let failed = false;
 
-  async function apply(providers: Projection['providers']) {
-    const credentials = ctx.get('credentials');
-    const forms = ctx.get('settings');
-    const piAi = forms?.describe({ redactSecrets: true }).find(entry => entry.ns === 'llm-pi-ai');
-    const value = piAi?.value as { providers?: Record<string, unknown> } | undefined;
-    const updates: { op: 'set'; path: string[]; value: unknown }[] = [];
-
-    for (const [provider, { profile, credentialRef: ref, apiKey }] of Object.entries(providers)) {
-      // The Codex plugin reads its own short-lived, external OAuth document.
-      if (provider === 'openai-codex') continue;
-      if (profile && (!piAi || !forms?.writable ||
-          (ref !== undefined && profile.apiKeyEnv !== ref))) throw unavailable();
-      if (apiKey && ref) {
-        if (!credentials) throw unavailable();
-        const key = credentialRef(ref);
-        if ((await credentials.resolve(key))?.value !== apiKey) await credentials.set(key, apiKey);
-      }
-      if (profile && !isDeepStrictEqual(value?.providers?.[provider], profile)) {
-        updates.push({ op: 'set', path: ['providers', provider], value: profile });
-      }
-    }
-    if (updates.length && forms && piAi) await forms.mutate('llm-pi-ai', updates, piAi.revision);
-
-    const registered = new Set(ctx.llm.listProviders().map(({ id }) => id));
-    if (Object.keys(providers).some(provider => !registered.has(provider))) throw unavailable();
-  }
-
   async function refresh(): Promise<ModelCatalog> {
     const projection = await read();
     const changed = appliedRevision !== projection.revision;
     if (changed) {
-      try { await apply(projection.providers); }
-      catch {
-        // A partly applied revision must not be remembered as settled: rollback to the previous
-        // revision has to re-import its local dependencies, not only its catalogue.
-        appliedRevision = undefined;
-        throw unavailable();
-      }
+      try { ctx.llm.applyProjection(projection); }
+      catch { throw unavailable(); }
     }
     const hadRevision = appliedRevision !== undefined;
     appliedRevision = projection.revision;
@@ -116,7 +84,7 @@ export function readModelProjection(ctx: Context, notify: () => void, path = pro
     }).finally(() => { pending = undefined; });
   }
 
-  // Session boundaries are synchronous. Pick up peer cooldowns before DSH freezes
+  // Session boundaries are synchronous. Pick up peer cooldowns before admitting
   // the next tool step, without applying model or credential changes mid-request.
   function search() {
     try {

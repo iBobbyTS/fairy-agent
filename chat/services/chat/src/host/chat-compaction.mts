@@ -1,6 +1,5 @@
-import type { Agent } from '@deepseek-ai/dsh-agent';
-import { BlockAssembler, createUserMessage, type Message, type ToolSchema } from '@deepseek-ai/dsh-llm';
-import BasicCompaction from '@deepseek-ai/dsh-compaction-basic';
+import type { Agent, FairyRuntime } from '../../../../packages/runtime/index.mjs';
+import { BlockAssembler, createUserMessage, type Message, type ToolSchema } from '../../../../packages/runtime/llm.mjs';
 
 const instructions = [
   'Write a compact handoff for a general chat in the language used by the user.',
@@ -11,11 +10,9 @@ const instructions = [
   'Output only the handoff. Do not call a tool.',
 ].join('\n');
 
-export const inject = BasicCompaction.inject;
-export const Config = BasicCompaction.Config;
-
-export default class ChatCompaction extends BasicCompaction {
-  protected override async summarize(input: { messages: readonly Message[]; tools?: readonly ToolSchema[] },
+export default class ChatCompaction {
+  constructor(readonly ctx: FairyRuntime) {}
+  async summarize(input: { messages: readonly Message[]; tools?: readonly ToolSchema[] },
   agent: Agent, signal?: AbortSignal) {
     const header = agent.session.requestHeader()?.config;
     const { provider, model } = agent.model.current() ?? header ?? agent.options;

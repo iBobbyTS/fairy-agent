@@ -1,4 +1,4 @@
-import type { ContentBlock } from '@deepseek-ai/dsh-llm';
+import type { ContentBlock } from '../../../../packages/runtime/llm.mjs';
 import type { HistorySource } from './history-sources.mjs';
 
 export function localMinute(ms: number) {

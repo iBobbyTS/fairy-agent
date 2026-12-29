@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+const provider = 'opencode-go';
+const models = ['deepseek-v4.1-flash', 'deepseek-v4-pro'].map(id => ({
+  id, model: id, provider, defaultEffort: 'medium', efforts: [{ id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
+}));
+const selection = { model: models[1].id, reasoningEffort: 'high' };
+let port; // Chat reads its local HTTP authority once, at import time.
+
+async function host(t, respond) {
+  if (!port) {
+    await using probe = createServer().listen(0, '127.0.0.1');
+    await once(probe, 'listening');
+    port = probe.address().port;
+  }
+  const home = await mkdtemp(join(tmpdir(), 'chat-turn-'));
+  const previous = process.env;
+  const localFetch = globalThis.fetch;
+  const outbound = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected outbound request'); });
+  let runtime;
+  t.after(async () => {
+    await runtime?.dispose();
+    process.env = previous;
+    await rm(home, { recursive: true, force: true });
+    assert.equal(outbound.mock.callCount(), 0);
+  });
+  process.env = { PATH: previous.PATH, CHAT_HTTP_PORT: String(port), CHAT_MODEL_PROJECTION: join(home, 'projection.json') };
+  await writeFile(process.env.CHAT_MODEL_PROJECTION, JSON.stringify({
+    revision: 'synthetic', providers: { [provider]: {} }, catalog: { defaultModel: models[0].id, models },
+  }));
+  const { startChat } = await import('../dist/host/main.mjs');
+  const requests = [], events = [];
+  function setup(ctx) {
+    ctx.on('session/event', (_, event) => events.push(event));
+    ctx.llm.registerAdapter([provider], {
+      async *stream(request) {
+        if (request.purpose === 'agent-loop') {
+          requests.push(request);
+          const calls = await respond(request, requests.length);
+          if (calls) {
+            for (const [index, [name, args]] of calls.entries()) {
+              yield { type: 'block-end', index, block: { type: 'tool-call', id: randomUUID(), name, arguments: JSON.stringify(args) } };
+            }
+            yield { type: 'finish', reason: { kind: 'tool-calls' } };
+            return;
+          }
+        }
+        yield { type: 'text-delta', text: request.purpose === 'agent-loop' ? 'Done' : '{}' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      },
+    });
+  }
+  async function restart(task) {
+    await runtime?.dispose();
+    if (task) await writeFile(join(home, 'chat-scheduled-tasks.json'), JSON.stringify([task]));
+    runtime = startChat({ home, setup });
+  }
+  async function api(path, body) {
+    const response = await localFetch(`http://127.0.0.1:${port}/api/chat/${path}`, {
+      method: body ? 'POST' : 'GET', body: JSON.stringify(body), redirect: 'error',
+      headers: { 'content-type': 'application/json', connection: 'close' },
+    });
+    const result = await response.json();
+    assert.ok(response.ok, `${path}: ${response.status} ${JSON.stringify(result)}`);
+    return result;
+  }
+  await restart();
+  const { id, branches } = await api('threads', {});
+  const branch = `threads/${id}/branches/${branches[0].id}`;
+  const snapshot = () => api(branch);
+  const post = (action, body = {}) => api(`${branch}/${action}`, body);
+  const idle = () => t.waitFor(async () => assert.equal((await snapshot()).canStop, false));
+  return { id, requests, events, api, post, snapshot, idle, restart };
+}
+
+test('a scheduled turn in a resumed chat keeps the chosen model but cannot ask questions or manage tasks', async t => {
+  const attempts = [
+    ['ask_user_question', { questions: [{ id: 'choice', question: 'Which one?' }] }],
+    ['list_scheduled_tasks', {}],
+    ['create_scheduled_task', { name: 'Extra', prompt: 'Check again', target: { kind: 'new_chat', title: 'Extra', organization: 'none' },
+      schedule: { frequency: 'daily', timeZone: 'UTC', time: '12:00' } }],
+  ];
+  const { id, requests, events, api, post, idle, restart } = await host(t, (_, n) => n === 2 ? attempts : undefined);
+  await post('messages', { text: 'Remember this topic', ...selection });
+  await idle();
+  await restart({
+    id: randomUUID(), target: { kind: 'thread', threadId: id }, name: 'Review', prompt: 'Review this topic',
+    schedule: { frequency: 'once', date: '2020-01-01', timeZone: 'UTC', time: '00:00' },
+    enabled: true, pending: false, nextRunAt: Date.parse('2020-01-01T00:00Z'), runs: [],
+  });
+  await t.waitFor(async () => assert.equal((await api('tasks'))[0].runs[0]?.status, 'completed'));
+  assert.equal((await api('tasks')).length, 1);
+  await post('messages', { text: 'Continue' });
+  await idle();
+  assert.equal(requests.length, 4);
+  const interactive = ['ask_user_question', 'list_scheduled_tasks', 'view_scheduled_task', 'create_scheduled_task',
+    'edit_scheduled_task', 'delete_scheduled_task'];
+  for (const [i, request] of requests.entries()) {
+    assert.equal(request.sessionId, requests[0].sessionId);
+    assert.deepEqual({ model: request.model, reasoningEffort: request.reasoningEffort }, selection);
+    const names = request.tools.map(tool => tool.name);
+    assert.ok(names.includes('calculate'));
+    for (const name of interactive) assert.equal(names.includes(name), i === 0 || i === 3, `${name} on request ${i}`);
+  }
+  const results = events.filter(event => event.type === 'tool/result').map(event => event.data.message);
+  assert.deepEqual(results.map(result => [result.name, result.isError]), attempts.map(([name]) => [name, true]));
+  for (const result of results) assert.match(result.content[0].text, /unavailable/);
+});
+
+test('stopping before a promoted message enters the log delivers the queued message exactly once', async t => {
+  const { requests, events, post, snapshot, idle, restart } = await host(t, async ({ signal }, n) => {
+    if (n === 1) await once(signal, 'abort');
+  });
+  await post('messages', { text: 'Wait here' });
+  await t.waitFor(() => assert.equal(requests.length, 1));
+  const text = 'Please use the updated dates';
+  await post('messages', { text });
+  const [{ id }] = (await snapshot()).queued;
+  await post(`queue/${id}/send`);
+  assert.deepEqual((await snapshot()).steering.map(item => item.id), [id]);
+  const admitted = () => events.filter(event => event.type === 'user/message' && event.data.id === id);
+  assert.equal(admitted().length, 0);
+  await post('stop');
+  await idle();
+  assert.deepEqual(events.filter(event => event.type === 'turn/end').map(event => event.data.reason.kind), ['aborted', 'completed']);
+  assert.equal(admitted().length, 1);
+  await restart();
+  await idle();
+  const { queued, steering, rows } = await snapshot();
+  assert.deepEqual([...queued, ...steering], []);
+  assert.deepEqual(rows.filter(row => row.role === 'user').map(row => row.text), ['Wait here', text]);
+  assert.equal(requests.length, 2);
+});

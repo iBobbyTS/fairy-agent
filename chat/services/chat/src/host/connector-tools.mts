@@ -1,6 +1,6 @@
 import { connectorDescriptions } from './connector-descriptions.mjs';
 import { createHash } from 'node:crypto';
-import { defineTool } from '@deepseek-ai/dsh-tools';
+import { defineTool } from '../../../../packages/runtime/tools.mjs';
 
 type Source = {
   id: string;

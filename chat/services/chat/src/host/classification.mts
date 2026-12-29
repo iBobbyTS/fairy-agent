@@ -1,5 +1,5 @@
-import { ReasoningEffortId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm';
-import type { SessionId } from '@deepseek-ai/dsh-session';
+import { ReasoningEffortId, type GenerateOptions, type StreamChunk } from '../../../../packages/runtime/llm.mjs';
+import type { SessionId } from '../../../../packages/runtime/session.mjs';
 import type { Collection, ThreadStore } from './store.mjs';
 
 export const ORGANIZER_EFFORT = ReasoningEffortId('low');

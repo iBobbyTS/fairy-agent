@@ -1,5 +1,5 @@
-import type { SessionEvent } from '@deepseek-ai/dsh-session';
-import type { AssistantMessage } from '@deepseek-ai/dsh-llm';
+import type { SessionEvent } from '../../../../packages/runtime/session.mjs';
+import type { AssistantMessage } from '../../../../packages/runtime/llm.mjs';
 import type { DreamClient, DreamEvent, DreamUpdate } from './dream-client.mjs';
 import type { DreamJournal } from './dream-journal.mjs';
 import { callsTools, CONTINUE_SOURCE, PREFERENCES_TOOL, STEER_SOURCE, textOf } from './projection.mjs';

@@ -3,7 +3,7 @@ import { request } from 'node:http';
 import { Readable } from 'node:stream';
 import { DELIVERY_PREFIX, fileIdPattern } from './files.mjs';
 import { displayTableFilename, isDisplayTables, maxDisplayTableBytes, type DisplayTable } from './display-table.mjs';
-import { defineTool } from '@deepseek-ai/dsh-tools';
+import { defineTool } from '../../../../packages/runtime/tools.mjs';
 
 export const PYTHON_TOOL = 'run_python';
 
@@ -73,7 +73,7 @@ export function pythonTool(socketPath: string, files?: {
 }, publishTables?: (tables: DisplayTable[]) => string) {
   return defineTool({
     name: PYTHON_TOOL,
-    description: 'Run Python 3.14 for calculations and in-memory data analysis. Each call is fresh: standard library only, no pip, network, Pillow, openpyxl, or matplotlib. /work is empty except for files explicitly passed in inputs (2 MiB total per direction). Use run_container when available for images, spreadsheets, plots, larger files, and packages. Print short results to stdout. To show a table directly in the chat, use `from dsh_display import display_table` and `display_table(rows, columns=[...], title="...")` with up to 200 rows and 32 columns. If you already have a pandas-style DataFrame, use `display_dataframe(frame, title="...")` from the same module. Do not repeat tables displayed by Python in your answer. Pass accessible file revision IDs with aliases to read them under /work. Write final files under /work and declare them in outputs. Other files and variables disappear after the call.',
+    description: 'Run Python 3.14 for calculations and in-memory data analysis. Each call is fresh: standard library only, no pip, network, Pillow, openpyxl, or matplotlib. /work is empty except for files explicitly passed in inputs (2 MiB total per direction). Use run_container when available for images, spreadsheets, plots, larger files, and packages. Print short results to stdout. To show a table directly in the chat, use `from fairy_display import display_table` and `display_table(rows, columns=[...], title="...")` with up to 200 rows and 32 columns. If you already have a pandas-style DataFrame, use `display_dataframe(frame, title="...")` from the same module. Do not repeat tables displayed by Python in your answer. Pass accessible file revision IDs with aliases to read them under /work. Write final files under /work and declare them in outputs. Other files and variables disappear after the call.',
     parameters: {
       code: { type: 'string', required: true, description: 'Python source to execute, up to 32 KiB.' },
       inputs: { type: 'array', items: { type: 'object', properties: { revision_id: { type: 'string', required: true },

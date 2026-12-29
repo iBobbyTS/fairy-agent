@@ -7,13 +7,13 @@ import { HttpError, type RequestBody } from './http.mjs';
 export const AMBIENT_REQUEST = 'fairy-ambient-request';
 export const DELEGATION_NOTICE = 'fairy/delegation-notice';
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '../../../../packages/runtime/llm.mjs' {
   interface MessageSourceMap {
     [AMBIENT_REQUEST]: { kind: typeof AMBIENT_REQUEST; requestId: string };
   }
 }
 
-declare module '@deepseek-ai/dsh-session/types' {
+declare module '../../../../packages/runtime/session.mjs' {
   interface SessionEventMap {
     [DELEGATION_NOTICE]: { requestId: string; text: string };
   }

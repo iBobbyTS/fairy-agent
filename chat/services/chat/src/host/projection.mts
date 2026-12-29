@@ -1,8 +1,7 @@
-import type {} from '@deepseek-ai/dsh-compaction';
 import { frozenReferences, isReferenceContext } from './chat-references.mjs';
 import { frozenArtifacts, isArtifactContext, type ArtifactCard } from './attached-artifacts.mjs';
-import { chunkHasVisibleText, runFirstVisibleTime, type ToolCallId } from '@deepseek-ai/dsh-llm';
-import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session';
+import { chunkHasVisibleText, runFirstVisibleTime, type ToolCallId } from '../../../../packages/runtime/llm.mjs';
+import type { SessionEvent, SessionSeq } from '../../../../packages/runtime/session.mjs';
 import { historySources, type HistorySource } from './history-sources.mjs';
 import type { InteractionView } from './interactions.mjs';
 import { PYTHON_TOOL } from './sandbox.mjs';
@@ -21,7 +20,7 @@ export const PREFERENCES_TOOL = 'memory_preferences';
 export const CONTINUE_SOURCE = 'agent-chat-continue';
 export const STEER_SOURCE = 'agent-chat-steering';
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '../../../../packages/runtime/llm.mjs' {
   interface MessageSourceMap {
     [CONTINUE_SOURCE]: { kind: typeof CONTINUE_SOURCE };
     [STEER_SOURCE]: { kind: typeof STEER_SOURCE };
@@ -105,7 +104,7 @@ type BranchPoint = { boundary?: SessionSeq; text: string; sourceMessageId?: stri
   { mode: 'retry'; forkBoundary?: never; continuation: boolean }
 );
 
-const transientFailures = new Set(['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT']);
+const transientFailures = new Set(['EMPTY_RESPONSE', 'CONTEXT_LIMIT', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT']);
 
 function isRecoverableEnd(reason: SessionEvent<'turn/end'>['data']['reason']) {
   return reason.kind === 'aborted' || reason.kind === 'interrupted' ||

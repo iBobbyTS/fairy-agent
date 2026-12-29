@@ -58,7 +58,7 @@ test('pending first sends wait for one decision; manual filing never waits and t
   assert.deepEqual(store.get('failed').membership, { source: 'auto', collectionId: null });
 });
 
-test('grouping and title-only streams carry the original DSH session, not the thread or the visited branch', async t => {
+test('grouping and title-only streams carry the original Fairy session, not the thread or the visited branch', async t => {
   const { store } = fixture(t);
   const requests = [];
   const complete = Promise.withResolvers();

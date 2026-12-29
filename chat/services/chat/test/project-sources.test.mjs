@@ -5,10 +5,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Context } from '@deepseek-ai/cordis';
-import SessionData from '@deepseek-ai/dsh-session-data-persisted';
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import { createRuntime } from '../../../packages/runtime/index.mjs';
 import { createFiles } from '../dist/host/files.mjs';
 import { createProjectSources } from '../dist/host/project-sources.mjs';
 import { createResourceIndex } from '../dist/host/resource-index.mjs';
@@ -56,10 +53,8 @@ test('project source handles are separate from chat attachments and respect live
 
   await assert.rejects(sources.upload(upload(), group.id, 'guide.txt', false), { status: 404 });
   const uploaded = await sources.upload(upload(), first.id, 'guide.txt', false);
-  const ctx = new Context();
-  t.after(() => ctx.fiber.dispose());
-  for (const plugin of [SessionData, SessionProjectionRegistry]) await ctx.plugin(plugin);
-  await ctx.plugin(SystemPrompt, { includeRuntimeContext: false });
+  const ctx = createRuntime({ includeRuntimeContext: false });
+  t.after(() => ctx.dispose());
   ctx.systemPrompt.context(sources.prompt);
   async function snapshot(id) {
     const prompt = await ctx.systemPrompt.assemble({ agent: { id } });

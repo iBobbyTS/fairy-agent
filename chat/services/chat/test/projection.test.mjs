@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildForkSeed } from '@deepseek-ai/dsh-session';
+import { buildForkSeed } from '../../../packages/runtime/session.mjs';
 import { branchPoints, CONTINUE_SOURCE, STEER_SOURCE, lastAnswerEndAt, project } from '../dist/host/projection.mjs';
 import { questionAnswer } from '../dist/host/interactions.mjs';
 

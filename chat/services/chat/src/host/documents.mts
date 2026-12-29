@@ -1,7 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
-import type { Context } from '@deepseek-ai/cordis';
-import type { AgentHandle } from '@deepseek-ai/dsh-agent';
+import type { FairyRuntime, AgentHandle } from '../../../../packages/runtime/index.mjs';
 import type { ChatFile } from './files.mjs';
 import { sidecar, SidecarError } from './sidecar.mjs';
 import { HttpError } from './http.mjs';
@@ -68,7 +67,7 @@ export async function verifyDocument(socket: string | undefined, kind: string, b
   return report;
 }
 
-export function createDocuments(socket: string, ctx: Context) {
+export function createDocuments(socket: string, ctx: FairyRuntime) {
   async function run(file: ChatFile, read: ReadFile, options: Options, signal: AbortSignal, stream?: StreamFile) {
     const isPdf = /\.pdf$/i.test(file.name);
     if (options.action === 'media' && file.bytes > maxPdf) {
@@ -105,7 +104,7 @@ export function createDocuments(socket: string, ctx: Context) {
     return result;
   }
 
-  // Attachment IDs are local to a DSH host. Only the authenticated peer receives encoded pixels.
+  // Attachment IDs are local to a Fairy host. Only the authenticated peer receives encoded pixels.
   async function pixels(image: string, name: string, inline: boolean) {
     if (inline) return { imageData: image };
     return { image: await ctx.attachments.saveImage({ mediaType: 'image/png', data: Buffer.from(image, 'base64'), name }) };

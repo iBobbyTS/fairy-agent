@@ -1,19 +1,12 @@
-import type { Context } from '@deepseek-ai/cordis';
-import type { Session } from '@deepseek-ai/dsh-session';
+import type { FairyRuntime } from '../../../../packages/runtime/index.mjs';
+import type { Session } from '../../../../packages/runtime/session.mjs';
 import { z } from 'zod';
 import { answerSummarySchema } from './answer-summary.mjs';
 import { HttpError } from './http.mjs';
-import { createUserMessage, type ContextFormed, type UserMessage } from '@deepseek-ai/dsh-llm';
+import { createUserMessage, type UserMessage } from '../../../../packages/runtime/llm.mjs';
 import { hasCredential, isTopicText, memoryQuery, safeDreamText } from './memory-turn.mjs';
 import { STEER_SOURCE, textOf } from './projection.mjs';
 import type { ThreadStore } from './store.mjs';
-
-// The loop owns this source, but its package entry omits the runtime-context augmentation.
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'runtime-context': { kind: 'runtime-context' } & ContextFormed;
-  }
-}
 
 const id = z.string().min(1);
 const updatedAt = z.iso.datetime({ offset: true }).refine(value => value.endsWith('Z') || value.endsWith('+00:00'));
@@ -86,7 +79,7 @@ function* memorySurface(session: Session) {
   }
 }
 
-// Compare against the committed model surface, not an attempted assembly. DSH may assemble twice,
+// Compare against the committed model surface, not an attempted assembly. Fairy may assemble twice,
 // compact between assembly and admission, retry, fork or resume a session in another process.
 export function dreamSnapshot(session: Session, scope: string, dreams: Dream[], recent: string) {
   const visible = visibleDreams(scope, dreams);
@@ -130,7 +123,7 @@ export function dreamSnapshot(session: Session, scope: string, dreams: Dream[], 
   return prefix + JSON.stringify({ checkpoint, active, updates });
 }
 
-// An active list alone does not withdraw old text. Replace only DSH-owned runtime nodes,
+// An active list alone does not withdraw old text. Replace only runtime-owned runtime nodes,
 // including their section metadata; never match a marker inside user or assistant prose.
 // The subsequent admission rebuilds any delta that lost its base, even on a retry.
 function retireMemory(session: Session, visible: Dream[], recent: string) {
@@ -159,10 +152,10 @@ function retireMemory(session: Session, visible: Dream[], recent: string) {
   }
 }
 
-export function registerMemoryPrompt(ctx: Context, session: Session, recent: () => string,
+export function registerMemoryPrompt(ctx: FairyRuntime, session: Session, recent: () => string,
   current?: () => { scope: string; items: Dream[] } | undefined) {
   const prompt = ctx.systemPrompt;
-  // DSH refreshes required context after step/start and again on each retry.
+  // Fairy refreshes required context after step/start and again on each retry.
   // A dry assembly or a rejected pre-step must not change the session.
   let admitting = false;
   ctx.on('session/event', (owner, event) => {

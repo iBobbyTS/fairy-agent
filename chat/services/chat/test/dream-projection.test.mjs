@@ -1,15 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Context } from '@deepseek-ai/cordis';
-import AgentRegistry from '@deepseek-ai/dsh-agent';
-import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm';
-import SessionData from '@deepseek-ai/dsh-session-data-persisted';
-import SessionStore from '@deepseek-ai/dsh-session-store';
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import Tools from '@deepseek-ai/dsh-tools';
-import * as native from '@deepseek-ai/dsh-tool-registry-native';
+import { createRuntime, createUserMessage } from '../../../packages/runtime/index.mjs';
 import ChatCompaction from '../dist/host/chat-compaction.mjs';
 import { dreamClient, dreamTurn, registerMemoryPrompt, updateMemory } from '../dist/host/dream-client.mjs';
 import { dreamJournal } from '../dist/host/dream-journal.mjs';
@@ -37,13 +28,10 @@ test('only a confirmed update_memory result can offer the memory preferences sho
 });
 
 async function harness(t) {
-  const ctx = new Context();
-  t.after(() => ctx.fiber.dispose());
-  for (const plugin of [SessionData, SessionProjectionRegistry, SessionStore, AgentRegistry, SystemPrompt, Tools, native, LlmRuntime, AgentLoop]) {
-    await ctx.plugin(plugin);
-  }
+  const ctx = createRuntime();
+  t.after(() => ctx.dispose());
   const requests = [], compactions = [];
-  class Synthetic extends LlmAdapter {
+  ctx.llm.registerAdapter(['synthetic'], {
     async *stream({ messages, purpose }) {
       (purpose === 'compaction' ? compactions : requests).push(messages);
       yield { type: 'block-start', blockType: 'text', index: 0 };
@@ -51,8 +39,7 @@ async function harness(t) {
       yield { type: 'block-end', block: { type: 'text', text: 'Acknowledged' }, index: 0 };
       yield { type: 'finish', reason: { kind: 'stop' } };
     }
-  }
-  ctx.llm.registerAdapter(['synthetic'], new Synthetic());
+  });
   return { ctx, requests, compactions };
 }
 
@@ -103,7 +90,7 @@ test('forgetting a topic retires only its snapshot and the command, not original
     assert.equal(request.includes(quote), agent === original);
   }
   assert.ok(branchPoints(original.session.snapshotEvents())?.size);
-  await ChatCompaction.prototype.summarize.call({ ctx }, { messages: original.session.deriveMessages() }, original);
+  await new ChatCompaction(ctx).summarize({ messages: original.session.deriveMessages() }, original);
   assert.doesNotMatch(JSON.stringify(compactions), /海风|紫色/);
   assert.ok(JSON.stringify(compactions).includes(quote));
   text = ''; // absent from the current service view
@@ -150,7 +137,7 @@ test('project constraints, recent corrections and observations have distinct rol
   assert.equal(new Set(systems).size, 1);
 });
 
-test('the DSH loop assembles question-specific views, retains unchanged bodies and clears unavailable evidence', async t => {
+test('the Fairy loop assembles question-specific views, retains unchanged bodies and clears unavailable evidence', async t => {
   const { ctx, requests, compactions } = await harness(t);
   let recent = '';
   const client = dreamClient('https://dream.invalid', 'fixture');
@@ -209,11 +196,11 @@ test('the DSH loop assembles question-specific views, retains unchanged bodies a
   assert.match(updated.at(-1), /follow-up-marker/);
   assert.doesNotMatch(updated.at(-1), /new-local|global-marker/);
   assert.match(updated.join(''), /global-marker.*new-local/);
-  await ChatCompaction.prototype.summarize.call({ ctx }, { messages: requests.at(-1) }, agent);
+  await new ChatCompaction(ctx).summarize({ messages: requests.at(-1) }, agent);
   assert.equal(compactions.length, 1);
   assert.ok(compactions[0].some(message => message.role === 'user' && message.content[0].text === 'Prompt'));
   assert.doesNotMatch(JSON.stringify(compactions[0]), /global-marker|new-local|local-marker|follow-up-marker/);
-  // Shadow the first Dream evidence, but keep the newer delta on the DSH surface. Its active list alone
+  // Shadow the first Dream evidence, but keep the newer delta on the Fairy surface. Its active list alone
   // cannot establish that the unchanged global text is still available after a checkpoint.
   const nodes = agent.session.surface.nodes;
   const base = nodes.findLastIndex(seq => agent.session.eventAt(seq).type === 'user/message' &&
