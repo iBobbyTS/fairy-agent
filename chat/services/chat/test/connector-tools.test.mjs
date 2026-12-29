@@ -74,6 +74,38 @@ test('Chat sends email directly while calendar writes still ask for confirmation
   await assert.rejects(send.execute(reply, exec), /enabled source/);
 });
 
+test('Chat confirms only the requested appointment changes and keeps the event ID separate', async () => {
+  const requests = [], prompts = [];
+  const run = { writable: true, sources: [calendar], async confirm(prompt) { prompts.push(prompt); return prompts.length > 1; } };
+  const plugin = createConnectorTools('http://connector.example.test', 'x'.repeat(32), () => run, async (_url, options) => {
+    requests.push(JSON.parse(options.body));
+    return Response.json({result: {status: 'updated'}});
+  });
+  const event = action => plugin.tools.find(item => item.definition.name === 'connector_' + action + '_calendar_event').definition;
+  const update = event('update');
+  const target = {source_id: calendar.id, event_id: 'appointment'};
+  assert.deepEqual(update.parameters.required, ['source_id', 'event_id']);
+  assert.deepEqual(event('create').parameters.required, ['source_id', 'subject', 'start', 'end']);
+  await assert.rejects(event('create').execute({source_id: calendar.id, subject: 'Focus'}, exec), /missing required property "start"/);
+  await assert.rejects(update.execute(target, exec), /subject, start or end/);
+  await assert.rejects(update.execute({...target, start: '2026-12-06T12:00:00'}, exec), /UTC offsets/);
+  const rename = {...target, subject: 'Reading'};
+  assert.equal(JSON.parse(await update.execute(rename, exec)).status, 'cancelled');
+  assert.equal(requests.length, 0);
+  await update.execute(rename, exec);
+  assert.match(prompts[1], /appointment for work@example.test[\s\S]*Title: Reading/);
+  assert.doesNotMatch(prompts[1], /undefined|Start:|End:/);
+  assert.equal(requests[0].resourceId, target.event_id);
+  assert.deepEqual(requests[0].input, {subject: 'Reading'});
+  const end = '2026-12-06T13:00:00-07:00';
+  await update.execute({...target, end}, {...exec, callId: 'extend'});
+  assert.ok(prompts[2].endsWith('End: ' + end));
+  assert.deepEqual(requests[1].input, {end});
+  run.writable = false;
+  await assert.rejects(update.execute(rename, exec), /enabled source/);
+  assert.equal(prompts.length, 3);
+});
+
 test('Google Chat exposes the six read tools only for a permitted source and forwards message IDs', async () => {
   const source = { id: 'google:chat', kind: 'chat', provider: 'google-chat', label: 'Google Chat',
     email: gmail.email, readEnabled: true };

@@ -33,7 +33,11 @@ Calendar sync follows the primary calendar. On connection and when renewing its 
 
 The service honors Microsoft rate-limit hints and reinitializes expired delta state.
 
-`POST /internal/v1/actions` accepts `sourceId`, `action`, and a structured `input` object. Calendar reads use `input.start` and `input.end` as optional ISO dates. Calendar writes require a unique `requestId`, a subject, and explicit offset timestamps. Updates also require the target event ID. Ambient auto-reply requires the matching `eventId` from the mail trigger. Outlook determines the recipients using its native reply operation. See the email provider integration contract for the shared mail tools and write behavior.
+`POST /internal/v1/actions` accepts `sourceId`, `action`, and a structured `input` object. Calendar reads use `input.start` and `input.end` as optional ISO dates.
+
+Calendar writes require a unique `requestId`. `create_calendar_event` requires `input.subject`, `input.start` and `input.end`. `update_calendar_event` requires the exact event ID as `resourceId` and at least one changed field, for example `input: {"subject":"Focus"}`. Supply times in ISO 8601 with a UTC offset or `Z`. Connector checks the live appointment and uses its unchanged endpoint to validate a one-sided time edit, but sends only changed fields in the Graph PATCH. Chat confirms each write; Ambient needs explicit authorization in the task.
+
+Ambient auto-reply requires the matching `eventId` from the mail trigger. Outlook determines the recipients using its native reply operation. See the email provider integration contract for the shared mail tools and write behavior.
 
 ## Sync settings and event delivery
 

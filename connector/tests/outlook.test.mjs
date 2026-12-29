@@ -20,7 +20,7 @@ const event = (id, revision, offset, isCancelled = false) => ({
 });
 const turn = (value, link) => ({ value, '@odata.deltaLink': `https://graph.microsoft.com/v1.0/${link}` });
 
-function fixture(t, path = ':memory:', { mailFetch, parseAttachment, ownerMailScopes = false } = {}) {
+function fixture(t, path = ':memory:', { mailFetch, parseAttachment, ownerMailScopes = false, appointment } = {}) {
   let instant = start;
   const key = randomBytes(32).toString('base64');
   const store = openStore(path, key);
@@ -52,7 +52,7 @@ function fixture(t, path = ':memory:', { mailFetch, parseAttachment, ownerMailSc
       }
       if (url.pathname === '/v1.0/me/calendar/events' || url.pathname === '/v1.0/me/events/appointment') {
         if (options.method === 'POST' || options.method === 'PATCH') return Response.json({id: 'appointment', ...JSON.parse(options.body)});
-        return Response.json({id: 'appointment', isOrganizer: true, attendees: []});
+        return Response.json(appointment ?? {id: 'appointment', isOrganizer: true, attendees: []});
       }
       if (url.pathname.includes('messages/delta') || url.pathname === '/v1.0/mail-next') return Response.json(mailQuery);
       if (url.pathname === '/v1.0/cal-next' && calendarStateExpired) {
@@ -245,6 +245,44 @@ test('account permissions gate reads, polling and calendar writes', async (t) =>
   f.connector.patchAccount(id, {permissions: {calendarWrite: false}});
   await assert.rejects(f.connector.runAction(write), /editing is disabled/);
   assert.equal(f.connector.listAccounts().find(account => account.id === other.id).permissions.calendarRead, true);
+});
+
+test('calendar edits validate against the live appointment and PATCH only effective changes', async t => {
+  const appointment = {...event('appointment', 'current', 0), isOrganizer: true, attendees: []};
+  const f = fixture(t, ':memory:', {appointment});
+  const {id} = await f.connect('work');
+  await f.connect('work-write', id, true);
+  f.connector.patchAccount(id, {permissions: {calendarRead: false}});
+  const base = {sourceId: `${id}:calendar`, action: 'update_calendar_event', resourceId: appointment.id};
+  const update = (requestId, input, client) => f.connector.runAction({...base, requestId, input}, client);
+  const patches = () => f.requests.filter(({options}) => options.method === 'PATCH').map(({options}) => JSON.parse(options.body));
+  await assert.rejects(update('chat', {subject: 'Reading'}, 'chat'), {status: 403});
+  await assert.rejects(update('empty', {}), {status: 400});
+  await assert.rejects(update('blank', {subject: ' '}), {status: 400});
+  await assert.rejects(update('local', {end: '2026-12-02T14:30:00'}), /explicit offsets/);
+  await assert.rejects(f.connector.runAction({...base, action: 'create_calendar_event', requestId: 'partial-create',
+    input: {subject: 'Reading'}}), /start/);
+  await update('rename', {subject: 'Reading'});
+  await update('rename', {subject: 'Reading'});
+  assert.deepEqual(patches(), [{subject: 'Reading'}]);
+  await assert.rejects(update('rename', {subject: 'Changed'}), {status: 409});
+  // The live UTC interval is 13:00–14:00, independent of the server time zone.
+  await assert.rejects(update('late-start', {start: '2026-12-02T07:00:00-07:00'}), /end after/);
+  await assert.rejects(update('early-end', {end: '2026-12-02T14:00:00+01:00'}), /end after/);
+  await update('shorten', {start: '2026-12-02T06:15:00-07:00'});
+  await update('extend', {end: '2026-12-02T15:30:00+01:00'});
+  await update('unchanged', {subject: appointment.subject, end: '2026-12-02T07:00:00-07:00'});
+  await update('mixed', {subject: 'Focus', start: '2026-12-02T13:00:00Z'});
+  assert.deepEqual(patches().slice(1), [
+    {start: {dateTime: '2026-12-02T13:15:00.000', timeZone: 'UTC'}},
+    {end: {dateTime: '2026-12-02T14:30:00.000', timeZone: 'UTC'}},
+    {subject: 'Focus'},
+  ]);
+  appointment.end = { dateTime: '2026-12-02T14:00:00', timeZone: 'Pacific Standard Time' };
+  await assert.rejects(update('ambiguous', {start: '2026-12-02T13:30:00Z'}), {status: 502});
+  appointment.recurrence = { pattern: { type: 'weekly' } };
+  await assert.rejects(update('series', {subject: 'Focus'}), {status: 403});
+  assert.equal(patches().length, 4);
 });
 
 test('Outlook Chat permission changes do not alter Ambient polling or allow Ambient writes', async t => {

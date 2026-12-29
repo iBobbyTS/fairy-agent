@@ -25,7 +25,14 @@ const hash = (value) => createHash('sha256').update(JSON.stringify(value)).diges
 const compact = (value, max) => typeof value === 'string' ? value.slice(0, max) : '';
 const iso = (value) => new Date(value).toISOString();
 const sourceId = (id, kind) => `${id}:${kind}`;
-const utcDate = (value) => Date.parse(/(?:Z|[+-]\d\d:\d\d)$/i.test(value) ? value : `${value}Z`);
+const hasOffset = value => /(?:Z|[+-]\d\d:\d\d)$/i.test(value);
+const utcDate = (value) => Date.parse(hasOffset(value) ? value : `${value}Z`);
+
+// Graph returns UTC by default. Never interpret an offset-free wall time in the host time zone.
+function appointmentTime(value) {
+  if (value?.timeZone === 'UTC') return utcDate(value.dateTime);
+  return hasOffset(value?.dateTime) ? Date.parse(value.dateTime) : NaN;
+}
 
 function mail(value, includeBody = false) {
   return {
@@ -510,20 +517,23 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
     const update = input.action === 'update_calendar_event';
     const resourceId = update ? required(input.resourceId, 'eventId', 1024) : undefined;
     if (resourceId === '.' || resourceId === '..') throw new ConnectorError(400, 'Invalid calendar event identifier');
-    const subject = required(input.input?.subject, 'subject', 512);
+    const fields = input.input ?? {};
+    const body = {};
+    if (!update || fields.subject !== undefined) body.subject = required(fields.subject, 'subject', 512);
     const date = key => {
-      const value = required(input.input?.[key], key, 40);
+      if (update && fields[key] === undefined) return;
+      const value = required(fields[key], key, 40);
       const time = Date.parse(value);
-      if (!/(?:Z|[+-]\d\d:\d\d)$/i.test(value) || !Number.isFinite(time)) {
+      if (!hasOffset(value) || !Number.isFinite(time)) {
         throw new ConnectorError(400, 'Use ISO 8601 calendar times with explicit offsets');
       }
+      body[key] = { dateTime: iso(time).slice(0, -1), timeZone: 'UTC' };
       return time;
     };
     const start = date('start');
     const end = date('end');
+    if (!Object.keys(body).length) throw new ConnectorError(400, 'Provide a subject, start or end to update');
     if (end <= start) throw new ConnectorError(400, 'The calendar event must end after it starts');
-    const moment = time => ({ dateTime: iso(time).slice(0, -1), timeZone: 'UTC' });
-    const body = { subject, start: moment(start), end: moment(end) };
     const requestId = required(input.requestId, 'requestId', 256);
     const fingerprint = hash([value.id, input.action, resourceId, body]);
     if (!update) body.transactionId = hash([requestId, fingerprint]);
@@ -535,6 +545,18 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
             current.isAllDay || current.recurrence || current.seriesMasterId || current.isOnlineMeeting) {
           throw new ConnectorError(403, 'Only personal, non-recurring Outlook appointments can be edited');
         }
+        if (body.subject === current.subject) delete body.subject;
+        if (body.start || body.end) {
+          const oldStart = appointmentTime(current.start);
+          const oldEnd = appointmentTime(current.end);
+          if (!Number.isFinite(start ?? oldStart) || !Number.isFinite(end ?? oldEnd)) {
+            throw new ConnectorError(502, 'Outlook did not return the unchanged time with a usable UTC offset');
+          }
+          if ((end ?? oldEnd) <= (start ?? oldStart)) throw new ConnectorError(400, 'The calendar event must end after it starts');
+          if (start === oldStart) delete body.start;
+          if (end === oldEnd) delete body.end;
+        }
+        if (!Object.keys(body).length) return { status: 'updated', ...calendar(current) };
       }
       const response = await authorized(value, path, { body, permission: 'calendarWrite', client, method: update ? 'PATCH' : 'POST' });
       return { status: update ? 'updated' : 'created', ...calendar(response) };

@@ -18,6 +18,6 @@ export const connectorDescriptions = Object.freeze({
   connector_read_email_draft: 'Open an existing unsent Gmail or Outlook draft using its exact draft_id and account. Read its recipients, formatted body and attachments before editing. Follow nextBodyOffset with body_offset until the complete body is available. Returns an editable draft card on the first page.',
   connector_send_email_draft: 'Immediately send an existing Gmail or Outlook draft when authorized. Use its exact draft_id and account. If the outcome is unconfirmed, check the mailbox before trying again.',
   connector_sources: 'List connected accounts and the operations available for this run. Use the exact source ID for the requested account. Ask if the account is ambiguous.',
-  connector_update_calendar_event: 'Update a personal Outlook appointment by exact event ID when authorized. Provide the title and ISO 8601 start and end times with UTC offsets.',
+  connector_update_calendar_event: 'Update an authorized personal, non-recurring Outlook appointment by exact event ID. Supply only the fields to change: subject, start or end. Use ISO 8601 times with UTC offsets.',
   connector_update_email_draft: 'Update only the supplied fields of an existing unsent Gmail or Outlook draft. Use its exact draft_id and account. Read the draft first, pass its version, and use html for edits to a formatted body. If the version is stale, read it again before editing. Keep the subject of a reply to preserve its thread. Never sends mail.',
 });

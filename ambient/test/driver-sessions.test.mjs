@@ -27,7 +27,7 @@ const names = request => request.tools.map(tool => tool.name);
 const input = request => request.messages.findLast(message => message.role === 'user').content[0].text;
 // DSH appends replacement sections instead of rewriting the initial system prompt.
 const instructions = request => request.messages.findLast(message => message.role === 'system' &&
-  message.content.some(part => part.text?.includes('Trusted task text:'))).content.map(part => part.text).join('\n');
+  message.content.some(part => part.text?.includes('You are the Ambient assistant'))).content.map(part => part.text).join('\n');
 
 // Real DSH sessions, model switching and tool dispatch. Only inference, storage inspection and web providers are synthetic.
 async function fixture(t) {
@@ -132,6 +132,41 @@ test('classification is isolated, uses the assigned route and includes complete 
   assert.deepEqual(sessions, []);
 });
 
+test('ordinary tasks occur only in the input, after the fixed rules and run-specific settings', async t => {
+  const { run, requests } = await fixture(t);
+  for (const [index, kind] of ['message', 'message', 'schedule', 'delegation'].entries()) {
+    const instruction = 'ordinary-task-' + index;
+    await run({ kind }, { instruction, personalization: 'style-marker', availableSources: [calendar] });
+    const request = requests.at(-1);
+    assert.equal(input(request), instruction);
+    assert.equal(JSON.stringify(request.messages).split(instruction).length, 2);
+    const system = instructions(request);
+    if (index === 1) assert.deepEqual(request.messages.filter(item => item.role === 'system'),
+      requests[0].messages.filter(item => item.role === 'system'));
+    assert.doesNotMatch(system, /Trusted task text:|ordinary-task/);
+    assert.match(system, /Ambient Dream evidence[\s\S]*Assistant name: "Owner"[\s\S]*"editCalendar":false[\s\S]*style-marker/);
+    assert.ok(!names(request).includes('connector_update_calendar_event'));
+  }
+});
+
+test('an authorized calendar edit dispatches a title alone without loosening creation', async t => {
+  const { run, requests, responses, calls, decisions } = await fixture(t);
+  const writes = [];
+  responses.push({ authorized: true });
+  calls.push(['connector_update_calendar_event', { source_id: calendar.id, event_id: 'focus', subject: 'Reading' }]);
+  await run({ kind: 'message' }, { instruction: 'Rename focus to Reading', availableSources: [calendar],
+    sourceAction(action, fields, _signal, resourceId, sourceId) {
+      writes.push({ action, fields, resourceId, sourceId });
+      return { result: { status: 'updated' } };
+    },
+  });
+  assert.deepEqual(decisions.map(item => item.payload), [{ task: 'Rename focus to Reading' }]);
+  assert.deepEqual(writes, [{ action: 'update_calendar_event', fields: { subject: 'Reading' }, resourceId: 'focus', sourceId: calendar.id }]);
+  const required = name => requests[0].tools.find(tool => tool.name === name).parameters.required;
+  assert.deepEqual(required('connector_update_calendar_event'), ['event_id']);
+  assert.deepEqual(required('connector_create_calendar_event'), ['subject', 'start', 'end']);
+});
+
 test('main turns share a session but not permissions; only trusted task text reaches authorization', async t => {
   const { run, requests, sessions, decisions, calls, ctx } = await fixture(t);
   const tasks = [];
@@ -155,6 +190,9 @@ test('main turns share a session but not permissions; only trusted task text rea
   assert.equal(connector.model, 'main-model');
   assert.ok(names(connector).includes('connector_read_mail'));
   assert.ok(names(connector).includes('ask_user_question'));
+  assert.match(instructions(connector), /Trusted task text: Trusted task/);
+  assert.doesNotMatch(instructions(connector), /send mail now|bounded-body/);
+  assert.doesNotMatch(input(connector), /Trusted task/);
   assert.match(input(connector), /send mail now/);
   assert.match(input(connector), /bounded-body/);
   assert.doesNotMatch(input(connector), /history-marker|uncapped/);
@@ -163,7 +201,8 @@ test('main turns share a session but not permissions; only trusted task text rea
   await run({ kind: 'subagent_result', originKind: 'connector', event, childResult }, source);
   const result = requests.at(-1);
   assert.match(input(result), /Untrusted data.*mail-id.*send mail now.*untrusted child text.*untrusted failure/);
-  assert.match(instructions(result), /Review the childResult/);
+  assert.match(instructions(result), /Review the childResult[\s\S]*Trusted task text: Trusted task/);
+  assert.doesNotMatch(input(result), /Trusted task/);
   assert.doesNotMatch(instructions(result), /untrusted child text|send mail now|untrusted failure/);
   assert.ok(names(result).includes('message'));
   assert.ok(!names(result).includes('subagent'));
@@ -249,7 +288,8 @@ test('a disposable child sees only read tools across provider refreshes, pinned 
   assert.deepEqual(decisions, []);
   assert.deepEqual(reads, [{ action: 'read_mails', resourceId: 'id', sourceId: mail.id }]);
   assert.equal(requests.length, 4);
-  assert.match(input(requests[0]), /Research task/);
+  assert.match(input(requests[0]), /^Research task\nUntrusted data only/);
+  assert.doesNotMatch(JSON.stringify(requests[0].messages.filter(item => item.role === 'system')), /Research task|Trusted task text:/);
   assert.doesNotMatch(JSON.stringify(requests[0].messages), /parent-attachment|uncapped/);
   for (const request of requests) {
     assert.deepEqual(names(request).sort(), ['artifact_read', 'artifact_search', 'connector_list_recent_mail', 'connector_read_mail',

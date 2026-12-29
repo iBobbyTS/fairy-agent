@@ -126,15 +126,27 @@ export function createConnectorTools(base: string, token: string, active: (id: s
           });
 
           if (access === 'calendarWrite') {
-            if (typeof args.subject !== 'string' || !args.subject.trim() || args.subject.length > 512 ||
-                typeof args.start !== 'string' || typeof args.end !== 'string' ||
-                ![args.start, args.end].every(value => /(?:Z|[+-]\d\d:\d\d)$/i.test(value)) ||
-                !(Date.parse(args.end) > Date.parse(args.start))) {
-              throw new Error('Provide a title and valid ISO 8601 start and end times with UTC offsets.');
+            const { subject, start, end } = args;
+            if (resource && !resourceId?.trim()) throw new Error('Provide the exact event ID to update.');
+            if (resource && subject === undefined && start === undefined && end === undefined) {
+              throw new Error('Provide a subject, start or end to update.');
+            }
+            if ((!resource || subject !== undefined) && (typeof subject !== 'string' || !subject.trim() || subject.length > 512)) {
+              throw new Error('Provide a title of up to 512 characters.');
+            }
+            for (const value of [start, end]) {
+              if (resource && value === undefined) continue;
+              if (typeof value !== 'string' || !/(?:Z|[+-]\d\d:\d\d)$/i.test(value) || !Number.isFinite(Date.parse(value))) {
+                throw new Error('Provide ISO 8601 times with UTC offsets.');
+              }
+            }
+            if (typeof start === 'string' && typeof end === 'string' && Date.parse(end) <= Date.parse(start)) {
+              throw new Error('The calendar event must end after it starts.');
             }
             const verb = resourceId ? 'Update personal appointment ' + resourceId + ' for ' : 'Create a personal appointment for ';
-            const message = verb + source.email + '?\n\n' + args.subject + '\n' + args.start + ' → ' + args.end;
-            if (!await run.confirm(message, exec.signal)) return '{"status":"cancelled"}';
+            const changes = [subject && 'Title: ' + subject, start && 'Start: ' + start, end && 'End: ' + end].filter(Boolean);
+            if (!await run.confirm(verb + source.email + '?\n\n' + changes.join('\n'), exec.signal)) return '{"status":"cancelled"}';
+            delete args.event_id;
           }
           let result: unknown;
           try {
@@ -196,7 +208,7 @@ export function createConnectorTools(base: string, token: string, active: (id: s
       { start: optional, end: optional }),
     action('connector_create_calendar_event', connectorDescriptions.connector_create_calendar_event, 'calendar', 'calendarWrite', 'create_calendar_event', eventFields),
     action('connector_update_calendar_event', connectorDescriptions.connector_update_calendar_event, 'calendar', 'calendarWrite', 'update_calendar_event',
-      { ...eventFields, event_id: required }, 'event_id'),
+      { event_id: required, subject: optional, start: optional, end: optional }, 'event_id'),
     action('connector_list_conversations', connectorDescriptions.connector_list_conversations, 'chat', 'read', 'list_conversations',
       { ...chatPage, type: chatConversationType, participant: optional }),
     action('connector_list_chat_messages', connectorDescriptions.connector_list_chat_messages, 'chat', 'read', 'list_chat_messages',
