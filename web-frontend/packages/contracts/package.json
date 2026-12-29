@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./chat": "./chat.ts"
+    "./chat": "./chat.ts",
+    "./document-merge": "./document-merge.ts"
   }
 }

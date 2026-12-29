@@ -1363,6 +1363,69 @@ try {
     await panelDesktop.close();
   }
 
+  // While the reply is in flight a different block can already be in use. The next save must extend the
+  // returned revision, including changes made by Chat, without discarding what was typed in the meantime.
+  const collaborating = await browser.newPage({viewport: {width: 1100, height: 820}, locale: 'en-US'});
+  try {
+    const panel = collaborating.locator('aside.artifact-panel');
+    const body = panel.locator('.document-body');
+    const source = panel.getByRole('textbox', {name: 'Markdown content'});
+    const tab = panel.getByRole('tab');
+    const doc = {...linkedDocument, title: 'Backlog', revisionId: 'rev-2', markdown: '# Backlog\n\nDraft'};
+    const changes = [];
+    const first = Promise.withResolvers();
+    const second = Promise.withResolvers();
+    await collaborating.route('**/api/chat/artifacts/' + doc.id, async route => {
+      if (route.request().method() !== 'PATCH') return route.fulfill({json: doc});
+      const change = route.request().postDataJSON();
+      changes.push(change);
+      if (changes.length === 1) {
+        await first.promise;
+        Object.assign(doc, {title: 'Team backlog', revisionId: 'team', markdown: 'From Chat\n\n' + change.markdown});
+      } else if (changes.length === 2) {
+        await second.promise;
+        Object.assign(doc, {revisionId: 'shared', markdown: 'From Ambient\n\n' + change.markdown});
+      } else if (changes.length === 3) {
+        Object.assign(doc, {revisionId: 'final', markdown: change.markdown});
+      } else return route.fulfill({status: 409, json: {}});
+      await route.fulfill({json: doc});
+    });
+    await collaborating.goto(origin + '/#artifacts/document/' + doc.id);
+    await body.locator('h1').click();
+    await source.fill('# Today');
+    await body.getByText('Draft').click();
+    await source.fill('First edit');
+    first.resolve();
+    await panel.getByRole('tab', {name: 'Team backlog.md'}).waitFor();
+    await body.getByText('From Chat').waitFor();
+    assert.equal(await source.inputValue(), 'First edit');
+    assert.ok(await source.evaluate(field => field === document.activeElement));
+    await source.press('End');
+    await source.press('!');
+    await tab.click();
+    await body.getByText('First edit!').click();
+    await source.fill('Queued edit');
+    await tab.click();
+    second.resolve();
+    await body.getByText('From Ambient').waitFor();
+    await panel.locator('.status button').waitFor({state: 'detached'});
+    assert.deepEqual(await body.locator('.doc-block').allInnerTexts(), ['From Ambient', 'From Chat', 'Today', 'Queued edit']);
+    assert.deepEqual(changes, [
+      {baseRevisionId: 'rev-2', title: 'Backlog', markdown: '# Today\n\nDraft'},
+      {baseRevisionId: 'team', title: 'Team backlog', markdown: 'From Chat\n\n# Today\n\nFirst edit!'},
+      {baseRevisionId: 'shared', title: 'Team backlog', markdown: 'From Ambient\n\nFrom Chat\n\n# Today\n\nQueued edit'},
+    ]);
+    // Another person changed the document. Keep the local text, without retrying the refused save.
+    await body.getByText('Queued edit').click();
+    await source.fill('Local edit');
+    await tab.click();
+    await panel.getByText('This item changed somewhere else. Your edits are still here.').waitFor();
+    assert.equal(await body.getByText('Local edit').count(), 1);
+    assert.equal(changes.length, 4);
+  } finally {
+    await collaborating.close();
+  }
+
   // Closing every tab asks the editor that is shown about unsaved changes first, as its own close button does: the other
   // tabs close at once, and keeping the changes keeps that tab.
   const asking = await browser.newPage({viewport: {width: 1100, height: 820}, locale: 'en-US'});

@@ -13,8 +13,10 @@ __pycache__/
 /chat/packages/ui/*.css
 /chat/packages/ui/*.ts
 /chat/packages/contracts/chat.ts
+/chat/packages/contracts/document-merge.ts
 /web-frontend/packages/ui/*.svelte
 /web-frontend/packages/ui/*.css
 /web-frontend/packages/ui/*.ts
 /web-frontend/packages/contracts/chat.ts
+/web-frontend/packages/contracts/document-merge.ts
 /memory/packages/ui/colors.css

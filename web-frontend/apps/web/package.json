@@ -25,6 +25,7 @@
     "@codemirror/view": "6.44.3",
     "@ibobbyts/svelte-ui-utils": "^0.5.18",
     "@lezer/highlight": "1.2.5",
+    "diff": "10.0.1",
     "dompurify": "3.3.3",
     "marked": "16.4.2"
   },

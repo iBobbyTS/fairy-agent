@@ -3,6 +3,7 @@
 !package-lock.json
 !packages/contracts/package.json
 !packages/contracts/chat.ts
+!packages/contracts/document-merge.ts
 !packages/runtime/*.mjs
 !packages/runtime/adapters/*.mjs
 !packages/runtime/*.d.mts

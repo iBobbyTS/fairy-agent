@@ -1,3 +1,5 @@
+import { mergeText } from '@agent/contracts/document-merge';
+import { validDraftId } from './attached-artifacts.mjs';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { fileIdPattern } from './files.mjs';
@@ -16,17 +18,29 @@ export type ArtifactEmailDraft = {
 export const maxMarkdownBytes = 256 * 1024;
 const titleLimit = 240;
 
-function titleOf(value: unknown) {
+export function titleOf(value: unknown) {
   if (typeof value !== 'string' || !value.trim() || value.length > titleLimit || /[\u0000-\u001f\u007f\p{Cs}]/u.test(value)) {
     throw new HttpError(400, 'Enter a title of up to 240 characters.');
   }
   return value.trim();
 }
 
-function markdownOf(value: unknown) {
+export function markdownOf(value: unknown) {
   if (typeof value !== 'string') throw new HttpError(400, 'Enter Markdown text.');
   if (Buffer.byteLength(value) > maxMarkdownBytes) throw new HttpError(413, 'Markdown documents can be up to 256 KiB.');
   return value;
+}
+
+type Content = Pick<ArtifactDocument, 'title' | 'markdown'>;
+
+export function mergeDocument(base: Content, current: Content, proposal: Content, preferProposal = false): Content {
+  const { title, markdown } = proposal;
+  const merged = mergeText(base.markdown, current.markdown, markdown, preferProposal);
+  const renamed = title !== base.title && current.title !== base.title && title !== current.title;
+  if (merged === undefined || (renamed && !preferProposal)) {
+    throw new HttpError(409, 'The same text or title changed. Nothing was saved. Read the latest document and preserve the user’s changes.');
+  }
+  return { title: title === base.title ? current.title : title, markdown: markdownOf(merged) };
 }
 
 function identifier(value: unknown, label: string) {
@@ -85,6 +99,8 @@ export function createArtifactStore(path: string) {
   const head = db.prepare(`SELECT ${columns} FROM artifact_documents d JOIN artifact_document_revisions r ON r.id=d.head WHERE d.id=?`);
   const revision = db.prepare(`SELECT ${columns} FROM artifact_documents d JOIN artifact_document_revisions r ON r.artifact_id=d.id WHERE d.id=? AND r.id=?`);
   const byRevision = db.prepare(`SELECT ${columns} FROM artifact_documents d JOIN artifact_document_revisions r ON r.artifact_id=d.id WHERE r.id=?`);
+  const since = db.prepare(`SELECT title, markdown, created_by AS createdBy FROM artifact_document_revisions
+    WHERE artifact_id=? AND ordinal > (SELECT ordinal FROM artifact_document_revisions WHERE id=?) ORDER BY ordinal`);
   const currentHead = db.prepare('SELECT 1 FROM artifact_documents WHERE id=? AND head=?');
   const list = db.prepare(`SELECT ${summaryColumns} FROM artifact_documents d JOIN artifact_document_revisions r ON r.id=d.head ORDER BY d.updated_at DESC, d.id`);
   const history = db.prepare(`SELECT id AS revisionId, title, created_at AS createdAt, created_by AS createdBy
@@ -178,19 +194,23 @@ export function createArtifactStore(path: string) {
     },
     edit(id: string, input: RequestBody, actor: Actor) {
       return atomic(() => {
-        const doc = current(id, input);
-        let markdown = input.markdown === undefined ? doc.markdown : markdownOf(input.markdown);
-        if (input.find !== undefined || input.replace !== undefined) {
-          if (input.markdown !== undefined || typeof input.find !== 'string' || !input.find.length || typeof input.replace !== 'string') {
-            throw new HttpError(400, 'Supply one exact text selection and its replacement.');
+        const baseId = identifier(input.baseRevisionId, 'document version');
+        const doc = requireDocument(id);
+        const base = doc.revisionId === baseId ? doc : requireDocument(id, baseId);
+        if (input.title === undefined && input.markdown === undefined) throw new HttpError(400, 'Supply a title or document text.');
+        let proposal = {
+          title: input.title === undefined ? base.title : titleOf(input.title),
+          markdown: input.markdown === undefined ? base.markdown : markdownOf(input.markdown),
+        };
+        if (base !== doc && actor === 'user') {
+          // A later model version must neither hide an earlier human conflict nor block an unrelated manual change.
+          let previous: Content = base;
+          for (const version of since.iterate(id, baseId) as Iterable<Content & { createdBy: Actor }>) {
+            proposal = mergeDocument(previous, version, proposal, version.createdBy !== 'user');
+            previous = version;
           }
-          const first = markdown.indexOf(input.find);
-          if (first < 0 || markdown.indexOf(input.find, first + 1) >= 0) {
-            throw new HttpError(409, 'The selection is missing or occurs more than once. Read the document and select a unique passage.');
-          }
-          markdown = markdownOf(markdown.slice(0, first) + input.replace + markdown.slice(first + input.find.length));
-        }
-        return advance(doc, input.title === undefined ? doc.title : titleOf(input.title), markdown, actor);
+        } else if (base !== doc) proposal = mergeDocument(base, doc, proposal);
+        return { previous: doc.revisionId, document: advance(doc, proposal.title, proposal.markdown, actor) };
       });
     },
     restore(id: string, input: RequestBody, actor: Actor) {
@@ -203,7 +223,7 @@ export function createArtifactStore(path: string) {
     recordEmailDraft(input: RequestBody) {
       const accountId = identifier(input.accountId, 'connector account');
       const draftId = input.draftId;
-      if (typeof draftId !== 'string' || !draftId.trim() || draftId.length > 2048 || /[\u0000-\u001f\u007f]/.test(draftId)) {
+      if (!validDraftId(draftId)) {
         throw new HttpError(400, 'Invalid mailbox draft ID.');
       }
       const title = label(input.title) ?? null;

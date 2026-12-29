@@ -1,5 +1,6 @@
 <script lang="ts">
   import {onMount} from 'svelte';
+  import {mergeText} from '@agent/contracts/document-merge';
   import DOMPurify from 'dompurify';
   import TimeText from '@agent/ui/TimeText.svelte';
   import {
@@ -193,6 +194,26 @@ import {chatMessageHash} from './artifact-links.ts';
     };
   });
 
+  // Keep typing in the same block when a merged reply moves it. If the draft now spans different
+  // blocks or cannot be located unambiguously, show the merged source as rendered blocks instead.
+  function showMerged(merged: string) {
+    text = merged;
+    if (!active) return;
+    const value = draft.replace(/\n+$/, '');
+    const matches = rendered.filter(block => block.raw === value + block.trailing);
+    if (matches.length !== 1) {
+      active = undefined;
+      return;
+    }
+    const {start, end, trailing} = matches[0];
+    const index = rendered.indexOf(matches[0]);
+    if (active.index !== index && sourceField && document.activeElement === sourceField) {
+      caret = {offset: sourceField.selectionStart};
+    }
+    opened = rendered;
+    active = {index, start, end, trailing};
+  }
+
   // Every save writes a version. Explicit saves run at once; the automatic ones wait for a defocus or a disconnect.
   async function persist(renamed = false): Promise<boolean> {
     flush();
@@ -210,13 +231,23 @@ import {chatMessageHash} from './artifact-links.ts';
         ? await store.save(record, capturedTitle, capturedText)
         : await documentText.create(capturedTitle, capturedText);
       if (!alive) return false;
+      // A model may have edited the document before this save landed. Only edits made since submission
+      // should be replayed on top of the reply, before a queued save uses its revision as the new base.
+      if (!file && saved.text !== capturedText) {
+        const merged = mergeText(capturedText, saved.text, body, true);
+        if (merged === undefined) {
+          conflict = true;
+          return false;
+        }
+        if (merged !== body) showMerged(merged);
+      }
+      const nameChanged = renamed || Boolean(!file && record && saved.title !== record.title);
       record = original = saved;
       targetId = saved.id;
       if (title === initialTitle) title = saved.title;
-      // A block that is still being edited stands on the source it was opened on.
-      if (!active && body === capturedText) text = saved.text;
+      if (nameChanged) onTitle(saved.title);
       versions = undefined;
-      onChange(renamed);
+      onChange(nameChanged);
       return true;
     } catch (reason) {
       if (reason instanceof ArtifactError && reason.status === 409) conflict = true;
@@ -271,8 +302,8 @@ import {chatMessageHash} from './artifact-links.ts';
 
   // Any defocus of the block that is edited leaves it: the block joins the document and a version is written.
   function defocus(event: FocusEvent) {
-    // A block that has just been committed loses its editor, and that editor reports losing the focus.
-    if (event.target !== sourceField) return;
+    // Moving the editor to a different index while restoring its caret also blurs the old textarea.
+    if (event.target !== sourceField || !active || caret) return;
     leaveOrHold();
   }
 
@@ -326,10 +357,7 @@ import {chatMessageHash} from './artifact-links.ts';
     await settle();
     if (!alive || writing || conflict || historical) return t('saveError');
     title = value;
-    if (await persist(true) && !dirty) {
-      onTitle(original?.title ?? '');
-      return;
-    }
+    if (await persist(true) && !dirty) return;
     return t('saveError');
   }
 

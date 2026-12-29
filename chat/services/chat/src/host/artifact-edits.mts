@@ -1,13 +1,11 @@
 import { fileIdPattern } from './files.mjs';
 import { HttpError } from './http.mjs';
-import { maxMarkdownBytes, type ArtifactDocument, type createArtifactStore } from './artifact-store.mjs';
+import { markdownOf, mergeDocument, titleOf, type ArtifactDocument, type createArtifactStore } from './artifact-store.mjs';
 
 // A literal replacement of the kind the native edit tool makes.
 export interface ArtifactReplacement { oldString: string; newString: string; replaceAll: boolean }
-// What one edit of the merged artifact_edit tool changes: a literal replacement, or the complete Markdown, and a title.
-export interface ArtifactChange { oldString?: string; newString?: string; replaceAll?: boolean; markdown?: string; title?: string }
-// The document as a task is rewriting it: the version the edits started from and the text with the edits applied.
-export interface ArtifactWorking { baseRevisionId: string; title: string; markdown: string; replacements: ArtifactReplacement[]; rewritten?: boolean }
+export interface ArtifactChange { old_string?: unknown; new_string?: unknown; replace_all?: unknown; text?: unknown; title?: unknown }
+export type ArtifactWorking = { baseRevisionId: string; title: string; markdown: string };
 export interface ArtifactEdit {
   id: string; kind: 'document'; title: string; revisionId: string; uncommitted: boolean; replaced: number;
 }
@@ -39,120 +37,83 @@ export function replaceText(markdown: string, replacement: ArtifactReplacement):
     : markdown.slice(0, first) + newString + markdown.slice(first + oldString.length) };
 }
 
-// Edits of one Chat service. A task edits a working copy of a document and saves a version only when it asks for one.
-// Saving goes through the library, which indexes the new version, and not through the store alone.
-export function createArtifactEdits(store: ReturnType<typeof createArtifactStore>,
-  save: (id: string, input: { baseRevisionId: string; markdown: string }) => ArtifactDocument) {
-  const working = new Map<string, Map<string, ArtifactWorking>>();
+// Apply to an immutable snapshot. Only a successful operation may replace the working copy.
+export function applyEdit(source: Pick<ArtifactDocument, 'title' | 'markdown'>, change: ArtifactChange) {
+  const title = change.title === undefined ? source.title : titleOf(change.title);
+  const { old_string: oldString, new_string: newString, replace_all: replaceAll, text } = change;
+  if (text !== undefined) {
+    if (oldString !== undefined || newString !== undefined || replaceAll !== undefined) {
+      throw new HttpError(400, 'Pass old_string with new_string, or the complete text.');
+    }
+    return { title, markdown: markdownOf(text), replaced: 1 };
+  }
+  if (typeof oldString !== 'string' || typeof newString !== 'string' || (replaceAll !== undefined && typeof replaceAll !== 'boolean')) {
+    throw new HttpError(400, 'Supply the text to replace and its replacement.');
+  }
+  const applied = replaceText(source.markdown, { oldString, newString, replaceAll: replaceAll === true });
+  if ('error' in applied) throw new HttpError(409, applied.error === 'missing'
+    ? 'The text to replace was not found in “' + source.title + '”. Read the document with artifact_read and copy the passage exactly.'
+    : 'The text to replace occurs ' + applied.found + ' times in “' + source.title +
+      '”. Include more of the surrounding text to make it unique, or set replace_all.');
+  return { title, markdown: markdownOf(applied.markdown), replaced: applied.replaced };
+}
 
-  function pending(sessionId: string, id: string): ArtifactWorking | undefined {
+export function createArtifactEdits(store: ReturnType<typeof createArtifactStore>,
+  save: (id: string, input: ArtifactWorking) => ArtifactDocument) {
+  const working = new Map<string, Map<string, ArtifactWorking>>();
+  function pending(sessionId: string, id: string) {
     return working.get(sessionId)?.get(id);
   }
-  function forget(sessionId: string, id: string) {
-    const documents = working.get(sessionId);
-    documents?.delete(id);
-    if (documents && !documents.size) working.delete(sessionId);
-  }
-  function start(sessionId: string, id: string): ArtifactWorking {
-    const state = pending(sessionId, id);
-    if (state) return state;
-    const head = store.requireDocument(id);
-    let documents = working.get(sessionId);
-    if (!documents) working.set(sessionId, documents = new Map());
-    const created = { baseRevisionId: head.revisionId, title: head.title, markdown: head.markdown, replacements: [] };
-    documents.set(id, created);
-    return created;
-  }
-  // Saves the working copy as one version. When the document changed elsewhere meanwhile, the same replacements go
-  // onto its latest version; changes that no longer apply are dropped and reported.
-  function commit(sessionId: string, id: string): ArtifactDocument {
-    const state = pending(sessionId, id);
-    const head = store.requireDocument(id);
-    let markdown = state?.markdown ?? head.markdown;
-    if (state && head.revisionId !== state.baseRevisionId) {
-      // The replacements of a task go onto the latest version when the document changed elsewhere meanwhile.
-      // A complete rewrite cannot be replayed that way, so it is dropped and reported like a replacement that no longer applies.
-      if (state.rewritten) {
-        forget(sessionId, id);
-        throw new HttpError(409, '“' + head.title + '” changed while it was being rewritten, so the changes could not be saved. ' +
-          'They were dropped: read it again and repeat the edit.');
-      }
-      markdown = head.markdown;
-      for (const replacement of state.replacements) {
-        const applied = replaceText(markdown, replacement);
-        if ('error' in applied) {
-          forget(sessionId, id);
-          throw new HttpError(409, '“' + head.title + '” changed while it was being edited, so the changes could not be saved. ' +
-            'They were dropped: read it again and repeat the edit.');
-        }
-        markdown = applied.markdown;
-      }
-    }
-    const doc = save(id, { baseRevisionId: head.revisionId, markdown, ...(state ? { title: state.title } : {}) });
-    forget(sessionId, id);
-    return doc;
-  }
-
   return {
     working: pending,
-    // Applies one change to the working copy of a document, and saves a version when asked. The version the model
-    // read before the edit, when it names one, must still be the current one.
-    edit(sessionId: string, value: unknown, change: ArtifactChange, createRevision: boolean, baseRevisionId?: string): ArtifactEdit {
-      const id = value;
-      if (typeof id !== 'string' || !fileIdPattern.test(id)) throw new HttpError(400, 'Invalid artifact ID.');
-      const head = store.requireDocument(id);
-      if (baseRevisionId !== undefined && head.revisionId !== baseRevisionId) {
-        throw new HttpError(409, '“' + head.title + '” changed since it was read. Read it again and repeat the edit.');
+    edit(sessionId: string, id: string, change: ArtifactChange, createRevision: boolean, baseRevisionId: string): ArtifactEdit {
+      if (!fileIdPattern.test(id)) throw new HttpError(400, 'Invalid artifact ID.');
+      const state = pending(sessionId, id);
+      if (state && baseRevisionId !== state.baseRevisionId) {
+        throw new HttpError(409, 'The working copy has a different base. Read it again before editing.');
       }
-      const state = start(sessionId, id);
-      let replaced: number;
-      if (change.markdown !== undefined) {
-        if (change.oldString !== undefined || change.newString !== undefined) throw new HttpError(400, 'Pass the text to replace, or the complete Markdown.');
-        if (Buffer.byteLength(change.markdown) > maxMarkdownBytes) throw new HttpError(413, 'Markdown documents can be up to 256 KiB.');
-        // A complete rewrite counts as one replacement of the body.
-        state.markdown = change.markdown;
-        state.rewritten = true;
-        replaced = 1;
-      } else {
-        const replacement: ArtifactReplacement = { oldString: change.oldString!, newString: change.newString!, replaceAll: change.replaceAll === true };
-        if (typeof replacement.oldString !== 'string' || typeof replacement.newString !== 'string') {
-          throw new Error('Supply the text to replace and its replacement.');
-        }
-        const applied = replaceText(state.markdown, replacement);
-        if ('error' in applied) throw new Error(applied.error === 'missing'
-          ? 'The text to replace was not found in “' + state.title + '”. Read the document with artifact_read and copy the passage exactly.'
-          : 'The text to replace occurs ' + applied.found + ' times in “' + state.title +
-            '”. Include more of the surrounding text to make it unique, or set replace_all.');
-        if (Buffer.byteLength(applied.markdown) > maxMarkdownBytes) throw new HttpError(413, 'Markdown documents can be up to 256 KiB.');
-        state.markdown = applied.markdown;
-        state.replacements.push(replacement);
-        replaced = applied.replaced;
-      }
-      if (change.title !== undefined) {
-        if (typeof change.title !== 'string' || !change.title.trim()) throw new HttpError(400, 'Supply a document title.');
-        state.title = change.title.trim();
-      }
+      const source = state ?? store.requireDocument(id, baseRevisionId);
+      const { title, markdown, replaced } = applyEdit(source, change);
+      const next = { baseRevisionId, title, markdown };
+      const documents = working.get(sessionId);
+      const forget = () => {
+        documents?.delete(id);
+        if (documents && !documents.size) working.delete(sessionId);
+      };
       if (!createRevision) {
-        return { id, kind: 'document', title: state.title, revisionId: state.baseRevisionId, uncommitted: true, replaced };
+        // Validate now, but do not advance the base to a version the model never read. A second
+        // full-text edit based on the same read must still preserve concurrent human edits.
+        if (!store.isCurrentDocument(id, baseRevisionId)) {
+          const base = store.requireDocument(id, baseRevisionId);
+          const head = store.requireDocument(id);
+          try { mergeDocument(base, head, next); }
+          catch (error) {
+            if (error instanceof HttpError && error.status === 409) forget();
+            throw error;
+          }
+        }
+        if (documents) documents.set(id, next);
+        else working.set(sessionId, new Map([[id, next]]));
+        return { id, kind: 'document', title, revisionId: baseRevisionId, uncommitted: true, replaced };
       }
-      const doc = commit(sessionId, id);
-      return { id: doc.id, kind: 'document', title: doc.title, revisionId: doc.revisionId, uncommitted: false, replaced };
+      // A rejected commit must not be retried by turn settlement.
+      forget();
+      const doc = save(id, next);
+      return { id, kind: 'document', title: doc.title, revisionId: doc.revisionId, uncommitted: false, replaced };
     },
-    // Saves what a finished turn leaves open, as one version per document.
     settle(sessionId: string) {
       const saved: ArtifactDocument[] = [];
       const unsaved: UnsavedEdit[] = [];
-      for (const id of [...working.get(sessionId)?.keys() ?? []]) {
-        const state = pending(sessionId, id)!;
-        // Edits that changed nothing leave the version as it is, and there is no new version to show.
-        const before = store.requireDocument(id).revisionId;
+      const documents = working.get(sessionId);
+      working.delete(sessionId);
+      for (const [id, state] of documents ?? []) {
         try {
-          const doc = commit(sessionId, id);
+          const before = store.requireDocument(id).revisionId;
+          const doc = save(id, state);
           if (doc.revisionId !== before) saved.push(doc);
         } catch (error) {
           unsaved.push({ id, title: state.title, revisionId: state.baseRevisionId,
             reason: error instanceof Error ? error.message : 'The changes could not be saved.' });
-          forget(sessionId, id);
         }
       }
       return { saved, unsaved };

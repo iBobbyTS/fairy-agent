@@ -16,7 +16,7 @@ def source_id(root, component):
     paths = [component + "/"]
     if component in ("chat", "web-frontend"):
         paths.extend(["packages/ui/*.css", "packages/ui/*.ts", "packages/ui/*.svelte",
-                      "packages/contracts/chat.ts"])
+                      "packages/contracts/*.ts"])
     listing = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others",
                                        "--exclude-standard", "--", *paths], cwd=root)
     digest = hashlib.sha256()

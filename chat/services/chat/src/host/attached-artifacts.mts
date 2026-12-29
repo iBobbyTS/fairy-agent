@@ -20,6 +20,11 @@ export interface AttachedDocument {
 }
 export type AttachedArtifact = AttachedDocument | Extract<ArtifactCard, { kind: 'email_draft' }>;
 
+// The connector decodes the draft key to this provider ID (at most 1024 ASCII characters).
+export function validDraftId(value: unknown): value is string {
+  return typeof value === 'string' && /^[\w+=/-]{1,1024}$/.test(value);
+}
+
 // What the browser sends with a message: at most eight artifacts, each named by its ID.
 export function artifactInputs(value: unknown): ArtifactInput[] {
   if (value === undefined) return [];
@@ -30,8 +35,7 @@ export function artifactInputs(value: unknown): ArtifactInput[] {
       return { kind: item.kind, id: item.id };
     }
     if (item.kind === 'email_draft' && typeof item.accountId === 'string' && uuid.test(item.accountId) &&
-        typeof item.draftId === 'string' && item.draftId.trim() && item.draftId.length <= 2048 &&
-        !/[\u0000-\u001f\u007f]/.test(item.draftId)) {
+        validDraftId(item.draftId)) {
       return { kind: 'email_draft', accountId: item.accountId, draftId: item.draftId };
     }
     throw new HttpError(400, 'Invalid artifact.');

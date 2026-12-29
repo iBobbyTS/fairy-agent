@@ -27,8 +27,7 @@ export function attachmentCard(value) {
     return { kind: value.kind, id: value.id, ...title, ...revision };
   }
   if (value.kind === 'email_draft' && typeof value.accountId === 'string' && uuid.test(value.accountId) &&
-      typeof value.draftId === 'string' && value.draftId.trim() && value.draftId.length <= 2048 &&
-      !/[\u0000-\u001f\u007f]/.test(value.draftId)) {
+      typeof value.draftId === 'string' && /^[\w+=/-]{1,1024}$/.test(value.draftId)) {
     return { kind: 'email_draft', accountId: value.accountId, draftId: value.draftId, ...title };
   }
 }

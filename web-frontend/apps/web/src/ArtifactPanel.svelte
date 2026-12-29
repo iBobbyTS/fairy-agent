@@ -94,9 +94,12 @@
         resolved = {...resolved, [key]: result.draft?.subject ? {title: result.draft.subject} : {}};
       } else {
         const value = await loadArtifact(target.id, target.revisionId);
+        // A save can report the merged title before this initial lookup returns.
+        if (target.kind === 'document' && resolved[key]) return;
         resolved = {...resolved, [key]: {title: value.title}};
       }
     } catch (reason) {
+      if (target.kind === 'document' && resolved[key]) return;
       resolved = {...resolved, [key]: reason instanceof ArtifactError && reason.status === 404 ? {unavailable: true} : {}};
     }
   }

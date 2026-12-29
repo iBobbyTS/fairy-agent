@@ -3,7 +3,7 @@ import type { AgentHandle } from '../../../../packages/runtime/index.mjs';
 import { defineTool } from '../../../../packages/runtime/tools.mjs';
 import type { ChatsUsing } from './artifact-uses.mjs';
 import type { ArtifactEdit, ArtifactWorking, createArtifactEdits } from './artifact-edits.mjs';
-import { replaceText } from './artifact-edits.mjs';
+import { applyEdit } from './artifact-edits.mjs';
 import type { ArtifactDocument, ArtifactSource, createArtifactStore } from './artifact-store.mts';
 import type { DocumentLocation } from './documents.mjs';
 import { fileIdPattern, type ChatFile } from './files.mjs';
@@ -147,27 +147,9 @@ export function createArtifacts(store: ReturnType<typeof createArtifactStore>, l
   }
 
   function edit(id: string, input: RequestBody, actor: Actor) {
-    const target = idOf(id);
-    let body = input;
-    // A product without a working copy of its own, as Ambient, sends the merged artifact_edit as it is: a literal
-    // replacement is applied here to the latest version, and the version read before is honored when it is named.
-    const { old_string, new_string, replace_all, create_revision: _saved, title } = input;
-    const baseRevisionId = input.base_revision_id ?? input.baseRevisionId;
-    if (old_string !== undefined || new_string !== undefined) {
-      if (input.markdown !== undefined || input.find !== undefined || typeof old_string !== 'string' || typeof new_string !== 'string') {
-        throw new HttpError(400, 'Supply the text to replace and its replacement.');
-      }
-      const head = store.requireDocument(target);
-      const applied = replaceText(head.markdown, { oldString: old_string, newString: new_string, replaceAll: replace_all === true });
-      if ('error' in applied) throw new HttpError(409, applied.error === 'missing'
-        ? 'The text to replace was not found in “' + head.title + '”. Read the document with artifact_read and copy the passage exactly.'
-        : 'The text to replace occurs ' + applied.found + ' times in “' + head.title +
-          '”. Include more of the surrounding text to make it unique, or set replace_all.');
-      body = { baseRevisionId: baseRevisionId ?? head.revisionId, markdown: applied.markdown, ...(title !== undefined ? { title } : {}) };
-    }
-    const doc = store.edit(target, body, actor);
-    if (typeof body.baseRevisionId === 'string' && doc.revisionId !== body.baseRevisionId) index.remove(body.baseRevisionId);
-    return preload(doc);
+    const { previous, document } = store.edit(idOf(id), input, actor);
+    if (document.revisionId !== previous) index.remove(previous);
+    return preload(document);
   }
 
   function restore(id: string, input: RequestBody) {
@@ -177,8 +159,8 @@ export function createArtifacts(store: ReturnType<typeof createArtifactStore>, l
   }
 
   // A document by ID and version, an email draft reference, or a file by version ID, resource ID and version.
-  function get(id: string, revisionId?: unknown) {
-    idOf(id);
+  function get(value: unknown, revisionId?: unknown) {
+    const id = idOf(value);
     const pinned = revisionId === undefined ? undefined : idOf(revisionId);
     const doc = store.read(id, pinned);
     if (doc) return documentShape(doc);
@@ -190,7 +172,7 @@ export function createArtifacts(store: ReturnType<typeof createArtifactStore>, l
 
   // A page of a document, of the text of a file, or one located place in a PDF, Word, Excel or PowerPoint file.
   async function read(input: RequestBody, signal: AbortSignal, imageModel: boolean | (() => Promise<boolean>) = true, inline = false) {
-    const target = get(idOf(input.id), input.revisionId);
+    const target = get(input.id, input.revisionId);
     const offset = offsetOf(input.offset);
     if (input.list_revisions === true) {
       if (target.kind === 'email_draft') throw new HttpError(400, 'Email drafts have no version history.');
@@ -286,15 +268,20 @@ export function createArtifacts(store: ReturnType<typeof createArtifactStore>, l
       case 'search': return search(input, signal);
       case 'read': return read(input, signal, input.imageModel === true, true);
       case 'attach': {
-        const target = get(idOf(input.id), input.revisionId);
+        const target = get(input.id, input.revisionId);
         if (target.kind !== 'file') throw new HttpError(400, 'Attach a file version.');
         return library.attachmentPreview(target.revisionId).then(preview => {
           signal.throwIfAborted();
           return { ...target, preview };
         });
       }
-      case 'open': return get(idOf(input.id), input.revisionId);
-      case 'edit': return edit(idOf(input.id), input, actor);
+      case 'open': return get(input.id, input.revisionId);
+      case 'edit': {
+        const id = idOf(input.id);
+        const baseRevisionId = idOf(input.baseRevisionId);
+        const { title, markdown } = applyEdit(store.requireDocument(id, baseRevisionId), input);
+        return edit(id, { baseRevisionId, title, markdown }, actor);
+      }
       case 'record_email_draft': return recordEmailDraft(input);
       default: throw new HttpError(400, 'Unknown artifact action.');
     }
@@ -412,18 +399,18 @@ export function artifactTools(artifacts: ReturnType<typeof createArtifacts>, opt
   const edit = defineTool({
     name: 'artifact_edit',
     description: [
-      'Edit a shared Markdown document. Read it with artifact_read first. Replace literal text with old_string and new_string, as the native edit tool does: old_string must appear exactly once unless replace_all is true, and new_string may be empty to delete the passage. Or supply the complete new markdown, and optionally a new title.',
-      'Pass base_revision_id, the revision read before the edit, to refuse the edit when the document changed since. An edit changes the working copy of this chat, and artifact_read returns that copy so later edits can build on it. Pass create_revision true to save the result as a new version of the document.',
-      'Unless the user asks for a version after each change, make every edit of the task and create the version with the last one. A version left unsaved when the answer ends is saved then, as one version.',
+      'Edit a shared document using the revisionId from artifact_read as base_revision_id. Supply old_string and new_string for an exact replacement, or text for the complete new body. Either can include a new title.',
+      'Non-overlapping edits merge automatically. On conflict, read the latest version and preserve human changes.',
+      'Edits accumulate in this chat’s working copy. Use create_revision on the last edit to save; outstanding edits save together at turn end.',
     ].join(' '),
     parameters: {
       id: required,
-      old_string: { ...string, description: 'Literal text to replace. Required without markdown.' },
+      old_string: { ...string, description: 'Literal text to replace. Must occur exactly once unless replace_all is true.' },
       new_string: { ...string, description: 'Its replacement, possibly empty. Required with old_string.' },
       replace_all: { type: 'boolean', description: 'Replace every occurrence. Defaults to false.' },
-      markdown: { ...string, description: 'The complete new Markdown of the document, instead of old_string and new_string.' },
+      text: { ...string, description: 'Complete new body, instead of old_string and new_string.' },
       title: { ...string, description: 'A new title for the document.' },
-      base_revision_id: { ...string, description: 'The revision read before this edit. The edit is refused when the document changed since.' },
+      base_revision_id: required,
       create_revision: { type: 'boolean', description: 'Save a new version of the document with this edit. Defaults to false.' },
     },
     output: {
@@ -435,13 +422,8 @@ export function artifactTools(artifacts: ReturnType<typeof createArtifacts>, opt
     },
     async execute(args, { agent, signal }) {
       signal.throwIfAborted();
-      const { id, old_string, new_string, replace_all, markdown, title, base_revision_id, create_revision } = args;
-      if ((old_string === undefined) === (markdown === undefined)) throw new Error('Pass old_string with new_string, or the complete markdown.');
-      if (old_string !== undefined && new_string === undefined) throw new Error('Supply the text to replace and its replacement.');
-      return options.edits!.edit(session(agent), id, {
-        ...(markdown === undefined ? { oldString: old_string, newString: new_string } : { markdown }),
-        replaceAll: replace_all === true, ...(title !== undefined ? { title } : {}),
-      }, create_revision === true, base_revision_id);
+      const { id, base_revision_id, create_revision, ...change } = args;
+      return options.edits!.edit(session(agent), id, change, create_revision === true, base_revision_id);
     },
   });
 

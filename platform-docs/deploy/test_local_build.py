@@ -22,7 +22,8 @@ class LocalBuildTests(unittest.TestCase):
 
     def test_component_paths_and_shared_inputs(self):
         files = ["chat/start", "connector/start", "packages/ui/colors.css",
-                 "packages/ui/layout.svelte", "packages/contracts/chat.ts", "memory/services/memory/memory.py"]
+                 "packages/ui/layout.svelte", "packages/contracts/chat.ts",
+                 "packages/contracts/document-merge.ts", "memory/services/memory/memory.py"]
         for name in files:
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -43,7 +44,8 @@ class LocalBuildTests(unittest.TestCase):
         with patch.object(subprocess, "check_output", side_effect=git):
             before = snapshot()
             for name, affected in zip(files, [{"chat"}, {"connector"}, {"chat", "web-frontend"},
-                                              {"chat", "web-frontend"}, {"chat", "web-frontend"}, {"memory"}]):
+                                              {"chat", "web-frontend"}, {"chat", "web-frontend"},
+                                              {"chat", "web-frontend"}, {"memory"}]):
                 (self.root / name).write_text("updated")
                 after = snapshot()
                 self.assertEqual({key for key in before if before[key] != after[key]}, affected)

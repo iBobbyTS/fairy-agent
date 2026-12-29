@@ -233,7 +233,7 @@ test('browser and Ambient share the artifact collection without sharing containe
   assert.equal(browserSave.status, 200);
   const second = await browserSave.json();
   assert.equal(second.createdBy, 'user');
-  const stale = await ambient('edit', { id: first.id, baseRevisionId: first.revisionId, markdown: 'Stale write' });
+  const stale = await ambient('edit', { id: first.id, baseRevisionId: first.revisionId, text: 'Stale write' });
   assert.equal(stale.status, 409);
   const opened = await ambient('open', { id: first.id });
   assert.equal(opened.status, 200);
@@ -371,7 +371,9 @@ test('browser and Ambient share the artifact collection without sharing containe
 
   // artifact_edit replaces literal text. Edits that save no version change the working copy of this chat only, and
   // the edit that saves makes one version of everything the task changed.
-  const editing = (args, session = 'loose-chat') => call(agentTools.edit, { id: first.id, ...args }, session);
+  const editing = (args, session = 'loose-chat') => call(agentTools.edit, {
+    id: first.id, base_revision_id: edits.working(session, first.id)?.baseRevisionId ?? store.read(first.id).revisionId, ...args,
+  }, session);
   const held = await editing({ old_string: 'First version.', new_string: 'A calm launch.' });
   assert.deepEqual(held, { id: first.id, kind: 'document', title: first.title, revisionId: restored.revisionId, uncommitted: true, replaced: 1 });
   assert.equal(store.read(first.id).markdown, first.markdown);
@@ -400,34 +402,66 @@ test('browser and Ambient share the artifact collection without sharing containe
   const reopened = createArtifactStore(artifactPath);
   assert.equal(reopened.read(first.id).revisionId, done.revisionId);
   reopened.close();
-  // artifact_edit also takes the complete Markdown with a title, refuses a version that is no longer current, and
+  // artifact_edit also takes the complete text with a title, refuses a different working base, and
   // keeps the one-document rule for the two shapes of an edit.
-  const rewritten = await editing({ markdown: '# Launch\n\nAn easy launch.\n\nRisks: none.', title: 'Weekly launch', base_revision_id: done.revisionId });
+  const rewritten = await editing({ text: '# Launch\n\nAn easy launch.\n\nRisks: none.', title: 'Weekly launch', base_revision_id: done.revisionId });
   assert.deepEqual(rewritten, { id: first.id, kind: 'document', title: 'Weekly launch', revisionId: done.revisionId, uncommitted: true, replaced: 1 });
   const rewriteWorking = JSON.parse((await call(agentTools.read, { id: first.id }, 'loose-chat')).text);
   assert.equal(rewriteWorking.title, 'Weekly launch');
   assert.equal(rewriteWorking.markdown, '# Launch\n\nAn easy launch.\n\nRisks: none.');
-  await assert.rejects(editing({ old_string: 'x', new_string: 'y', base_revision_id: first.revisionId }), /changed since it was read/);
-  await assert.rejects(editing({ old_string: 'An', new_string: 'x', markdown: '# both' }), /Pass old_string with new_string, or the complete markdown/);
+  await assert.rejects(editing({ old_string: 'x', new_string: 'y', base_revision_id: first.revisionId }), /different base/);
+  await assert.rejects(editing({ old_string: 'An', new_string: 'x', text: '# both' }), /Pass old_string with new_string, or the complete text/);
   await assert.rejects(editing({ old_string: 'An' }), /Supply the text to replace and its replacement/);
-  await assert.rejects(editing({ markdown: '# Launch', title: '  ' }), /Supply a document title/);
-  const savedRewrite = await editing({ markdown: '# Launch\n\nAn easy launch.\n\nRisks: reviewed.', create_revision: true });
+  await assert.rejects(editing({ text: '# Launch', title: '  ' }), /Enter a title/);
+  const savedRewrite = await editing({ text: '# Launch\n\nAn easy launch.\n\nRisks: reviewed.', create_revision: true });
   assert.equal(savedRewrite.uncommitted, false);
   assert.equal(store.read(first.id).title, 'Weekly launch');
   assert.equal(store.read(first.id).markdown, '# Launch\n\nAn easy launch.\n\nRisks: reviewed.');
   // A product without a working copy, as Ambient, sends the same edit to the internal route: the literal replacement
-  // is applied to the latest version and saved at once, honoring the version it read when it names one.
-  const routeEdit = await ambient('edit', { id: first.id, old_string: 'Risks: reviewed.', new_string: 'Risks: none.', create_revision: false });
+  // is applied to the revision it read and saved immediately.
+  const routeEdit = await ambient('edit', { id: first.id, old_string: 'Risks: reviewed.', new_string: 'Risks: none.', baseRevisionId: savedRewrite.revisionId });
   assert.equal(routeEdit.status, 200);
   const routeSaved = await routeEdit.json();
   assert.equal(routeSaved.markdown, '# Launch\n\nAn easy launch.\n\nRisks: none.');
   assert.notEqual(routeSaved.revisionId, savedRewrite.revisionId);
-  assert.equal((await ambient('edit', { id: first.id, old_string: 'Risks: reviewed.', new_string: 'x' })).status, 409);
-  assert.equal((await ambient('edit', { id: first.id, old_string: 'e', new_string: 'x' })).status, 409);
-  assert.equal((await ambient('edit', { id: first.id, old_string: 'Risks', new_string: 'x', markdown: '# both' })).status, 400);
-  const routeAll = await ambient('edit', { id: first.id, old_string: 'launch', new_string: 'start', replace_all: true, base_revision_id: routeSaved.revisionId });
+  assert.equal((await ambient('edit', { id: first.id, baseRevisionId: routeSaved.revisionId, old_string: 'Risks: reviewed.', new_string: 'x' })).status, 409);
+  assert.equal((await ambient('edit', { id: first.id, baseRevisionId: routeSaved.revisionId, old_string: 'e', new_string: 'x' })).status, 409);
+  assert.equal((await ambient('edit', { id: first.id, baseRevisionId: routeSaved.revisionId, old_string: 'Risks', new_string: 'x', text: '# both' })).status, 400);
+  const routeAll = await ambient('edit', { id: first.id, old_string: 'launch', new_string: 'start', replace_all: true, baseRevisionId: routeSaved.revisionId });
   assert.equal((await routeAll.json()).markdown, '# Launch\n\nAn easy start.\n\nRisks: none.');
-  assert.equal((await ambient('edit', { id: first.id, old_string: 'start', new_string: 'x', base_revision_id: routeSaved.revisionId })).status, 409);
+  assert.equal((await ambient('edit', { id: first.id, old_string: 'start', new_string: 'x', baseRevisionId: routeSaved.revisionId })).status, 409);
+
+  // A stale literal edit applies against its own base, never to text added after it was read.
+  const shared = artifacts.create({ title: 'Joint', markdown: 'alpha\nbeta\nend' }, 'user');
+  const sharedPath = api + '/' + shared.id;
+  const patch = body => request(sharedPath, { baseRevisionId: shared.revisionId, ...body }, { method: 'PATCH' });
+  const human = await (await patch({ title: 'User title', markdown: 'human\nbeta\nend' })).json();
+  assert.equal((await ambient('edit', { id: shared.id, text: 'unsafe' })).status, 400);
+  await assert.rejects(call(agentTools.edit, { id: shared.id, text: 'unsafe' }), /base_revision_id/);
+  const fromBase = { id: shared.id, baseRevisionId: shared.revisionId };
+  const concurrent = await ambient('edit', { ...fromBase, old_string: 'beta', new_string: 'model' });
+  assert.equal(concurrent.status, 200);
+  const merged = await concurrent.json();
+  assert.equal(merged.markdown, 'human\nmodel\nend');
+  assert.equal(merged.title, 'User title');
+  assert.equal((await ambient('edit', { ...fromBase, text: 'bad\nbeta\nend' })).status, 409);
+  await assert.rejects(call(agentTools.edit, { id: shared.id, base_revision_id: shared.revisionId,
+    old_string: 'alpha', new_string: 'bad', create_revision: true }), /same text/);
+  await assert.rejects(call(agentTools.edit, { id: shared.id, base_revision_id: shared.revisionId,
+    text: 'overlap\nbeta\nend' }), /same text/);
+  assert.equal(edits.working('project-chat', shared.id), undefined);
+  const draftEdit = await call(agentTools.edit, { id: shared.id, base_revision_id: shared.revisionId,
+    text: 'alpha\nbeta\nupdated' });
+  assert.equal(draftEdit.revisionId, shared.revisionId);
+  assert.equal(edits.working('project-chat', shared.id).markdown, 'alpha\nbeta\nupdated');
+  edits.discard('project-chat');
+  assert.equal(store.read(shared.id).revisionId, merged.revisionId);
+  assert.equal((await patch({ markdown: 'another user\nbeta\nend' })).status, 409);
+  const latest = await (await patch({ baseRevisionId: human.revisionId, markdown: 'human\nmanual\nend' })).json();
+  assert.equal(latest.markdown, 'human\nmanual\nend');
+  assert.equal(latest.createdBy, 'user');
+  assert.equal((await ambient('edit', { ...fromBase, baseRevisionId: restored.revisionId, text: 'foreign' })).status, 404);
+  assert.equal(store.read(shared.id, merged.revisionId).markdown, 'human\nmodel\nend');
 
   const accountId = randomUUID();
   const draftId = 'draft-123';

@@ -1963,10 +1963,10 @@ test('search_ambient_message, list_code_computers and artifact_edit pass their a
     assert.equal(await search.execute({ query: 'budget', assistant_id: 'a1' }, { agent }), '{"hits":[],"truncated":false}');
     assert.deepEqual(await byName('list_code_computers').execute({ device_id: 'mac1' }, { agent }), '{"devices":["mac1"]}');
     const edit = byName('artifact_edit');
-    assert.deepEqual(Object.keys(edit.parameters.properties), ['id', 'old_string', 'new_string', 'replace_all', 'markdown', 'title', 'base_revision_id', 'create_revision']);
+    assert.deepEqual(Object.keys(edit.parameters.properties), ['id', 'old_string', 'new_string', 'replace_all', 'text', 'title', 'base_revision_id']);
     assert.equal(registered.some(item => ['artifact_create_document', 'artifact_edit_document', 'ambient', 'code_targets', 'notify_user'].includes(item.name)), false);
-    assert.equal(await edit.execute({ id: 'doc-1', old_string: 'draft', new_string: 'final', base_revision_id: 'revision-1', create_revision: true }, { agent }), JSON.stringify(saved));
-    assert.equal(await edit.execute({ id: 'doc-1', markdown: '# Plan', title: 'Plan v2' }, { agent }), JSON.stringify(saved));
+    assert.equal(await edit.execute({ id: 'doc-1', old_string: 'draft', new_string: 'final', base_revision_id: 'revision-1' }, { agent }), JSON.stringify(saved));
+    assert.equal(await edit.execute({ id: 'doc-1', text: '# Plan', title: 'Plan v2', base_revision_id: 'revision-2' }, { agent }), JSON.stringify(saved));
   });
   t.after(() => harness.driver.close());
   await harness.driver.run({ assistant: { id: 'assistant-1', name: 'Work' }, run: { id: 'run-1', kind: 'message' }, instruction: 'Edit the plan',
@@ -1978,8 +1978,8 @@ test('search_ambient_message, list_code_computers and artifact_edit pass their a
   assert.deepEqual(calls, [
     ['search', { query: 'budget', assistant_id: 'a1' }],
     ['code', 'mac1'],
-    ['edit', { id: 'doc-1', old_string: 'draft', new_string: 'final', create_revision: true, baseRevisionId: 'revision-1' }],
-    ['edit', { id: 'doc-1', markdown: '# Plan', title: 'Plan v2' }],
+    ['edit', { id: 'doc-1', old_string: 'draft', new_string: 'final', baseRevisionId: 'revision-1' }],
+    ['edit', { id: 'doc-1', text: '# Plan', title: 'Plan v2', baseRevisionId: 'revision-2' }],
   ]);
   // A turn without the search keeps the tool out of the model's reach.
   const bare = artifactDriver(async () => {

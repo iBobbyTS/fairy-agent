@@ -14,6 +14,9 @@ const text = value => ({ type: 'text', text: value });
 
 test('a message accepts up to eight well-formed artifacts', () => {
   assert.deepEqual(artifactInputs(undefined), []);
+  assert.equal(artifactInputs([{ ...draft, draftId: 'a'.repeat(1024) }])[0].draftId.length, 1024);
+  assert.throws(() => artifactInputs([{ ...draft, draftId: 'a'.repeat(1025) }]), { status: 400 });
+  assert.throws(() => artifactInputs([{ ...draft, draftId: 'invalid id' }]), { status: 400 });
   assert.deepEqual(artifactInputs([{ kind: 'document', id }, { kind: 'file', id }, draft]), [
     { kind: 'document', id }, { kind: 'file', id }, { kind: 'email_draft', accountId, draftId: draft.draftId }]);
   assert.throws(() => artifactInputs([{ kind: 'document', id: 'not-an-id' }]), { status: 400 });

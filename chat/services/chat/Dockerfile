@@ -7,7 +7,7 @@ COPY services/chat/package.json ./services/chat/
 COPY packages/contracts/package.json ./packages/contracts/
 COPY packages/ui/package.json ./packages/ui/
 RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
-COPY packages/contracts/chat.ts ./packages/contracts/
+COPY packages/contracts/chat.ts packages/contracts/document-merge.ts ./packages/contracts/
 # Only the explicitly allowed UI sources in Dockerfile.dockerignore enter the build.
 COPY packages/ui/ ./packages/ui/
 COPY services/chat/tsconfig.host.json services/chat/tsconfig.ui.json services/chat/vite.config.ts ./services/chat/
@@ -32,6 +32,7 @@ RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev --no-audit --no-fund
 # Same MIT-licensed DeepSeek V4 tokenizer as Memory, outside this build context.
 ADD --chmod=0444 --checksum=sha256:8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/resolve/60d8d70770c6776ff598c94bb586a859a38244f1/tokenizer.json /app/chat/services/chat/runtime/tokenizer/tokenizer.json
 ADD --chmod=0444 --checksum=sha256:f2c6c602815669d292889e5be8c802f2ed950653b77999b1584e8e6aed25d040 https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/resolve/60d8d70770c6776ff598c94bb586a859a38244f1/LICENSE /app/chat/services/chat/runtime/tokenizer/LICENSE
+COPY --chmod=0444 packages/contracts/document-merge.ts ./packages/contracts/
 COPY --chmod=0444 packages/runtime/*.mjs ./packages/runtime/
 COPY --chmod=0444 packages/runtime/adapters/*.mjs ./packages/runtime/adapters/
 COPY --from=build /app/chat/services/chat/dist ./services/chat/dist
