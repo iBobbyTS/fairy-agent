@@ -2,7 +2,7 @@ import { HttpError } from './interop.mjs';
 
 // Artifacts the user attaches to a message. A document is read when the message is sent, so the model receives the
 // body of the version that was current then. A file is attached the same way Chat attaches its uploads: the model
-// receives a text preview and handle, and the bytes are kept in this product's DSH attachment store for file/image
+// receives a text preview and handle, and the bytes are kept in this product's local attachment store for file/image
 // content blocks. Nothing large is written to the message record the UI reads.
 const marker = '[Artifacts the user attached to this message]\n';
 const fileMarker = 'Chat attachment handles:\n';
@@ -12,7 +12,7 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const artifactPath = '/internal/v1/artifacts';
 // Chat stops an artifact action after 50 seconds, so Ambient waits a little longer for its answer.
 export const artifactTimeout = 60_000;
-// A conversation attachment is copied into DSH's local attachment store when the message is sent. Larger files
+// A conversation attachment is copied into Ambient's local attachment store when the message is sent. Larger files
 // stay a library reference with their handle and preview, readable with artifact_read or the execution tools.
 export const maxLocalFileBytes = 64 * 1024 * 1024;
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
@@ -184,7 +184,7 @@ export function fileAttachmentContext(files) {
   return fileMarker + instructions + list.map(item => JSON.stringify(fileHandle(item))).join('\n');
 }
 
-// The DSH content blocks of the attached files. Image-capable models receive a native image within the deployment
+// The native content blocks of the attached files. Image-capable models receive a native image within the deployment
 // limits; every other file is a file block. A file too large to store locally stays only its handle and preview.
 export function attachmentBlocks(attachments, { imageCapable = false, imageLimits } = {}) {
   const limits = imageLimits ?? {};

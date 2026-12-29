@@ -3,16 +3,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { Context } from '@deepseek-ai/cordis';
-import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import SessionStore from '@deepseek-ai/dsh-session-store';
-import SessionData from '@deepseek-ai/dsh-session-data-persisted';
-import SessionProjections from '@deepseek-ai/dsh-session-projection';
-import Agents from '@deepseek-ai/dsh-agent';
-import Tools from '@deepseek-ai/dsh-tools';
-import * as native from '@deepseek-ai/dsh-tool-registry-native';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import { createDshDriver } from '../src/dsh.mjs';
+import { createRuntime } from '../../chat/packages/runtime/index.mjs';
+import { createAmbientDriver } from '../src/driver.mjs';
 import { createMemoryPreferences } from '../src/dream.mjs';
 
 const assistant = { id: 'owner', name: 'Owner', mainModelId: 'main', classifierModelId: 'fast' };
@@ -25,85 +17,114 @@ const context = { history: [{ role: 'user', text: 'history-marker' }], incomplet
   thread: [{ id: 'mail-id', body: 'bounded-body', truncated: true }] };
 const names = request => request.tools.map(tool => tool.name);
 const input = request => request.messages.findLast(message => message.role === 'user').content[0].text;
-// DSH appends replacement sections instead of rewriting the initial system prompt.
+// Inspect the effective system instructions on every turn, including route changes.
 const instructions = request => request.messages.findLast(message => message.role === 'system' &&
   message.content.some(part => part.text?.includes('You are the Ambient assistant'))).content.map(part => part.text).join('\n');
 
-// Real DSH sessions, model switching and tool dispatch. Only inference, storage inspection and web providers are synthetic.
+// Real Fairy sessions, model switching and tool dispatch. Inference and web providers are synthetic.
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), 'ambient-driver-sessions-'));
   const home = join(directory, 'home');
   await mkdir(home, { mode: 0o700 });
   const projection = join(directory, 'models.json');
-  await writeFile(projection, JSON.stringify({ revision: 'routes', providers: { synthetic: { apiKey: 'secret' } },
+  await writeFile(projection, JSON.stringify({ revision: 'routes', providers: { synthetic: {} },
     catalog: { defaultModel: 'fast', models: ['main', 'fast'].map(id => ({ id, name: id, provider: 'synthetic', model: id + '-model' })) },
     search: { order: ['codex'], cooldownMs: 3_600_000, providers: {
       codex: { available: true, unavailableUntil: null }, deepseek: { available: false, unavailableUntil: null },
     } },
   }), { mode: 0o600 });
-  const env = { AMBIENT_MODEL_PROJECTION: projection, DSH_HOME: home, AMBIENT_EXEC_ENABLED: '1',
+  const env = { AMBIENT_MODEL_PROJECTION: projection, FAIRY_HOME: home, AMBIENT_EXEC_ENABLED: '1',
     AMBIENT_MODEL_MANAGEMENT_URL: '', MODEL_SERVICE_TOKEN: '', FAIRY_CHAT_URL: '' };
   const saved = Object.entries(env).map(([key]) => [key, process.env[key]]);
   Object.assign(process.env, env);
-  const ctx = new Context();
+  const ctx = createRuntime({ home, env: {} });
   let driver;
-  t.after(async () => {
+  async function close() {
     await driver?.close();
-    await ctx.fiber.dispose();
+    driver = undefined;
+    await ctx.dispose();
+  }
+  t.after(async () => {
+    if (driver) await close();
     for (const [key, value] of saved) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
     await rm(directory, { recursive: true, force: true });
   });
   const requests = [], decisions = [], sessions = [], calls = [], responses = [];
-  ctx.provide('llm', {
-    listProviders: () => [{ id: 'synthetic' }],
+  ctx.llm.registerAdapter(['synthetic'], {
     async *stream(request) {
-      decisions.push({ model: request.model, system: request.system, payload: JSON.parse(input(request)) });
-      yield { type: 'text-delta', text: JSON.stringify(responses.shift() ?? { authorized: false }) };
-      yield { type: 'finish', reason: { kind: 'stop' } };
-    },
-    async prepareCall(config) {
-      return { config, adapterDefaults: {}, async *stream(request) {
-        requests.push({ ...request, model: config.model });
-        const next = calls.shift();
-        if (next) {
-          const [name, args] = next;
-          yield { type: 'block-end', index: 0, block: { type: 'tool-call', name, id: 'call-' + requests.length, arguments: JSON.stringify(args) } };
-          yield { type: 'finish', reason: { kind: 'tool-calls' } };
-        } else {
-          yield { type: 'text-delta', index: 0, text: 'Findings' };
-          yield { type: 'finish', reason: { kind: 'stop' } };
-        }
-      } };
+      if (request.purpose !== 'agent-loop') {
+        decisions.push({ model: request.model, system: request.system, payload: JSON.parse(input(request)) });
+        yield { type: 'text-delta', text: JSON.stringify(responses.shift() ?? { authorized: false }) };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+      requests.push(request);
+      const next = calls.shift();
+      if (next) {
+        const [name, args] = next;
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', name, id: 'call-' + requests.length, arguments: JSON.stringify(args) } };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else {
+        yield { type: 'text-delta', index: 0, text: 'Findings' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
     },
   });
-  ctx.provide('sessionQuery', { async listSessions() { return []; }, async observeSession(id) {
-    sessions.push(id);
-    return { events: ctx.agents.get(id).session.snapshotEvents(), [Symbol.dispose]() {} };
-  } });
-  await ctx.plugin(SystemPrompt, { includeRuntimeContext: false, includeHarnessIdentity: false });
-  for (const plugin of [SessionData, SessionStore, SessionProjections, Agents, Tools, native, AgentLoop]) await ctx.plugin(plugin);
-  ctx.provide('openAICodex', { authStatus: async () => ({ authenticated: true }) });
+  ctx.on('session/event', (session, event) => {
+    if (event.type === 'turn/end') sessions.push(session.id);
+  });
+  t.mock.method(ctx.openAICodex, 'authStatus', async () => ({ authenticated: true }));
   for (const name of ['web_run', 'imagegen', 'foreign_tool']) ctx.tools.register({ name, description: name, parameters: {},
     output: { schema: { type: 'string' }, render: () => [] }, async execute() { return 'ok'; } });
-  driver = createDshDriver(ctx);
+  driver = createAmbientDriver(ctx);
   const run = (run, options) => driver.run({ assistant, signal, instruction: 'Trusted task', availableSources: [], run, ...options });
-  return { driver, ctx, run, requests, sessions, calls, responses, decisions };
+  return { driver, ctx, run, requests, sessions, calls, responses, decisions, close };
 }
+
+test('a restarted runtime resumes conversation history without restoring tool grants or stale Dream context', async t => {
+  const { close, run, requests, responses } = await fixture(t);
+  responses.push({ authorized: true });
+  await run({ kind: 'message' }, { instruction: 'Create a reading appointment.', availableSources: [calendar],
+    dreams: [{ id: 'chat:global', version: 1, text: 'old-dream' }] });
+  assert.ok(names(requests[0]).includes('connector_create_calendar_event'));
+  assert.match(JSON.stringify(requests[0].messages), /old-dream/);
+  await close();
+
+  const resumed = createRuntime({ home: process.env.FAIRY_HOME, env: {}, providerTools: true });
+  t.mock.method(resumed.openAICodex, 'authStatus', async () => ({ authenticated: true }));
+  resumed.llm.registerAdapter(['synthetic'], {
+    async *stream(request) {
+      requests.push(request);
+      yield { type: 'text-delta', index: 0, text: 'Resumed.' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  });
+  const next = createAmbientDriver(resumed);
+  try {
+    assert.equal(await next.run({ assistant, signal, run: { kind: 'message' }, instruction: 'What did we just discuss?',
+      availableSources: [] }), 'Resumed.');
+    assert.equal(requests.length, 2);
+    assert.match(JSON.stringify(requests[1].messages), /Create a reading appointment.*Findings/);
+    assert.doesNotMatch(JSON.stringify(requests[1].messages), /old-dream/);
+    assert.ok(!names(requests[1]).includes('connector_create_calendar_event'));
+    assert.ok(names(requests[1]).includes('web_run'));
+    assert.ok(names(requests[1]).includes('imagegen'));
+    assert.ok(!names(requests[1]).includes('web_search'));
+    assert.ok(!names(requests[1]).includes('web_fetch'));
+  } finally {
+    await next.close();
+    await resumed.dispose();
+  }
+});
 
 test('an idle driver schedules no periodic cooldown scan', async t => {
   const interval = t.mock.method(globalThis, 'setInterval');
   const startup = interval.mock.callCount();
-  const prior = process.env.DSH_HOME;
-  delete process.env.DSH_HOME;
-  try {
-    const driver = createDshDriver({});
-    await driver.close();
-    assert.equal(interval.mock.callCount(), startup);
-  } finally {
-    if (prior !== undefined) process.env.DSH_HOME = prior;
-  }
+  const driver = createAmbientDriver({});
+  await driver.close();
+  assert.equal(interval.mock.callCount(), startup);
 });
 
 test('classification is isolated, uses the assigned route and includes complete bounded evidence', async t => {
@@ -297,7 +318,10 @@ test('a disposable child sees only read tools across provider refreshes, pinned 
   }
   assert.equal(ctx.agents.get(sessions[0]), undefined);
   await run({ kind: 'subagent' });
+  assert.equal(sessions.length, 2);
+  assert.ok(sessions.every(id => id.startsWith('ambient-run-')));
   assert.notEqual(sessions[0], sessions[1]);
+  assert.deepEqual(await ctx.sessions.listSessions(signal), [], 'children leave no durable conversations');
   assert.equal(ctx.agents.get(sessions[1]), undefined);
   await run({ kind: 'message' });
   assert.ok(names(requests.at(-1)).includes('imagegen'));

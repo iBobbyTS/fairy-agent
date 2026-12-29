@@ -8,7 +8,7 @@ import { Readable } from 'node:stream';
 import { HttpError } from '../src/interop.mjs';
 import { createHttpHandler } from '../src/http.mjs';
 import { createAmbient, scheduleNote } from '../src/service.mjs';
-import { buildRunInstruction, createDshDriver } from '../src/dsh.mjs';
+import { buildRunInstruction, createAmbientDriver } from '../src/driver.mjs';
 import { createStore, dreamQueue } from '../src/store.mjs';
 
 const timeStart = Date.parse('2026-12-02T09:00Z');
@@ -455,12 +455,12 @@ function artifactDriver(script, llm = {}, extra = {}) {
     agents: {
       async create({ setup }) {
         setup({
-          systemPrompt: { section() {}, context() {} },
+          on() {}, systemPrompt: { section() {}, context() {} },
           tools: {
             restrict(filter) { restricted = filter; },
             include(source) {
               registry = source;
-              registered.splice(0, registered.length, ...source.getAll());
+              registered.splice(0, registered.length, ...Array.from(source.names(), name => source.get(name)));
             },
             guard() {},
           },
@@ -468,8 +468,8 @@ function artifactDriver(script, llm = {}, extra = {}) {
         return { agent, dispose: async () => {} };
       },
     },
-    sessions: { flush: async () => {} },
-    sessionQuery: {
+    sessions: {
+      async flush() {},
       async listSessions() { return []; },
       async observeSession() {
         return { events: [
@@ -480,7 +480,7 @@ function artifactDriver(script, llm = {}, extra = {}) {
     },
   };
   const available = (name, caller = agent) => Boolean(registry.get(name, caller));
-  return { driver: createDshDriver(ctx), registered, available, agent, steered, followed, get restricted() { return restricted; } };
+  return { driver: createAmbientDriver(ctx), registered, available, agent, steered, followed, get restricted() { return restricted; } };
 }
 
 test('artifact_open adds an artifact card through the run artifact action', async t => {
@@ -501,7 +501,7 @@ test('artifact_open adds an artifact card through the run artifact action', asyn
     assert.match(open.description, /artifact panel/);
     assert.match(open.description, /artifact_search or artifact_read/);
     assert.match(open.description, /artifact_read, or the connector draft tools/);
-    assert.deepEqual(open.parameters, { type: 'object',
+    assert.deepEqual(open.parameters, { type: 'object', additionalProperties: false,
       properties: { id: { type: 'string' }, revision_id: { type: 'string' } }, required: ['id'] });
     await assert.rejects(() => open.execute({}, { agent, signal: controller.signal }));
     await open.execute({ id: 'doc-1', revision_id: 'revision-1' }, { agent, signal: controller.signal });
@@ -914,7 +914,7 @@ test('the message tool is the reply route of a conversation turn and steering re
     assert.match(message.description, /set final to false/i);
     assert.match(message.description, /set final to true/i);
     assert.match(message.description, /A scheduled or event run shows one message/);
-    assert.deepEqual(message.parameters, { type: 'object',
+    assert.deepEqual(message.parameters, { type: 'object', additionalProperties: false,
       properties: { text: { type: 'string' }, final: { type: 'boolean' } }, required: ['text'] });
     assert.equal(available(message.name), true);
     const exec = { agent, signal: new AbortController().signal };
@@ -1113,7 +1113,7 @@ test('the model receives attached artifacts as a block after the task text, also
   assert.equal(steered[0].content[0].text, 'And this one');
 });
 
-test('file attachments reach the model as handles and DSH blocks for empty text and steering', async t => {
+test('file attachments reach the model as handles and native blocks for empty text and steering', async t => {
   testModel(t);
   const fileId = '7c53d0e1-2f6a-4b57-9a83-13579bdf2460';
   const store = attachmentStore();
@@ -1138,7 +1138,7 @@ test('file attachments reach the model as handles and DSH blocks for empty text 
     assert.equal(message.content[0].text.includes('localFile'), false);
     assert.deepEqual(message.content[1], { type: 'image', attachment: image });
   }
-  // Without vision the same file is a DSH file block, not an image block.
+  // Without vision the same file is a native file block, not an image block.
   const plain = artifactDriver(async () => {}, {}, { attachments: store });
   t.after(() => plain.driver.close());
   await plain.driver.run({ assistant: { id: 'assistant-2', name: 'Work' },
@@ -1204,7 +1204,7 @@ test('list_ambient_assistants lists every assistant for the model and marks the 
     assert.ok(harness.registered.some(item => item.name === 'list_code_computers'), 'list_code_computers is registered');
     assert.equal(harness.registered.some(item => ['ambient', 'code_targets'].includes(item.name)), false, 'the earlier names are gone');
     // Web search, page reading and image generation are shared with Chat through the provider
-    // registry; every inherited harness tool stays masked.
+    // registry; every inherited global tool stays masked.
     assert.deepEqual(harness.restricted, {allow: []});
     for (const name of ['list_scheduled_tasks', 'create_scheduled_task', 'edit_scheduled_task', 'delete_scheduled_task']) {
       assert.ok(harness.registered.some(item => item.name === name), name + ' is registered');

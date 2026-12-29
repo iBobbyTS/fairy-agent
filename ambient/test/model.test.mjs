@@ -3,39 +3,20 @@ import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { createRuntime } from '../../chat/packages/runtime/index.mjs';
 import { createModelSelector } from '../src/model.mjs';
 
 function model(id, provider, name) {
   return { id, provider, model: name, name, efforts: [], defaultEffort: null };
 }
 
-test('a partly applied projection is re-imported when Ambient falls back to the previous revision', async t => {
+test('a rejected projection changes no credentials and Ambient can return to the previous revision', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'ambient-model-rollback-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, 'models.json');
-  const localKeys = new Map();
-  const providers = {};
-  const registered = new Set(['opencode-go']);
-  const context = {
-    llm: { listProviders: () => [...registered].map(id => ({ id })) },
-    get(name) {
-      if (name === 'credentials') return {
-        resolve: ref => localKeys.has(ref) ? { value: localKeys.get(ref) } : undefined,
-        set: (ref, value) => { localKeys.set(ref, value); },
-      };
-      if (name === 'settings') return {
-        writable: true,
-        describe: () => [{ ns: 'llm-pi-ai', value: { providers }, revision: 1 }],
-        async mutate(ns, updates) {
-          assert.equal(ns, 'llm-pi-ai');
-          for (const { path: [entry, provider], value } of updates) {
-            assert.equal(entry, 'providers');
-            providers[provider] = value;
-          }
-        },
-      };
-    },
-  };
+  const context = createRuntime();
+  t.after(() => context.dispose());
+  const key = async ref => (await context.credentials.resolve(ref))?.value;
   const select = createModelSelector(context, { AMBIENT_MODEL_PROJECTION: path });
   const go = model('go:a', 'opencode-go', 'a');
   const later = model('later:b', 'later-provider', 'b');
@@ -52,52 +33,45 @@ test('a partly applied projection is re-imported when Ambient falls back to the 
 
   await write('revision-a', [go], { 'opencode-go': { apiKey: 'go-key-a', credentialRef: goRef } });
   assert.deepEqual(await select(), { provider: 'opencode-go', model: 'a' });
-  assert.equal(localKeys.get(goRef), 'go-key-a');
+  assert.equal(await key(goRef), 'go-key-a');
 
   await write('revision-b', [later], {
     'opencode-go': { apiKey: 'go-key-b', credentialRef: goRef },
     'later-provider': { apiKey: 'later-key', credentialRef: laterRef },
   });
   await assert.rejects(select(), { status: 503 });
-  assert.equal(localKeys.get(goRef), 'go-key-b', 'the rejected revision still changed local dependencies');
-  assert.equal(localKeys.get(laterRef), 'later-key');
+  assert.equal(await key(goRef), 'go-key-a', 'the rejected revision must not rotate existing credentials');
+  assert.equal(await key(laterRef), undefined, 'the rejected revision must not introduce new credentials');
 
   await write('revision-a', [go], { 'opencode-go': { apiKey: 'go-key-a', credentialRef: goRef } });
   assert.deepEqual(await select(), { provider: 'opencode-go', model: 'a' });
-  assert.equal(localKeys.get(goRef), 'go-key-a', 'falling back to the previous revision re-imports it');
+  assert.equal(await key(goRef), 'go-key-a', 'falling back to the previous revision re-imports it');
 
-  registered.add('later-provider');
+  context.llm.registerAdapter(['later-provider'], { async *stream() { assert.fail('no inference during hydration'); } });
   await write('revision-b', [later], {
     'opencode-go': { apiKey: 'go-key-b', credentialRef: goRef },
     'later-provider': { apiKey: 'later-key', credentialRef: laterRef },
   });
   assert.deepEqual(await select(), { provider: 'later-provider', model: 'b' });
-  assert.equal(localKeys.get(goRef), 'go-key-b');
+  assert.equal(await key(goRef), 'go-key-b');
+  assert.equal(await key(laterRef), 'later-key');
+  await write('revision-c', [go], { 'opencode-go': { apiKey: 'go-key-c', credentialRef: goRef } });
+  assert.deepEqual(await select(), { provider: 'opencode-go', model: 'a' });
+  assert.equal(await key(goRef), 'go-key-c');
+  assert.equal(await key(laterRef), undefined, 'a removed provider loses its credential');
 });
 
 test('a projection may carry default Codex and extra providers, and exposes its optional search policy', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'ambient-model-search-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, 'models.json');
-  const localKeys = new Map();
+  const context = createRuntime();
+  t.after(() => context.dispose());
+  const key = async ref => (await context.credentials.resolve(ref))?.value;
+  const select = createModelSelector(context, { AMBIENT_MODEL_PROJECTION: path });
   const search = { order: ['codex', 'deepseek'], cooldownMs: 3_600_000, providers: {
     codex: { available: true, unavailableUntil: null }, deepseek: { available: true, unavailableUntil: 42 },
   } };
-  const context = {
-    llm: { listProviders: () => [{ id: 'openai-codex' }] },
-    get(name) {
-      if (name === 'credentials') return {
-        resolve: ref => localKeys.has(ref) ? { value: localKeys.get(ref) } : undefined,
-        set: (ref, value) => { localKeys.set(ref, value); },
-      };
-      if (name === 'settings') return {
-        writable: true,
-        describe: () => [{ ns: 'llm-pi-ai', value: { providers: {} }, revision: 1 }],
-        async mutate() { throw new Error('the empty Codex provider needs no profile'); },
-      };
-    },
-  };
-  const select = createModelSelector(context, { AMBIENT_MODEL_PROJECTION: path });
   const codex = model('codex:gpt', 'openai-codex', 'gpt');
   const write = async value => writeFile(path, JSON.stringify({
     revision: 'codex-revision', catalog: { defaultModel: codex.id, models: [codex] },
@@ -110,7 +84,7 @@ test('a projection may carry default Codex and extra providers, and exposes its 
   }), { mode: 0o600 });
   await write({ search });
   assert.deepEqual(await select(), { provider: 'openai-codex', model: 'gpt' });
-  assert.equal(localKeys.get('DEEPSEEK_API_KEY'), 'deepseek-key', 'a provider that is not the selected model still receives its key');
+  assert.equal(await key('DEEPSEEK_API_KEY'), 'deepseek-key', 'a provider that is not the selected model still receives its key');
   assert.deepEqual(select.search(), search);
   // The optional search policy is read from the projection at each call, not cached with the model.
   const reordered = { ...search, order: ['deepseek', 'codex'] };
@@ -128,16 +102,19 @@ test('model selection shares hydration but not concurrent routes, and never fall
   const directory = await mkdtemp(join(tmpdir(), 'ambient-model-routes-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, 'models.json');
-  const main = model('main', 'synthetic', 'chat');
+  const main = { ...model('main', 'synthetic', 'chat'), inputModalities: ['text', 'image'], contextWindow: 64_000 };
   const classifier = { ...model('classify', 'other', 'fast'), defaultEffort: 'low' };
   let providers = [{ id: 'synthetic' }, { id: 'other' }];
-  const select = createModelSelector({ get() {}, llm: { listProviders: () => providers } }, { AMBIENT_MODEL_PROJECTION: path });
+  const applied = [];
+  const select = createModelSelector({ llm: { applyProjection: value => applied.push(value), listProviders: () => providers } },
+    { AMBIENT_MODEL_PROJECTION: path });
   await writeFile(path, JSON.stringify({ revision: 'both', catalog: { models: [main, classifier], defaultModel: main.id },
     providers: { synthetic: { apiKey: 'hidden' }, other: {} } }));
   assert.deepEqual(select.models(), { models: [{ id: 'main', name: 'chat' }, { id: 'classify', name: 'fast' }], defaultModel: 'main' });
   assert.deepEqual(await Promise.all([select(null), select('classify')]), [
     { provider: 'synthetic', model: 'chat' }, { provider: 'other', model: 'fast', reasoningEffort: 'low' },
   ]);
+  assert.deepEqual(applied, [{ catalog: { models: [main, classifier] }, providers: { synthetic: { apiKey: 'hidden' }, other: {} } }]);
   providers = [{ id: 'synthetic' }];
   await assert.rejects(select('classify'), { status: 503 });
   await assert.rejects(select('unassigned'), { status: 503 });

@@ -1,15 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Context } from '@deepseek-ai/cordis';
-import AgentRegistry from '@deepseek-ai/dsh-agent';
-import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm';
-import SessionData from '@deepseek-ai/dsh-session-data-persisted';
-import SessionStore from '@deepseek-ai/dsh-session-store';
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import Tools, { defineTool, ToolArgsError, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools';
-import * as native from '@deepseek-ai/dsh-tool-registry-native';
+import { ToolArgsError, ToolContextUnavailableError, createRuntime, createUserMessage, defineTool } from '../../chat/packages/runtime/index.mjs';
 import { access, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,11 +10,8 @@ import { searchProviders } from '../src/search-providers.mjs';
 async function providerContext(t) {
   const home = await mkdtemp(join(tmpdir(), 'ambient-provider-tools-'));
   t.after(() => rm(home, { recursive: true, force: true }));
-  const ctx = new Context();
-  t.after(() => ctx.fiber.dispose());
-  for (const plugin of [SessionData, SessionProjectionRegistry, SessionStore, AgentRegistry, SystemPrompt, Tools, native, LlmRuntime, AgentLoop]) {
-    await ctx.plugin(plugin);
-  }
+  const ctx = createRuntime();
+  t.after(() => ctx.dispose());
   const policy = {
     order: ['codex', 'deepseek'], cooldownMs: 3_600_000,
     providers: { codex: { available: true, unavailableUntil: null }, deepseek: { available: true, unavailableUntil: null } },
@@ -33,7 +21,7 @@ async function providerContext(t) {
 
 test('local validation and context errors keep their text and never mark a search provider unavailable', async t => {
   const { ctx, home, policy } = await providerContext(t);
-  ctx.provide('openAICodex', { authStatus: async () => ({ authenticated: true }) });
+  t.mock.method(ctx.openAICodex, 'authStatus', async () => ({ authenticated: true }));
   const reports = [];
   const cooldowns = searchProviders(home, { url: 'http://model.invalid', token: 'test',
     request: async (...args) => { reports.push(args); return new Response(); } });
@@ -47,7 +35,7 @@ test('local validation and context errors keep their text and never mark a searc
   const providers = registerProviderTools(ctx, cooldowns, undefined, () => policy);
   const { agent } = await ctx.agents.create({
     sessionId: 'local-errors', agentOptions: { provider: 'synthetic', model: 'text-only' },
-    setup(agentCtx) { providers.setup(agentCtx, names); },
+    setup: providers.setup,
   });
   for (const name of names) {
     const id = name === 'web_run' ? 'codex' : 'deepseek';
@@ -71,9 +59,9 @@ test('local validation and context errors keep their text and never mark a searc
 test('a Codex token replaced during a tool call changes the next step and failure hint without a new turn', async t => {
   const { ctx, home, policy } = await providerContext(t);
   let expiry = 0;
-  ctx.provide('openAICodex', { authStatus: async () => ({ authenticated: true, expiresAt: new Date(expiry) }) });
+  t.mock.method(ctx.openAICodex, 'authStatus', async () => ({ authenticated: true, expiresAt: new Date(expiry) }));
   const requests = [];
-  class Synthetic extends LlmAdapter {
+  ctx.llm.registerAdapter(['synthetic'], {
     async *stream({ tools, messages }) {
       const name = ['web_search', 'web_run', 'web_fetch'][requests.length];
       requests.push({ tools: tools.map(tool => tool.name).sort(), messages });
@@ -85,8 +73,7 @@ test('a Codex token replaced during a tool call changes the next step and failur
         yield { type: 'finish', reason: { kind: 'stop' } };
       }
     }
-  }
-  ctx.llm.registerAdapter(['synthetic'], new Synthetic());
+  });
   for (const name of providerTools) ctx.tools.register(defineTool({
     name, description: name, parameters: {},
     output: { schema: { type: 'string' }, render: () => [{ type: 'text', text: 'ok' }] },
@@ -99,7 +86,7 @@ test('a Codex token replaced during a tool call changes the next step and failur
   const providers = registerProviderTools(ctx, searchProviders(home, { url: '' }), undefined, () => policy);
   const { agent } = await ctx.agents.create({
     sessionId: 'token-change', agentOptions: { provider: 'synthetic', model: 'text-only' },
-    setup(agentCtx) { providers.setup(agentCtx, [...providerTools]); },
+    setup: providers.setup,
   });
   await providers.begin(agent);
   agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Search' }] }));
@@ -110,22 +97,16 @@ test('a Codex token replaced during a tool call changes the next step and failur
   assert.ok(requests[3].messages.some(message => message.content.some(block => block.text?.endsWith('Try again with web_run'))));
 });
 
-test('DSH switches providers within one turn, keeps imagegen independent and delivers its attachment', async t => {
-  const home = await mkdtemp(join(tmpdir(), 'ambient-provider-tools-'));
-  t.after(() => rm(home, { recursive: true, force: true }));
-  const ctx = new Context();
-  t.after(() => ctx.fiber.dispose());
-  for (const plugin of [SessionData, SessionProjectionRegistry, SessionStore, AgentRegistry, SystemPrompt, Tools, native, LlmRuntime, AgentLoop]) {
-    await ctx.plugin(plugin);
-  }
+test('Fairy switches providers within one turn, keeps imagegen independent and delivers its attachment', async t => {
+  const { ctx, home, policy } = await providerContext(t);
   let auth = { authenticated: true };
   ctx.systemPrompt.section({ name: 'tool:web_search', order: 2000, text: 'hidden-search-guidance' });
   ctx.systemPrompt.section({ name: 'tool:web_fetch', order: 2100, text: 'hidden-fetch-guidance' });
-  ctx.provide('openAICodex', { authStatus: async () => auth });
+  t.mock.method(ctx.openAICodex, 'authStatus', async () => auth);
   const image = { attachmentId: 'private-attachment', mediaType: 'image/png' };
-  ctx.provide('attachments', { readImage: async ref => ({ ref, data: Buffer.from('private-image') }) });
+  t.mock.method(ctx.attachments, 'readImage', async ref => ({ ref, data: Buffer.from('private-image') }));
   const requests = [];
-  class Synthetic extends LlmAdapter {
+  ctx.llm.registerAdapter(['synthetic'], {
     async *stream({ tools, messages }) {
       const name = ['web_run', 'web_search', 'imagegen'][requests.length];
       requests.push({ tools: tools.map(tool => tool.name).sort(), messages });
@@ -139,8 +120,7 @@ test('DSH switches providers within one turn, keeps imagegen independent and del
         yield { type: 'finish', reason: { kind: 'stop' } };
       }
     }
-  }
-  ctx.llm.registerAdapter(['synthetic'], new Synthetic());
+  });
   const executions = [];
   for (const name of [...providerTools, 'audio_understanding', 'video_understanding', 'video_view']) {
     ctx.tools.register(defineTool({ name, description: name,
@@ -155,10 +135,6 @@ test('DSH switches providers within one turn, keeps imagegen independent and del
       },
     }));
   }
-  const policy = {
-    order: ['codex', 'deepseek'], cooldownMs: 3_600_000,
-    providers: { codex: { available: true, unavailableUntil: null }, deepseek: { available: true, unavailableUntil: null } },
-  };
   let now = 100;
   const cooldowns = searchProviders(home, { url: '', now: () => now });
   const file = 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5';
@@ -169,7 +145,7 @@ test('DSH switches providers within one turn, keeps imagegen independent and del
   }, () => policy);
   const create = async sessionId => (await ctx.agents.create({
     sessionId, agentOptions: { provider: 'synthetic', model: 'text-only' },
-    setup(agentCtx) { providers.setup(agentCtx, [...providerTools]); },
+    setup: providers.setup,
   })).agent;
   const agent = await create('ambient-test');
   const other = await create('other-test');

@@ -2,18 +2,9 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import test from 'node:test';
-import { Context } from '@deepseek-ai/cordis';
-import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import SessionStore from '@deepseek-ai/dsh-session-store';
-import SessionData from '@deepseek-ai/dsh-session-data-persisted';
-import SessionProjections from '@deepseek-ai/dsh-session-projection';
-import Agents from '@deepseek-ai/dsh-agent';
-import Tools from '@deepseek-ai/dsh-tools';
-import * as native from '@deepseek-ai/dsh-tool-registry-native';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { createRuntime, createUserMessage } from '../../chat/packages/runtime/index.mjs';
 import { createDreamClient, createDreamOutbox, createMemoryPreferences, dreamContext } from '../src/dream.mjs';
-import { createDshDriver } from '../src/dsh.mjs';
+import { createAmbientDriver } from '../src/driver.mjs';
 
 test('Dream wire requests use their own credential and never redirect or widen the Assistant scope', async t => {
   const requests = [];
@@ -142,8 +133,8 @@ test('context sends only filtered prose, bounds Unicode by code point, and rejec
 });
 
 // Exercise the real loop, request assembly and durable projection in memory. No profile, history or network.
-test('DSH requests retain only current Dream bodies across selection, withdrawal and compaction', async t => {
-  const ctx = new Context();
+test('Fairy requests retain only current Dream bodies across selection, withdrawal and compaction', async t => {
+  const ctx = createRuntime();
   const calls = [];
   const settings = { AMBIENT_MODEL_PROVIDER: 'test', AMBIENT_MODEL: 'test-model', AMBIENT_MODEL_PROJECTION: '', AMBIENT_EXEC_ENABLED: '' };
   for (const [key, value] of Object.entries(settings)) {
@@ -151,24 +142,19 @@ test('DSH requests retain only current Dream bodies across selection, withdrawal
     process.env[key] = value;
     t.after(() => { if (prior === undefined) delete process.env[key]; else process.env[key] = prior; });
   }
-  ctx.provide('llm', { async prepareCall(config) {
-    return { config, adapterDefaults: {}, async *stream(request) {
+  ctx.llm.registerAdapter(['test'], {
+    async *stream(request) {
       calls.push(request);
       yield { type: 'text-delta', index: 0, text: 'Opened.' };
       yield { type: 'finish', reason: { kind: 'stop' } };
-    } };
-  } });
-  ctx.provide('sessionQuery', { async listSessions() { return []; }, async observeSession(id) {
-    return { events: ctx.agents.get(id).session.snapshotEvents(), [Symbol.dispose]() {} };
-  } });
-  await ctx.plugin(SystemPrompt, { includeRuntimeContext: false, includeHarnessIdentity: false });
-  for (const plugin of [SessionData, SessionStore, SessionProjections, Agents, Tools, native, AgentLoop]) await ctx.plugin(plugin);
+    },
+  });
   for (const name of ['web_search', 'web_fetch', 'other_tool']) ctx.tools.register({ name, description: name, parameters: {},
     output: { schema: { type: 'string' }, render: () => [] }, execute: async () => '' });
   ctx.systemPrompt.context({ name: 'ambient-test-extra', order: 1, required: true, interpolate: false,
     text: 'Do not remove this unrelated context.' });
-  const driver = createDshDriver(ctx);
-  t.after(async () => { await driver.close(); await ctx.fiber.dispose(); });
+  const driver = createAmbientDriver(ctx);
+  t.after(async () => { await driver.close(); await ctx.dispose(); });
   const global = { id: 'chat:global', version: 1, text: 'literal {{value}}' };
   const local = { id: 'ambient:unit:a', version: Number.MAX_SAFE_INTEGER, text: 'retired-only' };
   const changed = { ...local, version: 2, text: 'replacement-only' };

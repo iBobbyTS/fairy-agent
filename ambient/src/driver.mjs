@@ -1,12 +1,9 @@
 import { connectorDescriptions } from './connector-descriptions.mjs';
 import { randomUUID } from 'node:crypto';
-import { defineTool } from '@deepseek-ai/dsh-tools';
-import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { SessionId } from '@deepseek-ai/dsh-session';
+import { AgentToolRegistry, SessionId, createUserMessage, defineTool } from '../../chat/packages/runtime/index.mjs';
 import { createModelSelector } from './model.mjs';
 import { searchProviders } from './search-providers.mjs';
-import { providerTools, registerProviderTools } from './provider-tools.mjs';
+import { registerProviderTools } from './provider-tools.mjs';
 import { attachmentBlocks, attachmentContext, fileAttachmentContext } from './attachments.mjs';
 import { createAmbientExecution, NATIVE_TOOL } from './execution.mjs';
 import { dreamSection, dreamSnapshot, retireDreams } from './dream.mjs';
@@ -46,7 +43,7 @@ const childTools = new Set([
 const isChild = turn => turn.run.kind === 'subagent';
 
 // The task text, followed by where a scheduled task inserted it and the artifacts the user attached to it, then
-// the file handles, previews and DSH file/image blocks of the attached files. Content the user sent is data, not
+// the file handles, previews and native file/image blocks of the attached files. Content the user sent is data, not
 // instructions. A file's block is chosen with the model of the turn: images need a model that can view them.
 function userContent(value, attachments, note, context = {}) {
   const list = attachments ?? [];
@@ -169,8 +166,8 @@ export function buildRunInstruction({ assistant, run, instruction, source, avail
   ].filter(Boolean).join('\n\n');
 }
 
-// Retire private preference exchanges before the conversation is reused. DSH allows replacing a
-// whole exchange or a single result's content, not editing the model's raw tool-call arguments.
+// Retire private preference exchanges before the conversation is reused. Replace a
+// whole exchange or a single result's content without changing raw tool-call arguments.
 function retirePreferences(session) {
   const nodes = session.surface?.nodes;
   if (!nodes) return;
@@ -198,11 +195,11 @@ function retirePreferences(session) {
   }
 }
 
-export function createDshDriver(ctx) {
+export function createAmbientDriver(ctx) {
   const select = createModelSelector(ctx);
   const active = new Map();
   const owners = new Map();
-  const cooldowns = searchProviders(process.env.DSH_HOME);
+  const cooldowns = searchProviders(ctx.home);
   const projected = process.env.AMBIENT_MODEL_PROJECTION ? () => select.search() : undefined;
   const fileIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
   // HTTP header values must remain ASCII; JSON.parse restores the original name.
@@ -417,7 +414,7 @@ export function createDshDriver(ctx) {
             throw expected('Choose an image-capable model to inspect PDF images.');
           }
           const result = await turn.artifactAction('read', { ...rest, revisionId, imageModel: imageCapable }, exec.signal) ?? {};
-          // A peer's DSH attachment reference is not valid here: keep only the PNG bytes, then save them in the
+          // A peer's local attachment reference is not valid here: keep only the PNG bytes, then save them in the
           // local attachment store. Neither the bytes nor a foreign ref enter the text the model reads.
           const { image: _foreign, imageData, ...value } = result;
           let image;
@@ -604,13 +601,13 @@ export function createDshDriver(ctx) {
       text: () => active.get(agent.id)?.instructionText ?? '' });
     const snapshot = () => dreamSnapshot(active.get(agent.id)?.dreams);
     agentCtx.systemPrompt.context({ name: dreamSection, order: 85, required: true, interpolate: false, text: snapshot });
-    agentCtx.on?.('agent/pre-step', (_, next) => {
+    agentCtx.on('agent/pre-step', (_, next) => {
       retireDreams(agent.session, snapshot());
       return next();
     }, { prepend: true });
     // Web search, page reading and image generation are shared with Chat, selected per model
-    // step. Every other tool of the harness stays out of reach.
-    providers.setup(agentCtx, [...providerTools]);
+    // step. Every other shared tool stays out of reach.
+    providers.setup(agentCtx, agent);
     agentCtx.tools.include(registry);
     agentCtx.tools.guard(exec => exec.parent ? 'Ambient tools cannot be nested.' : undefined);
   }
@@ -654,7 +651,7 @@ export function createDshDriver(ctx) {
     const old = owners.get(assistant.id);
     if (old) return old;
     const sessionId = SessionId('ambient-' + assistant.id);
-    const existing = (await ctx.sessionQuery.listSessions(signal)).some(record => record.header.id === sessionId);
+    const existing = (await ctx.sessions.listSessions(signal)).some(record => record.header.id === sessionId);
     const configured = { agentOptions: route, setup, signal };
     const handle = existing ? await ctx.agents.resume({ resumeSessionId: sessionId, ...configured })
       : await ctx.agents.create({ sessionId, ...configured });
@@ -682,7 +679,7 @@ export function createDshDriver(ctx) {
     const turnSignal = AbortSignal.any([signal, AbortSignal.timeout(180_000)]);
     const lasting = !isChild(turn);
     const handle = lasting ? await forConversation(assistant, route, turnSignal)
-      : await ctx.agents.create({ sessionId: SessionId('ambient-run-' + randomUUID()),
+      : await ctx.agents.create({ sessionId: SessionId('ambient-run-' + randomUUID()), meta: { ephemeral: true },
         agentOptions: route, setup, signal: turnSignal });
     const { agent } = handle;
     const cancel = () => agent.cancel({ kind: 'user' });
@@ -719,7 +716,7 @@ export function createDshDriver(ctx) {
       await agent.whenIdle();
       turnSignal.throwIfAborted();
       await ctx.sessions.flush(agent.session);
-      const snapshot = await ctx.sessionQuery.observeSession(agent.id, { projectionMode: 'none' });
+      const snapshot = await ctx.sessions.observeSession(agent.id, { projectionMode: 'none' });
       try {
         const events = snapshot.events.filter(event => event.seq >= startSeq);
         if (events.findLast(event => event.type === 'turn/end')?.data.reason.kind !== 'completed') {

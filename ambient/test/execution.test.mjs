@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createDshDriver } from '../src/dsh.mjs';
+import { createAmbientDriver } from '../src/driver.mjs';
 import { createAmbientExecution } from '../src/execution.mjs';
 
 // A stand-in for Chat: it answers the three internal routes Ambient uses for native execution.
@@ -85,8 +85,9 @@ function brokerStub({ output = Buffer.from('made in workspace') } = {}) {
     res.end('{}');
   });
   // The client of a container deployment reaches the broker through a Unix socket.
-  const directory = mkdtempSync(join(tmpdir(), 'ambient-exec-broker-'));
-  const socket = join(directory, 'broker.sock');
+  // Unix socket paths are short even when the test runner uses a nested TMPDIR.
+  const directory = mkdtempSync(join(tmpdir(), 'exec-'));
+  const socket = join(directory, 's');
   return new Promise(resolve => server.listen(socket, () => resolve({
     socket, scopes, uploads,
     close: () => new Promise(done => { server.closeAllConnections(); server.close(() => { rmSync(directory, { recursive: true, force: true }); done(); }); }),
@@ -95,8 +96,9 @@ function brokerStub({ output = Buffer.from('made in workspace') } = {}) {
 
 test('run_container keeps a workspace per Assistant, reads a library input, and delivers into the library', async t => {
   const chat = await chatStub();
+  t.after(() => chat.close());
   const broker = await brokerStub();
-  t.after(async () => { await chat.close(); await broker.close(); });
+  t.after(() => broker.close());
   const execution = createAmbientExecution({
     env: { FAIRY_INTEROP_TOKEN: 'x'.repeat(32), CHAT_EXEC_BACKEND: 'container', CHAT_EXEC_SOCKET: broker.socket },
     chat: path => chat.url + path,
@@ -153,12 +155,14 @@ test('the tool rejects what it will not pass to the broker before any request is
   const exec = { signal: new AbortController().signal, callId: 'call-1' };
   // Unknown arguments, a bad command, a bad time limit, a bad file ID, and a bad output name are all refused at once.
   for (const [args, pattern] of [
-    [{ command: 'ls', surprise: true }, /arguments declared/],
+    [{ command: 'ls', surprise: true }, /arguments declared by run_container/],
     [{ command: '   ' }, /command up to 64 KiB/],
     [{ command: 'ls', timeout_seconds: 0 }, /time limit/],
     [{ command: 'ls', inputs: [{ id: 'not-a-file', alias: 'a.txt' }] }, /library files as inputs/],
     [{ command: 'ls', outputs: [{ name: '../escape' }] }, /library files as inputs/],
   ]) await assert.rejects(execution.tool.execute(args, exec, turn), pattern);
+  await assert.rejects(execution.python.run(turn, { code: 'print(1)', surprise: true }, exec.signal),
+    /arguments declared by run_python/);
   assert.equal(chat.calls.length, 0);
 });
 
@@ -201,7 +205,7 @@ test('run_python sends one step to Chat and returns its text and delivered files
 });
 
 // The variables that decide whether the native tools exist, and where the driver would reach them. A driver is
-// constructed once per process in the plugin, so a test sets them before construction and restores them after.
+// constructed once per process, so a test sets them before construction and restores them after.
 const environment = ['AMBIENT_EXEC_ENABLED', 'AMBIENT_MODEL_PROVIDER', 'AMBIENT_MODEL', 'AMBIENT_MODEL_PROJECTION',
   'CHAT_EXEC_BACKEND', 'CHAT_EXEC_SOCKET', 'CHAT_EXEC_POOL_URL', 'CHAT_EXEC_VMM_URL', 'CHAT_EXEC_VMM_CA_FILE',
   'CHAT_EXEC_VMM_CERT_FILE', 'CHAT_EXEC_VMM_KEY_FILE', 'FAIRY_CHAT_URL'];
@@ -218,7 +222,7 @@ function setExecutionEnvironment(t, enabled) {
   });
 }
 
-// A DSH context of the shape the plugin passes to the driver. It records the definitions that registration receives,
+// A runtime fixture that records the definitions that registration receives,
 // so a test sees what the real defineTool produced.
 function driverHarness(script) {
   const registered = [];
@@ -234,13 +238,13 @@ function driverHarness(script) {
     llm: {},
     agents: {
       async create({ setup }) {
-        setup({ systemPrompt: { section() {}, context() {} },
-          tools: { restrict() {}, include(registry) { registered.push(...registry.getAll()); }, guard() {} } }, agent);
+        setup({ on() {}, systemPrompt: { section() {}, context() {} },
+          tools: { restrict() {}, include(registry) { for (const name of registry.names()) registered.push(registry.get(name)); }, guard() {} } }, agent);
         return { agent, dispose: async () => {} };
       },
     },
-    sessions: { flush: async () => {} },
-    sessionQuery: {
+    sessions: {
+      async flush() {},
       async listSessions() { return []; },
       async observeSession() {
         return { events: [
@@ -250,7 +254,7 @@ function driverHarness(script) {
       },
     },
   };
-  return { driver: createDshDriver(ctx), agent, registered };
+  return { driver: createAmbientDriver(ctx), agent, registered };
 }
 
 function runNativeTurn(driver, signal) {
@@ -290,7 +294,7 @@ test('both native tools register through defineTool with a callable callback whe
       assert.equal(typeof definition.execute, 'function');
       const declared = name === 'run_container' ? { command: 'true' } : { code: 'print(1)' };
       await assert.rejects(definition.execute({ ...declared, unexpected: true }, { agent, signal }),
-        name === 'run_container' ? /arguments declared by run_container/ : /arguments declared by run_python/);
+        { code: 'INVALID_ARGS', message: /unexpected property "unexpected"/ });
     }
     // A declared command reaches the executor, which refuses it only because this test configures no broker.
     const container = registered.find(item => item.name === 'run_container');

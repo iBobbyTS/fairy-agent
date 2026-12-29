@@ -3,19 +3,11 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { Context } from '@deepseek-ai/cordis';
-import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import SessionStore from '@deepseek-ai/dsh-session-store';
-import SessionData from '@deepseek-ai/dsh-session-data-persisted';
-import SessionProjections from '@deepseek-ai/dsh-session-projection';
-import Agents from '@deepseek-ai/dsh-agent';
-import Tools from '@deepseek-ai/dsh-tools';
-import * as native from '@deepseek-ai/dsh-tool-registry-native';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import { createDshDriver } from '../src/dsh.mjs';
+import { createRuntime } from '../../chat/packages/runtime/index.mjs';
+import { createAmbientDriver } from '../src/driver.mjs';
 
-// Exercise the Ambient driver with the real DSH loop, request assembly and tool registry.
-// Only the model stream and the session observer are synthetic.
+// Exercise the Ambient driver with the real Fairy loop, request assembly and tool registry.
+// Only the model stream and the provider tools are synthetic.
 test('Ambient offers only the selected search tool and switches within the turn after failure', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'ambient-driver-providers-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -32,9 +24,9 @@ test('Ambient offers only the selected search tool and switches within the turn 
     providers: { synthetic: {} },
     search,
   }), { mode: 0o600 });
-  const home = join(directory, 'dsh-home');
+  const home = join(directory, 'home');
   await mkdir(home, { recursive: true, mode: 0o700 });
-  const environment = { AMBIENT_MODEL_PROJECTION: projection, DSH_HOME: home,
+  const environment = { AMBIENT_MODEL_PROJECTION: projection, FAIRY_HOME: home,
     AMBIENT_MODEL_MANAGEMENT_URL: '', MODEL_SERVICE_TOKEN: '' };
   const savedEnvironment = new Map(Object.keys(environment).map(key => [key, process.env[key]]));
   const savedRoute = ['AMBIENT_MODEL_PROVIDER', 'AMBIENT_MODEL'].map(key => [key, process.env[key]]);
@@ -46,40 +38,31 @@ test('Ambient offers only the selected search tool and switches within the turn 
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
   });
-  const ctx = new Context();
+  const ctx = createRuntime({ home, env: {} });
   const requests = [];
   let pendingTool;
-  ctx.provide('llm', {
-    listProviders: () => [{ id: 'synthetic' }],
-    async prepareCall(config) {
-      return { config, adapterDefaults: {}, async *stream(request) {
-        requests.push(request);
-        if (pendingTool && request.tools.some(tool => tool.name === pendingTool)) {
-          const name = pendingTool;
-          pendingTool = undefined;
-          yield { type: 'block-end', index: 0, block: { type: 'tool-call', name, id: name, arguments: '{}' } };
-          yield { type: 'finish', reason: { kind: 'tool-calls' } };
-        } else {
-          yield { type: 'text-delta', index: 0, text: 'Done' };
-          yield { type: 'finish', reason: { kind: 'stop' } };
-        }
-      } };
+  ctx.llm.registerAdapter(['synthetic'], {
+    async *stream(request) {
+      requests.push(request);
+      if (pendingTool && request.tools.some(tool => tool.name === pendingTool)) {
+        const name = pendingTool;
+        pendingTool = undefined;
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', name, id: name, arguments: '{}' } };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else {
+        yield { type: 'text-delta', index: 0, text: 'Done' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
     },
   });
-  ctx.provide('sessionQuery', { async listSessions() { return []; }, async observeSession(id) {
-    return { events: ctx.agents.get(id).session.snapshotEvents(), [Symbol.dispose]() {} };
-  } });
-  await ctx.plugin(SystemPrompt, { includeRuntimeContext: false, includeHarnessIdentity: false });
-  for (const plugin of [SessionData, SessionStore, SessionProjections, Agents, Tools, native, AgentLoop]) await ctx.plugin(plugin);
-  ctx.provide('openAICodex', { authStatus: async () => ({ authenticated: true }) });
-  ctx.provide('attachments', { readImage: async ref => ({ ref, data: Buffer.from('unused') }) });
+  t.mock.method(ctx.openAICodex, 'authStatus', async () => ({ authenticated: true }));
   for (const name of ['web_run', 'web_search', 'web_fetch', 'imagegen', 'audio_understanding', 'video_understanding', 'other_tool']) {
     ctx.tools.register({ name, description: name, parameters: {},
       output: { schema: { type: 'string' }, render: () => [] },
       async execute() { if (name === 'web_run') throw new Error('network down'); return ''; } });
   }
-  const driver = createDshDriver(ctx);
-  t.after(async () => { await driver.close(); await ctx.fiber.dispose(); });
+  const driver = createAmbientDriver(ctx);
+  t.after(async () => { await driver.close(); await ctx.dispose(); });
   const offered = request => request.tools.map(tool => tool.name)
     .filter(name => ['web_run', 'web_search', 'web_fetch', 'imagegen'].includes(name)).sort();
   const run = (pending) => { pendingTool = pending; return driver.run({ assistant: { id: 'a', name: 'A' },

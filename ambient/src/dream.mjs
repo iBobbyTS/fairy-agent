@@ -84,7 +84,7 @@ export function dreamSnapshot(dreams) {
   return dreams?.length ? prefix + JSON.stringify(dreams) : '';
 }
 
-// Retire only our contribution before DSH can compact or replay an old snapshot.
+// Retire only our contribution before the runtime can compact or replay an old snapshot.
 // Keep the original event and the other providers’ attributed, escaped text.
 export function retireDreams(session, current) {
   for (const seq of [...session.surface.nodes]) {

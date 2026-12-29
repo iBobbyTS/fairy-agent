@@ -3,8 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Context } from '@deepseek-ai/cordis';
-import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local';
+import { LocalAttachmentStore } from '../../chat/packages/runtime/index.mjs';
 import { artifactTimeout, attachmentBlocks, attachmentCards, fileAttachmentContext, fileHandle, resolveAttachments } from '../src/attachments.mjs';
 import { peerClient } from '../src/interop.mjs';
 
@@ -230,10 +229,10 @@ test('the artifact client timeout can be raised to match Chat', async () => {
   } finally { globalThis.fetch = original; }
 });
 
-test('the real DSH attachment store persists files and images that Ambient saved', async t => {
+test('the Fairy attachment store persists files and images that Ambient saved', async t => {
   const home = mkdtempSync(join(tmpdir(), 'ambient-file-attachment-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const store = new LocalAttachmentStore(new Context(), { dshHome: home });
+  const store = new LocalAttachmentStore({ home });
   const text = Buffer.from('persistent file body');
   const ids = { text: fileId, image: resourceId };
   const chat = async (_path, payload) => ({
@@ -252,8 +251,8 @@ test('the real DSH attachment store persists files and images that Ambient saved
   const blocks = attachmentBlocks(resolved, { imageCapable: true, imageLimits: store.imageLimits });
   assert.deepEqual(blocks.map(block => block.type), ['file', 'image']);
   assert.equal(blocks[1].attachment.attachmentId, resolved[1].localImage.attachmentId);
-  // A fresh store on the same DSH_HOME reads the durable objects back by their references.
-  const again = new LocalAttachmentStore(new Context(), { dshHome: home });
+  // A fresh store on the same FAIRY_HOME reads the durable objects back by their references.
+  const again = new LocalAttachmentStore({ home });
   const chunks = [];
   for await (const chunk of again.readFileStream(resolved[0].localFile)) chunks.push(Buffer.from(chunk));
   assert.deepEqual(Buffer.concat(chunks), text);

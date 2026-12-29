@@ -166,7 +166,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
   const outgoing = new Set();
   const evidence = createDreamOutbox({ client: dream, store, now, logger });
   const children = new Map();
-  // The classifier has no access to the main DSH session. Its I/O must not block a user turn.
+  // The classifier has no access to the main Assistant session. Its I/O must not block a user turn.
   const classifying = new Map();
   const decisions = new Map();
   const working = () => [...active.values(), ...children.values(), ...classifying.values()];

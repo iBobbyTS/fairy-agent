@@ -1,7 +1,5 @@
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { isDeepStrictEqual } from 'node:util';
-import { credentialRef } from '@deepseek-ai/dsh-credentials';
 import { HttpError } from './interop.mjs';
 import { parseSearchPolicy } from './search-providers.mjs';
 
@@ -32,33 +30,11 @@ export function createModelSelector(ctx, env = process.env) {
       const catalog = projection(await readFile(path, 'utf8'));
       const { providers, revision } = catalog;
       if (activeRevision !== revision) {
-        const settings = ctx.get('settings');
-        const credentials = ctx.get('credentials');
-        const piAi = settings?.describe({ redactSecrets: true }).find(entry => entry.ns === 'llm-pi-ai');
-        const updates = [];
-        for (const [provider, entry] of Object.entries(providers)) {
-          if (!/^[a-z0-9][a-z0-9_.-]{0,127}$/i.test(provider)) throw unavailable();
-          // The projection may carry providers Ambient does not use. dsh-codex reads its own
-          // credential document, so its empty provider entry needs no local settings or key.
-          if (provider === 'openai-codex') continue;
-          const { profile, credentialRef: ref, apiKey } = entry ?? {};
-          if (profile && (!piAi || !settings?.writable || (ref && profile.apiKeyEnv !== ref))) throw unavailable();
-          if (ref && apiKey) {
-            if (!credentials) throw unavailable();
-            const key = credentialRef(ref);
-            if ((await credentials.resolve(key))?.value !== apiKey) await credentials.set(key, apiKey);
-          }
-          if (profile && !isDeepStrictEqual(piAi.value?.providers?.[provider], profile)) {
-            updates.push({ op: 'set', path: ['providers', provider], value: profile });
-          }
-        }
-        if (updates.length) await settings.mutate('llm-pi-ai', updates, piAi.revision);
+        ctx.llm.applyProjection({ catalog: { models: catalog.models }, providers });
         activeRevision = revision;
       }
       return catalog;
     } catch {
-      // Forget the applied revision when hydration stops halfway, so reverting to the previous
-      // projection re-imports it instead of leaving the partially applied revision in place.
       activeRevision = undefined;
       throw unavailable();
     }
@@ -78,7 +54,7 @@ export function createModelSelector(ctx, env = process.env) {
         ({ id, name: typeof name === 'string' && name.trim() ? name : id })) };
     } catch { return { models: [], defaultModel: null }; }
   }
-  // Session boundaries are synchronous. Read the search policy at each model step so a
+  // Read the search policy at each model step so a
   // cooldown reported by Chat or a reordered preference takes effect without a model reload.
   function search() {
     const path = env.AMBIENT_MODEL_PROJECTION;
