@@ -63,7 +63,7 @@ Chat、Gateway 和设备 Bridge 各自运行。虚线标出可选本地路径和
 | --- | --- |
 | [`web-frontend`](../../web-frontend) | Svelte Portal、Cloudflare Worker、路由、通知 |
 | [`ios-app`](../../ios-app) | SwiftUI 壳、WKWebView、Cloudflare Access 登录 |
-| [`chat`](../../chat) | Chat UI、Host、资源与记忆来源、NAS 环境、文档解析、执行器及 DSH 基础镜像 |
+| [`chat`](../../chat) | Chat UI、Host、资源与记忆接入、NAS 环境、文档解析、执行器及 DSH 基础镜像 |
 | [`memory`](../../memory) | 独立构建的 Python Dream 服务及 SQLite 持久化 |
 | [`model-management`](../../model-management) | Fairy 全系统唯一的模型与搜索凭据持有者、Codex OAuth 刷新者与分发者：持有部署时写入的 provider key、Codex 登录、模型分配和搜索顺序，向 Chat、Ambient、Memory 发布只读投影。Model 面板只管理 Model access 与 Search Provider。 |
 | [`dsh-remote-host`](../../dsh-remote-host) | Mac 和 Windows 设备桥接、DSH 插件及平台安装工具 |
@@ -78,7 +78,7 @@ JS/TS 组件使用各自的 npm 锁文件。Web 与 Chat 使用 Svelte、TypeScr
 
 Gateway 与 Portal 壳由 Cloudflare Worker 发布。生产 Chat API、Chat 浏览器模块和模型设置通过各自的 NAS 绑定访问。Chat、文档与执行器、模型管理分别使用 NAS Compose 或其控制器的版本化发布。独立 Memory 使用自己的镜像和数据卷。DSH 插件由用户手动更新。参见[发布手册](release.md)。
 
-Model Management 是 Fairy 全系统唯一的模型与搜索凭据持有者、刷新者和分发者。部署时把 provider key 写入它的 DSH 凭据库并持有 Codex OAuth 凭据；它每 60 秒检查 Codex 登录，在 access token 距过期不足 20 分钟时刷新。它向 `fairy-models_chat`、`fairy-models_ambient` 和 `fairy-models_memory` 三个卷发布只读投影：前两份（0600，uid 1000）包含模型目录、provider 配置、Search Provider 顺序与冷却状态以及只含短期 access token 的 `codex-auth.json`（不可用时删除），第三份（0640，Memory 通过专用组只读）只发布 Dream 选用的模型、推理档位和调用所需配置，使用完整的模型端点和 API 密钥或短期 Codex 授权。Chat、Ambient 与 Memory 各自只读挂载对应卷，直连供应商；消费者拿不到 Codex refresh token，也不经过模型网关。Model Management 停机时，各服务沿用最后一次投影继续工作，Codex 能力在 access token 过期后等待它恢复。
+Model Management 是 Fairy 全系统唯一的模型与搜索凭据持有者、刷新者和分发者。部署时把 provider key 写入它的 DSH 凭据库并持有 Codex OAuth 凭据；它每 60 秒检查 Codex 登录，在 access token 距过期不足 20 分钟时刷新。它向 `fairy-models_chat`、`fairy-models_ambient` 和 `fairy-models_memory` 三个卷发布只读投影：前两份（0600，uid 1000）包含模型目录、provider 配置、Search Provider 顺序与冷却状态以及只含短期 access token 的 `codex-auth.json`（不可用时删除），第三份（0640，Memory 通过专用组只读）只发布 Dream 选用的模型、上下文窗口、推理档位和调用所需配置，使用完整的模型端点和 API 密钥或短期 Codex 授权。Chat、Ambient 与 Memory 各自只读挂载对应卷，直连供应商；消费者拿不到 Codex refresh token，也不经过模型网关。Model Management 停机时，各服务沿用最后一次投影继续工作，Codex 能力在 access token 过期后等待它恢复。
 
 Chat 与 Ambient 在每个新轮次和每个模型步前，按全局顺序选择首个可用的 Search Provider；首选请求失败时在同一轮切到下一选项并冷却一小时，到期后下一步直接换回。Codex 登录有效时，`imagegen` 对所有 Chat 与 Ambient 模型开放并作为会话附件交付，不写工作区；`audio_understanding` 与 `video_understanding` 不开放。Chat、Ambient 与 Model Management 固定使用 DSH `0.3.0-rc.2`（Cordis ~4.2.0），运行时要求 Node `^24.22.3 || >=26.13.1`。Chat 与 Ambient 通过 `AgentToolRegistry` 按轮次设置受限工具并在步骤或轮次结束时清空（`0.3.0-rc.2` 不再按旧式 `tools.register({when})` 过滤）；`web-deepseek-api` 使用 `searchApiKeyEnv` 与 `fetchApiKeyEnv` 读取搜索凭据，`apiKeyEnv` 会被忽略。Codex 模型、Codex Search 与 `imagegen` 由 `dsh-codex` fork 提供，其中 `credentialRefresh: external`、`searchPolicy: external` 与 `imagegenOutput: attachment` 为 opt-in，默认行为保持不变；fork 导出 `refreshOpenAICodexCredential()` 与 `refresh --json` 供所有者刷新，并用 `searchEnabled()`、`searchReady()` 暴露当前搜索偏好与就绪状态。
 
@@ -279,7 +279,7 @@ Chat 内部维护对其用户可见历史的搜索能力：
 - 每个结果带有可解析的 Thread、Branch 和 Message 标识，能定位原始内容。
 - 根据历史修改、分支选择、删除、归档等事件更新或失效索引；对过期来源和可见范围进行明确处理。
 
-Agent 只通过 `search_chats` 进行聊天历史检索，推荐把语义召回与关键词核对结合，再用 `read_chat_excerpt` 阅读原文。聊天语义索引使用标题、用户消息与助手抽取式摘要，关键词搜索保留助手可见全文。长期 Dream 独立装配，不向 Agent 提供单独的主题检索工具。详见[统一记忆](unified-dreams.md)。
+Agent 只通过 `search_chats` 进行聊天历史检索，推荐把语义召回与关键词核对结合，再用 `read_chat_excerpt` 阅读原文。聊天语义索引使用标题、用户消息与助手生成式摘要或合规短答，关键词搜索保留助手可见全文。长期 Dream 独立装配，不向 Agent 提供单独的主题检索工具。详见[统一记忆](unified-dreams.md)。
 
 ## 8. 精简事件流与完成后详情加载
 
@@ -442,7 +442,7 @@ Chat Host 必须采用字段/内容类型 allowlist 生成结果。Code 不得�
 
 ## 11. 跨会话上下文与 Dream 服务
 
-分为两个独立路径：Chat 本地维护同组近期用户提问与有序待送事件；服务端 Memory 负责 Chat、Ambient 和 Code 的分层 Dream、版本、来源及依赖失效。产品保留各自的原始数据。近期消息不等待模型归纳，长期记忆接口故障不阻塞普通对话。
+Chat 本地维护同组近期提问和回答摘要，复用同一份摘要投递日结与语义索引。Memory 整理各空间的主题笔记，不保留引文、来源或依赖图。产品保留各自的原始数据。近期消息不等待模型归纳，长期记忆接口故障不阻塞普通对话。
 
 Portal 的记忆管理通过 Chat Host 访问 Dream。Memory 只提供按角色鉴权的 `/v1/dream/*` 和 `GET /health`，不发布浏览器资源。自动分类只在同一所有者的可见范围内选择上下文，不能授予工具、文件或跨用户访问权限。
 

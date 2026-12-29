@@ -58,7 +58,7 @@ function deviceIdentity(dir: string) {
 }
 
 type Ingest = ReturnType<typeof envelope>;
-type Post = (operation: 'ingest' | 'context', payload: Ingest | { scope: string; query?: string }, signal?: AbortSignal) => Promise<unknown>;
+type Post = (operation: 'ingest' | 'context', payload: Omit<Ingest, 'messageId'> | { scope: string; query?: string }, signal?: AbortSignal) => Promise<unknown>;
 
 // One atomic file per sanitized message. Delivery never holds up the write
 // chain; a lost acknowledgement replays the same eventId after restart.
@@ -74,7 +74,7 @@ function outbox(ctx: DreamContext, path: string, post: Post, controller: AbortCo
       if (controller.signal.aborted) return false;
       if (!/^[0-9]+-[0-9]+-[a-f0-9]{64}[.]json$/.test(file)) continue;
       const source = join(path, file);
-      const entry: Ingest = JSON.parse(await readFile(source, 'utf8'));
+      const { messageId: _localSequence, ...entry }: Ingest = JSON.parse(await readFile(source, 'utf8'));
       const reply = await post('ingest', entry).catch(() => undefined);
       if (!reply || typeof reply !== 'object' || !('ok' in reply) || reply.ok !== true) return false;
       await unlink(source);

@@ -32,9 +32,13 @@ jobs:
       - run: ./fairy test --contracts
       - run: npm run check:ui --workspace agent-chat
         working-directory: chat
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: 'python3 -m pip install --only-binary=:all: -r memory/services/memory/requirements.txt'
       - run: python3 -B -m unittest discover -s tests
         working-directory: memory/services/memory
       - run: node --test ambient/test/service.test.mjs web-frontend/tests/artifact-text.test.mjs
-      - run: node --test chat/services/chat/test/delegations.test.mjs chat/services/chat/test/model-projection.test.mjs
+      - run: node --test chat/services/chat/test/delegations.test.mjs chat/services/chat/test/model-projection.test.mjs chat/services/chat/test/dream-tokens.test.mjs
       - run: npm test
         working-directory: model-management

@@ -115,7 +115,7 @@ export function retireDreams(session, current) {
 // before persisting a retry, not just before transmission. A malformed/unclosed block loses its tail.
 const secret = /(?:bearer\s+|(?:authorization|cookie|password|passwd|passphrase|credential|secret|token|(?:api|access|private)[-_ ]?key|密码|口令|令牌|密钥|私钥|验证码|凭证)[\s"']*(?:[:=：]|\bis\b|是|为)|https?:\/\/[^\s/]+@|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|eyJ)[\w.-]{8,})/i;
 const command = /^\s*(?:git|npm|pnpm|yarn|curl|python3?|node)\s|^\s*(?:select|insert|update|delete)\s+\S.*\s(?:from|into|set)\s/i;
-const code = /^\s*(?:(?:export\s+)?(?:const|let|var|function|def|class|import|package|interface|struct|return)\s+|from\s+\S+\s+import|#(?:!|include)|diff --git|@@|[+\-]{3}|\$ |(?:if|while|for)\s*\(|[\w.]+\s*:?=\s*[^=])|\w\(|=>|[{}]|(?:^|\s)(?:const|let|var|function|def|class|import|export)\s+[\w*{]+/;
+const code = /^\s*(?:(?:export\s+)?(?:const|let|var|function|def|class|import|package|interface|struct|return)\s+|from\s+\S+\s+import|#(?:!|include)|diff --git|@@|[+\-]{3}|\$ |(?:if|while|for)\s*\(|[\w.]+\s*:?=\s*[^=])|^\s*(?:[\w$.]+\([^)]*\)\s*;?\s*$|(?:console\.log|print|printf)\()|=>|[{}]|(?:^|\s)(?:const|let|var|function|def|class|import|export)\s+[\w*{]+/;
 function evidenceText(client, value, excluded = []) {
   if (typeof value !== 'string' || value.includes('\0') || client?.hasCredential?.(value)) return '';
   // Short fragments may be ordinary words. Remove exact lines, not substrings of unrelated results.
@@ -133,7 +133,7 @@ function evidenceText(client, value, excluded = []) {
     .filter(line => !short.has(line.trim()) && !secret.test(line) && !code.test(line) && !command.test(line) && !line.includes('code:unit:'))
     .join('\n').trim();
   if (client?.hasCredential?.(plain)) return '';
-  return Array.from(plain).slice(0, 12_000).join('').toWellFormed();
+  return Array.from(plain).slice(0, 65_536).join('').toWellFormed();
 }
 
 export function createDreamOutbox({ client, store, now, logger }) {

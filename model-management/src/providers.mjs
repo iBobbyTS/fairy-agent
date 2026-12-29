@@ -52,9 +52,10 @@ export function createModelProviders(ctx) {
             unavailable.add(provider);
             return [];
           }
-          const { id: model, name, reasoning } = result.value;
+          const { id: model, name, reasoning, context } = result.value;
           const efforts = selectableEfforts(reasoning?.efforts);
-          return [{ id: idFor(provider, model), name, provider, model, efforts, defaultEffort: defaultEffort(efforts) ?? null }];
+          return [{ id: idFor(provider, model), name, provider, model, contextWindow: context?.contextWindow,
+            efforts, defaultEffort: defaultEffort(efforts) ?? null }];
         });
       } catch {
         unavailable.add(provider);

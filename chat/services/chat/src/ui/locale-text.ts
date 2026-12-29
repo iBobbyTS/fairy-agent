@@ -98,6 +98,8 @@ export const chatText = {
   addAMessage: { en: "Add a message", 'zh-CN': "输入消息" },
   editMessage: { en: "Edit message", 'zh-CN': "编辑消息" },
   conversationSources: { en: "Conversation sources", 'zh-CN': "对话来源" },
+  memoryForgotten: { en: "This topic was deleted. To keep it from being remembered again, update your memory preferences.", 'zh-CN': "已删除该主题。此次遗忘只删除现有记忆，如不希望以后再记住这类信息，请更新记忆偏好。" },
+  editMemoryPreferences: { en: "Edit memory preferences", 'zh-CN': "编辑记忆偏好" },
   memorySaved: { en: "Memory saved", 'zh-CN': "已保存记忆" },
   copied: { en: "Copied", 'zh-CN': "已复制" },
   copy: { en: "Copy", 'zh-CN': "复制" },

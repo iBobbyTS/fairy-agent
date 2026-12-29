@@ -40,6 +40,9 @@ test('a hit returns four messages on each side, and a side reaches further until
   const [hit] = hits;
   assert.equal(hit.role, 'assistant');
   assert.equal(hit.message_id, messages[7].id);
+  assert.match(hit.at, /^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$/);
+  assert.match(hit.context[0].at, /^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$/);
+  assert.match(hit.context[1].at, /^[0-9]{2}:[0-9]{2}$/);
   assert.equal(hit.text, 'The weekly report is ready.');
   // Before: four messages back hold no user message, so the side reaches back to "Plan the week".
   // After: four messages ahead hold no user message, so the side reaches "Thanks". The pending reply is left out and counted.

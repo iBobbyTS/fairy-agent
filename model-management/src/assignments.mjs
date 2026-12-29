@@ -60,7 +60,8 @@ export function assignmentRevision(assignments) {
 
 export function openAssignments(path, initial) {
   const memoryUrl = entry => completionsUrl(entry, initial.piProfiles);
-  const supportsMemory = entry => entry.provider === 'openai-codex' || Boolean(memoryUrl(entry));
+  const supportsMemory = entry => Number.isSafeInteger(entry.contextWindow) && entry.contextWindow > 0 &&
+    (entry.provider === 'openai-codex' || Boolean(memoryUrl(entry)));
   let stored;
   let order = defaultOrder;
   try {
@@ -83,7 +84,7 @@ export function openAssignments(path, initial) {
     // Legacy DREAM_MODEL values named a completions model, never a subscription.
     if (id.includes(':')) return;
     const matches = catalog.filter(entry => entry.model === id && memoryUrl(entry));
-    if (matches.length === 1) return matches[0];
+    if (matches.length === 1 && supportsMemory(matches[0])) return matches[0];
   }
 
   function current(catalog) {

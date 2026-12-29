@@ -47,12 +47,15 @@ export function projectionWriter({ providers, assignments, directories }) {
     if (!entry && previous?.model) {
       for (const provider of missing) {
         if ((provider === 'openai-codex') !== (previous.provider === 'openai-codex')) continue;
+        // Different completions providers can share both the upstream model name and URL.
+        if (provider !== 'openai-codex' && previous.modelId !== defaultModel) continue;
         if (idFor(provider, previous.model) === defaultModel) {
-          entry = { provider, model: previous.model, defaultEffort: previous.reasoningEffort };
+          entry = { provider, model: previous.model, contextWindow: previous.contextWindow, defaultEffort: previous.reasoningEffort };
         }
       }
     }
-    if (!entry) return emptyMemory;
+    if (!entry || !assignments.supportsMemory(entry)) return emptyMemory;
+    const { model, contextWindow } = entry;
     if (selected && entry.efforts && !entry.efforts.some(({ id }) => id === selected)) return emptyMemory;
     const reasoningEffort = selected ?? memoryDefaultEffort(entry);
     if (entry.provider === 'openai-codex') {
@@ -62,14 +65,14 @@ export function projectionWriter({ providers, assignments, directories }) {
           typeof accountId !== 'string' || !accountId.trim() || !Number.isFinite(expires) || expires <= Date.now()) {
         return emptyMemory;
       }
-      return versioned({ provider: entry.provider, model: entry.model, reasoningEffort: reasoningEffort ?? 'high',
+      return versioned({ provider: entry.provider, model, contextWindow, reasoningEffort: reasoningEffort ?? 'high',
         credential: { type, access, expires, accountId } });
     }
     const url = assignments.memoryUrl(entry);
     if (!url) return emptyMemory;
     const profiles = await providers.project(new Set([entry.provider]));
     const apiKey = profiles[entry.provider]?.apiKey ?? '';
-    return versioned({ url, model: entry.model, apiKey, reasoningEffort });
+    return versioned({ url, modelId: defaultModel, model, contextWindow, apiKey, reasoningEffort });
   }
 
   return async function publish(catalog, { unavailable = new Set(), codex, deepseek, search } = {}) {

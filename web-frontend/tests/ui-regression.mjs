@@ -98,31 +98,18 @@ function memoryFixture() {
     ],
     entries: new Map([
       ['chat:global', [
-        {id: 'm1', title: 'Communication', kind: 'core',
-          content: 'Prefers concise replies', updatedAt: '2026-11-25T00:00:00+00:00',
-          sources: [{threadId: 'thread-1', branchId: 'branch-1', messageId: 42, observedAt: 1760000000000},
-            {threadId: 'thread-3', branchId: 'branch-3', messageId: 99, observedAt: 1759999000000}], muted: false},
-        {id: 'm2', title: 'Release', kind: 'topic',
-          content: 'Launch is on Friday', updatedAt: '2026-11-26T09:30:00+00:00', sources: [], muted: false},
-        {id: 'm3', title: 'Calls', kind: 'topic',
-          content: 'Avoids phone calls', updatedAt: '2026-11-20T08:00:00+00:00',
-          sources: [{threadId: 'thread-2', branchId: 'branch-2', messageId: 7, observedAt: 1759999000000}], muted: true},
+        {id: 'm1', title: 'Communication', content: 'Prefers concise replies', updatedAt: '2026-11-25T00:00:00+00:00'},
+        {id: 'm2', title: 'Release', content: 'Launch is on Friday', updatedAt: '2026-11-26T09:30:00+00:00'},
+        {id: 'm3', title: 'main', content: 'Avoids phone calls', updatedAt: '2026-11-20T08:00:00+00:00'},
       ]],
       ['code:unit:design', [
-        {id: 'overview', title: '项目简介', kind: 'overview', content: 'Design toolkit',
-          updatedAt: '2026-12-01T12:00:00+00:00', muted: false,
-          // Non-chat spaces must not render chat links even if an upstream includes one.
-          sources: [{threadId: 'hidden-thread', branchId: 'hidden-branch', messageId: 12, observedAt: 1760000000000}]},
-        {id: 'goals', title: '近期目标', kind: 'goals', content: 'Support tablets',
-          updatedAt: '2026-12-01T12:00:00+00:00', sources: [], muted: false},
-        {id: 'structure', title: '目录导航', kind: 'structure', content: 'Components live in src/ui',
-          updatedAt: '2026-12-01T12:00:00+00:00', sources: [], muted: false},
-        {id: 'history', title: '近期时间线', kind: 'timeline', content: 'Published design tokens',
-          updatedAt: '2026-12-01T12:00:00+00:00', sources: [], muted: false},
+        {id: 'overview', title: '项目简介', content: 'Design toolkit', updatedAt: '2026-12-01T12:00:00+00:00'},
+        {id: 'goals', title: '近期目标', content: 'Support tablets', updatedAt: '2026-12-01T12:00:00+00:00'},
+        {id: 'structure', title: '目录导航', content: 'Components live in src/ui', updatedAt: '2026-12-01T12:00:00+00:00'},
+        {id: 'history', title: '近期时间线', content: 'Published design tokens', updatedAt: '2026-12-01T12:00:00+00:00'},
       ]],
       ['chat:unit:research', [
-        {id: 'r1', title: 'Research', kind: 'topic',
-          content: 'Research notes', updatedAt: '2026-12-01T12:00:00+00:00', sources: [], muted: false},
+        {id: 'r1', title: 'main', content: 'Research notes', updatedAt: '2026-12-01T12:00:00+00:00'},
       ]],
     ]),
     requests: [],
@@ -178,11 +165,9 @@ function memoryFixture() {
       if (body.action === 'save' && keys === 'action,content,id,space' && typeof body.content === 'string' && body.content.trim()) {
         entry.content = body.content.trim();
         entry.updatedAt = '2026-12-01T12:00:00+00:00';
-        entry.sources = [];
       } else if (body.action === 'forget' && keys === 'action,id,space') {
-        state.entries.set(body.space, state.entries.get(body.space).filter(item => item.id !== body.id));
-      } else if ((body.action === 'mute' || body.action === 'unmute') && keys === 'action,id,space') {
-        entry.muted = body.action === 'mute';
+        if (entry.title === 'main' && state.entries.get(body.space).length > 1) entry.content = '';
+        else state.entries.set(body.space, state.entries.get(body.space).filter(item => item.id !== body.id));
       } else {
         await route.fulfill({status: 400, json: {error: 'Invalid memory change.'}});
         return;
@@ -356,7 +341,7 @@ try {
     const preferences = page.getByRole('textbox', {name: 'Memory preferences'});
     await preferences.fill('Keep project decisions.');
     assert.equal(await spaceButton.innerText(), 'Chat group · Research');
-    assert.ok(await panel.getByText('Topic · Research', {exact: true}).isVisible());
+    assert.ok(await panel.getByText('Main entry', {exact: true}).isVisible());
 
     await spaceButton.click();
     listbox = page.getByRole('listbox', {name: 'Memory space', exact: true});
@@ -374,7 +359,6 @@ try {
     assert.equal(memory.preferenceRequests.length, 1, 'Space changes do not reload or save shared preferences.');
     await panel.getByText('Design toolkit', {exact: true}).click();
     assert.equal(await panel.locator('a[href^="#chat/"]').count(), 0);
-    assert.equal(await panel.locator('.memory-sources-label').count(), 0);
     await panel.getByText('Current goals · Code, Chat and Ambient', {exact: true}).waitFor();
     assert.equal(memory.requests.filter(request => request.params.space === 'code:unit:design').length, 1);
     await panel.getByText('Directory guide · Code only', {exact: true}).waitFor();
@@ -388,18 +372,18 @@ try {
     await panel.getByRole('button', {name: 'Save', exact: true}).click();
     await panel.getByText('Components live in packages/ui', {exact: true}).waitFor();
     assert.deepEqual(memory.requests.at(-2).body, {space: 'code:unit:design', id: 'structure', action: 'save', content: 'Components live in packages/ui'});
-    await timeline.getByRole('button', {name: 'Mute'}).click();
-    await timeline.getByRole('button', {name: 'Restore'}).waitFor();
-    assert.deepEqual(memory.requests.at(-1).body, {space: 'code:unit:design', id: 'history', action: 'mute'});
+    assert.deepEqual(await timeline.getByRole('button').allInnerTexts(), ['Delete']);
     await timeline.scrollIntoViewIfNeeded();
     await screenshot(page, 'memory-code-phone.png');
-    await timeline.getByRole('button', {name: 'Restore'}).click();
-    await timeline.getByRole('button', {name: 'Mute'}).waitFor();
-    assert.deepEqual(memory.requests.at(-1).body, {space: 'code:unit:design', id: 'history', action: 'unmute'});
     page.once('dialog', dialog => void dialog.accept());
     await timeline.getByRole('button', {name: 'Delete'}).click();
     await timeline.waitFor({state: 'detached'});
     assert.equal(memory.entries.get('code:unit:design').some(item => item.id === 'history'), false);
+    await page.getByText(/Project topic deleted.*not Code/).waitFor();
+    const update = page.getByRole('button', {name: 'Update memory preferences', exact: true});
+    await update.waitFor();
+    assert.deepEqual(memory.requests.findLast(request => request.method === 'PATCH').body,
+      {space: 'code:unit:design', id: 'history', action: 'forget'});
 
     await spaceButton.click();
     listbox = page.getByRole('listbox', {name: 'Memory space', exact: true});
@@ -413,59 +397,23 @@ try {
     await backRequest;
     await panel.getByText('Prefers concise replies', {exact: true}).waitFor();
     assert.equal(await rows.count(), 3);
+    assert.equal(await update.count(), 0, 'Switching spaces clears the deletion prompt.');
 
     const m1 = rows.filter({hasText: 'Prefers concise replies'});
-    assert.ok(await m1.getByText('Core topic · Communication', {exact: true}).isVisible());
+    assert.ok(await m1.getByText('Communication', {exact: true}).isVisible());
     await m1.locator('summary').click();
     assert.equal(await m1.locator('time').getAttribute('datetime'), '2026-11-25T00:00:00.000Z');
-    const sourceLink = m1.getByRole('link', {name: 'Open source message 1', exact: true});
-    await sourceLink.waitFor();
-    assert.equal(await sourceLink.getAttribute('href'), '#chat/thread-1/branch-1/42');
-    const secondSourceLink = m1.getByRole('link', {name: 'Open source message 2', exact: true});
-    assert.equal(await secondSourceLink.getAttribute('href'), '#chat/thread-3/branch-3/99');
     const m2 = rows.filter({hasText: 'Launch is on Friday'});
-    assert.ok(await m2.getByText('Topic · Release', {exact: true}).isVisible());
+    assert.ok(await m2.getByText('Release', {exact: true}).isVisible());
     await m2.locator('summary').click();
-    await m2.getByText('No linked chat messages.', {exact: true}).waitFor();
-    assert.equal(await m2.getByText('Sources', {exact: true}).count(), 1);
+    assert.equal(await panel.getByRole('link').count(), 0);
+    assert.doesNotMatch(await panel.innerText(), /Sources|No linked chat messages/);
 
     assert.equal(await page.getByRole('button', {name: 'Load more memories', exact: true}).count(), 0);
     const m3 = rows.filter({hasText: 'Avoids phone calls'});
-    assert.ok(await m3.getByText('Topic · Calls', {exact: true}).isVisible());
-    assert.equal(await m3.locator('.memory-badge').innerText(), 'No longer mentioned');
-    assert.match(await m3.locator('.memory-muted-hint').innerText(), /Hidden from future replies/);
-    assert.equal(await m3.getByRole('button', {name: 'Restore', exact: true}).count(), 1);
+    assert.ok(await m3.getByText('Main entry', {exact: true}).isVisible());
+    assert.deepEqual(await m3.getByRole('button').allInnerTexts(), ['Edit topic', 'Delete']);
     assert.equal(await panel.locator('details[open]').count(), 2);
-
-    await m1.getByRole('button', {name: 'Mute', exact: true}).click();
-    await m1.locator('.memory-badge').waitFor();
-    assert.deepEqual(memory.requests.at(-1), {method: 'PATCH', params: {}, body: {space: 'chat:global', id: 'm1', action: 'mute'}});
-    assert.equal(await m1.getByRole('button', {name: 'Restore', exact: true}).count(), 1);
-    memory.failure = {match: ({method, body}) => method === 'PATCH' && body?.action === 'unmute', status: 503, json: {error: 'memory service unavailable'}};
-    await m1.getByRole('button', {name: 'Restore', exact: true}).click();
-    const restoreAlert = m1.getByRole('alert');
-    await restoreAlert.waitFor();
-    assert.match(await restoreAlert.innerText(), /Could not restore this memory\./);
-    assert.match(await restoreAlert.innerText(), /memory service unavailable/);
-    assert.equal(await m1.locator('.memory-badge').count(), 1, 'A failed unmute must leave the memory muted.');
-    assert.equal(await m1.getByRole('button', {name: 'Restore', exact: true}).isDisabled(), false);
-    assert.equal(await m1.getByRole('button', {name: 'Mute', exact: true}).count(), 0);
-    assert.equal(memory.failure, null);
-    await m1.getByRole('button', {name: 'Restore', exact: true}).click();
-    await m1.locator('.memory-badge').waitFor({state: 'detached'});
-    assert.deepEqual(memory.requests.at(-1).body, {space: 'chat:global', id: 'm1', action: 'unmute'});
-    assert.equal(await m1.getByRole('alert').count(), 0);
-    assert.equal(await m1.getByRole('button', {name: 'Mute', exact: true}).count(), 1);
-
-    memory.failure = {match: ({method, body}) => method === 'PATCH' && body?.action === 'mute' && body.id === 'm2', status: 500, json: {error: 'mute temporarily unavailable'}};
-    await m2.getByRole('button', {name: 'Mute', exact: true}).click();
-    const muteAlert = m2.getByRole('alert');
-    await muteAlert.waitFor();
-    assert.match(await muteAlert.innerText(), /Could not stop mentioning this memory\./);
-    assert.match(await muteAlert.innerText(), /mute temporarily unavailable/);
-    assert.equal(await m2.locator('.memory-badge').count(), 0, 'A failed mute must not mark the memory muted.');
-    assert.equal(await m2.getByRole('button', {name: 'Mute', exact: true}).count(), 1);
-    assert.equal(await m2.getByRole('button', {name: 'Restore', exact: true}).count(), 0);
 
     await m1.getByRole('button', {name: 'Edit topic', exact: true}).click();
     const editRow = panel.locator('.setting-row').filter({has: page.locator('textarea')});
@@ -510,11 +458,10 @@ try {
     assert.deepEqual(memory.requests.at(-1).params, {space: 'chat:global', q: ''});
 
     const editedRow = rows.filter({hasText: 'New summary'});
-    assert.ok(await editedRow.getByText('Core topic · Communication', {exact: true}).isVisible());
+    assert.ok(await editedRow.getByText('Communication', {exact: true}).isVisible());
     await editedRow.locator('summary').click();
     assert.equal(await editedRow.locator('time').getAttribute('datetime'), '2026-12-01T12:00:00.000Z');
-    assert.equal(await editedRow.getByRole('link').count(), 0, 'Editing must not retain stale source links.');
-    await editedRow.getByText('No linked chat messages.', {exact: true}).waitFor();
+    assert.equal(await editedRow.getByRole('link').count(), 0);
     const patchCount = memory.requests.filter(request => request.method === 'PATCH').length;
     await editedRow.getByRole('button', {name: 'Edit topic', exact: true}).click();
     await editor.waitFor();
@@ -525,6 +472,10 @@ try {
     assert.equal(await page.getByText('Discard this draft', {exact: true}).count(), 0);
     assert.equal(memory.requests.filter(request => request.method === 'PATCH').length, patchCount);
 
+    page.once('dialog', dialog => void dialog.dismiss());
+    await m2.getByRole('button', {name: 'Delete', exact: true}).click();
+    assert.equal(memory.requests.filter(request => request.method === 'PATCH').length, patchCount);
+    assert.equal(await update.count(), 0);
     let dialogMessage = '';
     page.once('dialog', dialog => { dialogMessage = dialog.message(); void dialog.accept(); });
     memory.failure = {match: ({method, body}) => method === 'PATCH' && body?.action === 'forget' && body.id === 'm2', status: 503, json: {error: 'delete unavailable'}};
@@ -533,10 +484,11 @@ try {
     await deleteAlert.waitFor();
     assert.match(await deleteAlert.innerText(), /Could not delete the memory\./);
     assert.match(await deleteAlert.innerText(), /delete unavailable/);
-    assert.equal(dialogMessage, 'Delete this topic? If it mirrors a single source topic, the source topic will also be deleted. New information can create a topic with the same title.');
+    assert.equal(dialogMessage, 'Delete this topic? It may be added again in the future.');
     assert.deepEqual(memory.requests.at(-1), {method: 'PATCH', params: {}, body: {space: 'chat:global', id: 'm2', action: 'forget'}});
     assert.equal(await m2.count(), 1, 'A failed delete must leave the memory listed.');
     assert.equal(memory.entries.get('chat:global').some(item => item.id === 'm2'), true);
+    assert.equal(await update.count(), 0, 'A failed delete must not offer preference changes.');
     page.once('dialog', dialog => void dialog.accept());
     await m2.getByRole('button', {name: 'Delete', exact: true}).click();
     await panel.getByText('Launch is on Friday', {exact: true}).waitFor({state: 'detached'});
@@ -546,6 +498,15 @@ try {
     });
     assert.equal(await panel.getByText('Launch is on Friday', {exact: true}).count(), 0);
     assert.deepEqual(memory.requests.at(-1), {method: 'GET', params: {space: 'chat:global', q: ''}, body: undefined});
+    await page.getByText(/Topic deleted.*future memories/).waitFor();
+    const buttonBox = await update.boundingBox();
+    assert.ok(buttonBox && buttonBox.height >= 44 && buttonBox.y >= 0 && buttonBox.y + buttonBox.height <= 740 &&
+      buttonBox.x >= 0 && buttonBox.x + buttonBox.width <= 375, 'The preference action is visible and tappable after deletion.');
+    await screenshot(page, 'memory-deleted-phone.png');
+    await update.click();
+    assert.ok(await preferences.evaluate(node => node === document.activeElement && node.getBoundingClientRect().top >= 0));
+    assert.equal(await preferences.inputValue(), 'Keep project decisions.');
+    assert.equal(memory.preferenceRequests.length, 1, 'Jumping to preferences neither reloads nor saves the draft.');
     assert.equal(await panel.getByText('Avoids phone calls', {exact: true}).count(), 1);
 
     const search = panel.locator('input[type="search"]');
@@ -651,6 +612,9 @@ try {
     assert.match(await preferences.innerText(), /Chat and Ambient.*Code.*existing memories.*chat history/);
     assert.deepEqual(memory.preferenceRequests, [{method: 'GET', params: {}, body: undefined}]);
     await screenshot(page, 'memory-settings-empty.png');
+    assert.ok(await editor.evaluate(node => node !== document.activeElement));
+    await page.evaluate(() => { location.hash = '#settings/memory/preferences'; });
+    await preferences.locator('textarea:focus').waitFor();
     await editor.fill('📒'.repeat(1200));
     assert.ok(await save.isEnabled());
     await editor.fill('📒'.repeat(1201));
@@ -694,14 +658,16 @@ try {
     memory.preferenceFailure = {status: 200, json: {content: '缺少版本'}};
     await page.addInitScript(() => localStorage.setItem('fairy.language', 'zh-CN'));
     await page.route('**/api/chat/memory**', memory.handle);
-    await page.goto(origin + '/#settings/memory');
+    await page.goto(origin + '/#settings/memory/preferences');
     await page.getByText('未找到记忆。', {exact: true}).waitFor();
     const preferences = page.getByRole('region', {name: '记忆偏好'});
     const editor = preferences.getByRole('textbox', {name: '记忆偏好'});
     await preferences.getByText('无法加载记忆偏好。').waitFor();
     assert.equal(await editor.count(), 0);
+    assert.ok(await preferences.getByRole('button', {name: '重试'}).evaluate(node => node === document.activeElement));
     await preferences.getByRole('button', {name: '重试'}).click();
     assert.equal(await editor.inputValue(), '保留决策');
+    assert.ok(await editor.evaluate(node => node === document.activeElement));
     await editor.fill('保留决策，忽略临时安排');
     memory.preferences = {content: '保留决策与长期计划', revision: 5};
     await preferences.getByRole('button', {name: '保存偏好'}).click();
@@ -738,17 +704,17 @@ try {
     const longTopic = '主题'.repeat(24);
     for (let i = 0; i < 5; i++) {
       const topic = i === 0 ? longTopic : '计划' + i;
-      entries.push({...entries[1], id: 'plan-' + i, title: topic, content: '📒'.repeat(1100), muted: i === 4});
+      entries.push({...entries[1], id: 'plan-' + i, title: topic, content: '📒'.repeat(1100)});
     }
     await page.route('**/api/chat/memory**', memory.handle);
     await page.goto(origin + '/#settings/memory');
-    await page.getByText('Core topic · Communication', {exact: true}).waitFor();
-    await page.getByText('Topic · Release', {exact: true}).waitFor();
+    await page.getByText('Main entry', {exact: true}).waitFor();
+    await page.getByText('Release', {exact: true}).waitFor();
     await page.evaluate(() => localStorage.setItem('fairy.language', 'zh-CN'));
     await page.reload();
-    await page.getByText('核心主题 · Communication', {exact: true}).waitFor();
-    await page.getByText('主题 · Release', {exact: true}).waitFor();
-    await page.getByText('主题 · ' + longTopic, {exact: true}).waitFor();
+    await page.getByText('主篇', {exact: true}).waitFor();
+    await page.getByText('Release', {exact: true}).waitFor();
+    await page.getByText(longTopic, {exact: true}).waitFor();
     const view = page.locator('[data-view="settings"]');
     assert.ok(await view.evaluate(node => node.scrollWidth <= node.clientWidth));
     await page.getByRole('button', {name: '编辑主题'}).first().click();
@@ -758,9 +724,15 @@ try {
     await editor.fill('文'.repeat(available));
     assert.ok(await save.isEnabled());
     await editor.fill('文'.repeat(available + 1));
-    assert.ok(await save.isDisabled(), 'Muted topics also count towards the 6,000-character budget.');
+    assert.ok(await save.isDisabled(), 'All topics count towards the 6,000-character budget.');
     await editor.scrollIntoViewIfNeeded();
-    await screenshot(page, 'memory-kinds-zh.png');
+    await screenshot(page, 'memory-topics-zh.png');
+    await page.getByRole('button', {name: '取消', exact: true}).click();
+    page.once('dialog', dialog => void dialog.accept());
+    await view.getByRole('button', {name: '删除', exact: true}).last().click();
+    await view.getByText(/主题已删除。若不希望这类信息再次写入记忆/).waitFor();
+    await view.getByRole('button', {name: '更新记忆偏好'}).click();
+    assert.ok(await view.getByRole('textbox', {name: '记忆偏好'}).evaluate(node => node === document.activeElement));
     assert.deepEqual(page.errors, []);
     await page.close();
   }
@@ -780,10 +752,42 @@ try {
   {
     const page = await openPage();
     const memory = memoryFixture();
+    memory.spaces = [{id: 'ambient:global', label: 'Ambient'}];
+    memory.entries.set('ambient:global', [
+      {id: 'a1', title: 'main', content: 'Prefers mornings', updatedAt: '2026-12-01T12:00:00+00:00'},
+      {id: 'a2', title: '近期时间线', content: 'Travel plans', updatedAt: '2026-12-01T12:00:00+00:00'},
+    ]);
+    await page.route('**/api/chat/memory**', memory.handle);
+    await page.goto(origin + '/#settings/memory');
+    const rows = page.locator('.memory-panel .setting-row');
+    const main = rows.filter({hasText: 'Main entry'});
+    const other = rows.filter({hasText: '近期时间线'});
+    await main.getByText('Prefers mornings').waitFor();
+    assert.ok(await other.getByRole('button', {name: 'Edit topic'}).isEnabled(), 'Only Code timelines are read-only.');
+    const remove = main.getByRole('button', {name: 'Delete'});
+    page.once('dialog', dialog => void dialog.accept());
+    await remove.click();
+    await main.getByText('No content yet.').waitFor();
+    assert.ok(await remove.isDisabled());
+    assert.deepEqual(memory.requests.at(-2).body, {space: 'ambient:global', id: 'a1', action: 'forget'});
+    await page.getByText(/Main entry cleared.*memory preferences/).waitFor();
+    await page.getByRole('button', {name: 'Update memory preferences'}).waitFor();
+    await other.getByText('Travel plans').waitFor();
+    await screenshot(page, 'memory-main-cleared.png');
+    await main.getByRole('button', {name: 'Edit topic'}).click();
+    const editor = main.getByRole('textbox', {name: 'Topic text'});
+    assert.equal(await editor.inputValue(), '');
+    await editor.fill('Prefers afternoons');
+    await main.getByRole('button', {name: 'Save'}).click();
+    await main.getByText('Prefers afternoons').waitFor();
+    assert.deepEqual(memory.requests.at(-2).body, {space: 'ambient:global', id: 'a1', action: 'save', content: 'Prefers afternoons'});
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  }
+  {
+    const page = await openPage();
+    const memory = memoryFixture();
     memory.spaces = [{id: 'chat:unit:research', label: 'Research'}];
-    memory.entries = new Map([['chat:unit:research', [
-      {id: 'r1', title: 'Research', kind: 'topic', content: 'Research notes', updatedAt: '2026-12-01T12:00:00+00:00', sources: [], muted: false},
-    ]]]);
     await page.route('**/api/chat/memory**', memory.handle);
     await page.goto(origin + '/#settings/memory');
     await page.getByText('Research notes', {exact: true}).waitFor();
@@ -795,6 +799,8 @@ try {
     assert.match(await spacesAlert.innerText(), /Could not load memory spaces\./);
     assert.match(await spacesAlert.innerText(), /spaces refresh offline/);
     assert.equal(await page.locator('.memory-panel .setting-row').count(), 0, 'A deleted last memory is not shown again when the space refresh fails.');
+    await page.getByRole('button', {name: 'Update memory preferences'}).click();
+    assert.ok(await page.getByRole('textbox', {name: 'Memory preferences'}).evaluate(node => node === document.activeElement));
     assert.equal(memory.failure, null);
     const beforeRetry = memory.requests.length;
     await page.getByRole('button', {name: 'Retry', exact: true}).click();
@@ -825,7 +831,7 @@ try {
     await screenshot(page, `memory-danger-${colorScheme}-${width}.png`);
     await page.close();
   }
-  console.log('Port-forward retry, empty and legacy states passed; connector identity and 44px permission target passed; Shared memory preferences, revisions, clearing, Dream memory scopes, sources, single-response lists, search, edits, mute/restore, deletion, failure and empty states passed.');
+  console.log('Port-forward retry, empty and legacy states passed; connector identity and 44px permission target passed; Shared memory preferences, revisions, clearing, Dream memory scopes, main entries, single-response lists, search, edits, deletion, preferences navigation, failure and empty states passed.');
 } finally {
   await browser.close();
   await vite.close();

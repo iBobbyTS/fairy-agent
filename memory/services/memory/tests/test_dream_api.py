@@ -49,19 +49,19 @@ class DreamBoundaryTest(unittest.TestCase):
             self.assertEqual(self.send("summary", role, data)[0], 403)
         self.assertEqual(self.send("summary", "chat", data | {"model": "other"})[0], 400)
         self.engine.generate.assert_not_called()
-        self.engine.generate.return_value = {"sentences": ["A."]}
-        self.assertEqual(self.send("summary", "chat", data), (200, {"sentences": ["A."]}))
-        self.assertEqual(self.engine.generate.call_args.args[1], {"space": "chat:summary", "answer": "A. B."})
+        self.engine.generate.return_value = {"summary": "一。二。三。四。"}
+        self.assertEqual(self.send("summary", "chat", data), (200, {"summary": "一。二。三。四。"}))
+        self.assertEqual(self.engine.generate.call_args.args[1], "A. B.")
         self.engine.generate.return_value = {"sentences": ["Made up."]}
         self.assertEqual(self.send("summary", "chat", data)[0], 503)
         self.engine.request.assert_not_called()
 
-    def test_extractive_summary_can_exceed_target_but_not_hard_limit(self):
-        for size, expected in ((320, 200), (321, 503)):
-            text = "甲" * (size - 1) + "。"
-            self.engine.generate.return_value = {"sentences": [text]}
-            self.assertEqual(self.send("summary", "chat", {"assistant": text})[0], expected)
-            self.assertIn("220", self.engine.generate.call_args.args[0])
+    def test_summary_is_free_prose_with_a_hard_utf16_limit(self):
+        for text, expected in (("甲" * 320, 200), ("甲" * 321, 503), ("🌙" * 160, 200), ("🌙" * 160 + ".", 503),
+                               ("token=do-not-store", 503), ("[redacted]", 503), (None, 503)):
+            self.engine.generate.return_value = {"summary": text}
+            self.assertEqual(self.send("summary", "chat", {"assistant": "An answer."})[0], expected)
+            self.assertIn("320 UTF-16", self.engine.generate.call_args.args[0])
 
     def test_no_role_elevation(self):
         for invalid in ("legacy" * 5, "unknown"):
@@ -94,12 +94,15 @@ class DreamBoundaryTest(unittest.TestCase):
 
     def test_evidence_and_mutations(self):
         evidence = dict(scope="abc", user="hello", assistant="", threadId="thread", eventId="one", at=1)
-        for change in ({"user": ""}, {"scope": "a\nb"}, {"at": True}, {"user": "a" * 12001},
+        for change in ({"user": ""}, {"scope": "a\nb"}, {"at": True}, {"user": "a" * 65_537},
                        {"user": "\ud800"}, {"tool": "test"}):
             self.assertEqual(self.send("ingest", "chat", evidence | change)[0], 400)
         self.assertEqual(self.send("update", "chat", {"space": "s", "action": "forget"})[0], 400)
         self.assertEqual(self.send("update", "chat", {"space": "s", "id": "x", "action": []})[0], 400)
         self.engine.request.assert_not_called()
+        large = dict(evidence, user="甲" * 65_536, assistant="🌙" * 65_536)
+        self.assertEqual(self.send("ingest", "chat", large), (200, {"ok": True}))
+        self.assertEqual(self.engine.request.call_args.args[-1], large)
         self.assertEqual(self.send("ingest", "ambient", evidence | {"user": "api_key=test_secret"}), (200, {"ok": True}))
         self.assertEqual(self.engine.request.call_args.args[-1]["user"], "[redacted]")
         self.engine.request.side_effect = RuntimeError("secret data")
@@ -154,14 +157,14 @@ class DreamBoundaryTest(unittest.TestCase):
             with self.subTest(change=list(change)):
                 self.assertEqual(self.send("update", "chat", data | change)[0], 400)
         self.assertEqual(self.send("update", "ambient", data)[0], 403)
-        self.assertEqual(self.send("update", "chat", data), (200, {"ok": True, "sources": []}))
+        self.assertEqual(self.send("update", "chat", data), (200, {"ok": True}))
         query = dict(space=data["space"], query="题")
         status, result = self.send("list", "chat", query)
         self.assertEqual(status, 200)
         self.assertEqual(set(result), {"items"})
         item, = result["items"]
-        self.assertEqual(item, dict(id=item["id"], title=title, content=content, kind="topic",
-                                    updatedAt=item["updatedAt"], sources=[], muted=False))
+        self.assertEqual(item, dict(id=item["id"], title=title, content=content,
+                                    updatedAt=item["updatedAt"]))
         self.assertEqual(datetime.fromisoformat(item["updatedAt"]).utcoffset(), timedelta(0))
 
         identity = dict(space=data["space"], id=item["id"])
@@ -177,10 +180,9 @@ class DreamBoundaryTest(unittest.TestCase):
         dream, = context["dreams"]
         self.assertEqual(set(dream), {"id", "version", "text"})
         self.assertEqual((dream["id"], dream["text"]), (data["space"], f"【{title}】新正文"))
-        for action, muted in (("mute", True), ("unmute", False)):
-            self.assertEqual(self.send("update", "chat", identity | {"action": action})[0], 200)
-            self.assertIs(self.send("list", "chat", query)[1]["items"][0]["muted"], muted)
-            self.assertEqual(self.send("context", "chat", prompt), (200, {"dreams": []} if muted else context))
+        for action in ("mute", "unmute"):
+            self.assertEqual(self.send("update", "chat", identity | {"action": action})[0], 400)
+            self.assertEqual(self.send("context", "chat", prompt), (200, context))
         forget = dict(**identity, action="forget")
         self.assertEqual(self.send("update", "chat", forget)[0], 200)
         self.assertEqual(self.send("update", "chat", forget)[0], 404)
@@ -219,7 +221,7 @@ class DreamScheduleTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
 
         def ignore_changes(system, payload):
-            return {"items": [], "ignored": [row["ref"] for row in payload["changes"]]}
+            return {"items": {}}
 
         self.model = Mock(side_effect=ignore_changes)
         self.store = DreamStore(Path(folder.name) / "dreams", self.model)
@@ -268,7 +270,9 @@ class DreamScheduleTest(unittest.TestCase):
         self.assertEqual(self.waits.get(timeout=5), 1)
         self.store.request("chat", "move", dict(threadId="t", scope="b"))
         self.assertIsNone(self.waits.get(timeout=5))
-        self.assertEqual(self.model.call_args.args[1]["space"], "chat:unit:b")
+        self.assertNotIn("space", self.model.call_args.args[1])
+        with self.store._db() as db:
+            self.assertEqual(db.execute("SELECT day FROM spaces WHERE id='chat:unit:b'").fetchone()[0], DAY)
 
     def test_restart_runs_overdue_then_wakes_exactly_at_local_midnight(self):
         os.environ["TZ"] = "CST-8"
@@ -284,10 +288,11 @@ class DreamScheduleTest(unittest.TestCase):
         self.start(tick=advance)
         self.assertEqual(self.waits.get(timeout=5), 0.25)
         self.assertIsNone(self.waits.get(timeout=5))
-        self.assertEqual([[r["at"] for r in c.args[1]["changes"]]
-                          for c in self.model.call_args_list], [["1970-01-01 23:59"], ["1970-01-02 00:00"]])
-        self.assertEqual([c.args[1]["currentDate"] for c in self.model.call_args_list],
-                         ["1970-01-02 23:59", "1970-01-03 00:00"])
+        first, second = (c.args[1] for c in self.model.call_args_list)
+        self.assertEqual(first["date"], "1970-01-01")
+        self.assertEqual(second["date"], "1970-01-02")
+        self.assertEqual(first["conversations"], [{"会话1": [["23:59", "sample", ""]]}])
+        self.assertEqual(second["conversations"], [{"会话1": [["00:00", "sample", ""]]}])
 
     def test_clock_jumps_past_midnight_without_writes_or_polling_sqlite(self):
         self.ingest("today", DAY)
@@ -329,7 +334,7 @@ class DreamScheduleTest(unittest.TestCase):
         self.assertIsNone(self.waits.get(timeout=5))
         self.assertIsNone(self.waits.get(timeout=5))
         self.model.assert_called_once()
-        self.assertEqual(self.model.call_args.args[1]["space"], "chat:global")
+        self.assertEqual(self.model.call_args.args[1]["notebooks"], [{"brand": "blue"}])
         self.store.request("chat", "update", dict(space="chat:unit:a", action="save",
                                                   title="brand", content="green"))
         self.assertEqual(self.waits.get(timeout=5), 1)
@@ -352,9 +357,8 @@ class DreamScheduleTest(unittest.TestCase):
         backoff.assert_called_once_with(300)
         self.assertNotIn("private", log.getvalue())
         self.assertEqual(self.model.call_count, 2)
-        self.assertEqual([r["at"] for r in self.model.call_args.args[1]["changes"]],
-                         ["1970-01-01 00:00", "1970-01-01 00:00"])
-        self.assertEqual([r["ref"] for r in self.model.call_args.args[1]["changes"]], ["1", "2"])
+        self.assertEqual(self.model.call_args.args[1]["conversations"],
+                         [{"会话1": [["00:00", "sample", ""], ["00:00", "sample", ""]]}])
 
     def test_shutdown_interrupts_backoff_after_deadline_read_error(self):
         def backoff(stop, timeout):
@@ -476,7 +480,7 @@ class DreamProjectionTest(unittest.TestCase):
             self.assertEqual(send.call_count, 2)
 
     def test_subscription_uses_only_selected_model_and_final_message(self):
-        config = dict(revision="v1", provider="openai-codex", model="gpt-6.3-astra", reasoningEffort="high",
+        config = dict(revision="v1", contextWindow=1000000, provider="openai-codex", model="gpt-6.3-astra", reasoningEffort="high",
                       credential=dict(type="oauth", access="test", accountId="account", expires=2**48))
         api = self.configured(MEMORY_MODEL_PROJECTION=str(self.projection))
         def stream(status):
@@ -534,13 +538,13 @@ class DreamProjectionTest(unittest.TestCase):
         return api
 
     def test_projection_supplies_url_model_and_key_and_is_reread(self):
-        first = {"revision": "1", "url": "http://127.0.0.1:9101/chat/completions",
+        first = {"revision": "1", "contextWindow": 1048576, "url": "http://127.0.0.1:9101/chat/completions",
                  "model": "project-model-one", "apiKey": "project-secret-one"}
         self.projection.write_text(json.dumps(first), encoding="utf-8")
         api = self.configured(MEMORY_MODEL_PROJECTION=str(self.projection))
         request = self.request(api)
         self.assert_projected(request, first["url"], first["model"], first["apiKey"])
-        second = {"revision": "2", "url": "http://localhost:9102/chat/completions",
+        second = {"revision": "2", "contextWindow": 32768, "url": "http://localhost:9102/chat/completions",
                   "model": "project-model-two", "apiKey": "project-secret-two"}
         self.projection.write_text(json.dumps(second), encoding="utf-8")
         request = self.request(api)
@@ -567,7 +571,7 @@ class DreamProjectionTest(unittest.TestCase):
 
     def test_missing_empty_or_invalid_fields_are_unavailable(self):
         key = "projection-field-secret-key"
-        complete = {"revision": "1", "url": "http://127.0.0.1:9101/chat/completions",
+        complete = {"revision": "1", "contextWindow": 65536, "url": "http://127.0.0.1:9101/chat/completions",
                     "model": "project-model", "apiKey": key}
         cases = []
         for field in complete:
@@ -575,6 +579,8 @@ class DreamProjectionTest(unittest.TestCase):
             del missing[field]
             cases.append(("missing-" + field, missing))
             cases.append(("empty-" + field, complete | {field: ""}))
+        for bad in (0, -1, 3.5, True, "100000"):
+            cases.append(("window-" + str(bad), complete | {"contextWindow": bad}))
         cases.append(("invalid-url", complete | {"url": "http://example.com/api"}))
         for name, projection in cases:
             with self.subTest(case=name):

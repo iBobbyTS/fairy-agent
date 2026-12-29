@@ -13,12 +13,16 @@ import Tools, { defineTool } from '@deepseek-ai/dsh-tools';
 import * as native from '@deepseek-ai/dsh-tool-registry-native';
 import { answerSummaries } from '../dist/host/answer-summary.mjs';
 import { dreamClient } from '../dist/host/dream-client.mjs';
+import { PUBLISH_PART, publishAnswerPart } from '../dist/host/published-answer.mjs';
+import { buildTranscript } from '../dist/host/projection.mjs';
+import { searchableMessages } from '../dist/host/search.mjs';
 import { captureTurn } from '../dist/host/memory-turn.mjs';
 
 const conclusion = '只有经过审核，才可以发布。';
 const caveat = '不能跳过最后一步。';
 const answer = conclusion + '这是背景信息。'.repeat(60) + caveat;
-const selection = JSON.stringify([conclusion, caveat]);
+const paraphrase = '先完成审核。然后才能发布。最后一步也要执行。不能省略。';
+const selection = JSON.stringify({ summary: paraphrase });
 const text = value => ({ type: 'block-end', index: 0, block: { type: 'text', text: value } });
 const stop = { type: 'finish', reason: { kind: 'stop' } };
 const tool = { type: 'block-end', index: 0, block: { type: 'tool-call', name: 'lookup', id: 'lookup', arguments: '{}' } };
@@ -42,7 +46,11 @@ async function fixture(t, reply, memory) {
     }
   }
   ctx.llm.registerAdapter(['synthetic'], new Synthetic());
-  const journal = { user() {}, ingest: input => deliveries.push(input), canSummarize: () => true,
+  const journal = { user() {}, ingest(input, waiting) {
+    const row = { ...input };
+    deliveries.push(row);
+    if (waiting) return (summary = '') => { row.assistant = summary; };
+  }, canSummarize: () => true,
     summary: (input, result) => summaries.push({ id: input.messageId, result }) };
   const indexed = [];
   const jobs = answerSummaries(ctx, journal, memory, (...args) => indexed.push(args));
@@ -66,7 +74,7 @@ async function fixture(t, reply, memory) {
   return { ctx, agent, requests, summaries, deliveries, calls, send, envelopes, jobs, indexed };
 }
 
-test('real agent loop forks the final request after tool use without stalling the answer or changing session history', async t => {
+test('real agent loop summarizes isolated safe prose after tool use without stalling the answer or changing session history', async t => {
   const gate = Promise.withResolvers();
   const { agent, send, requests, deliveries, summaries, calls, envelopes, indexed } = await fixture(t, async function* (options, n) {
     if (n === 1) { yield tool; yield { type: 'finish', reason: { kind: 'tool-calls' } }; return; }
@@ -74,7 +82,7 @@ test('real agent loop forks the final request after tool use without stalling th
       await gate.promise;
       yield { type: 'reasoning-delta', index: 1, text: 'never publish this' };
       yield text(selection);
-    } else yield text(n === 2 ? answer : 'Direct reply.');
+    } else yield text(n === 2 ? answer + '\n```js\nprivateCode()\n```' : 'Direct reply.');
     yield stop;
   });
   await send();
@@ -83,33 +91,42 @@ test('real agent loop forks the final request after tool use without stalling th
   assert.ok(isAgentLoopRequest(envelopes[1]) && !isAgentLoopRequest(envelopes[2]));
   assert.equal(auxiliary.purpose, 'chat-answer-summary');
   assert.equal(auxiliary.maxTokens, undefined);
-  assert.equal(auxiliary.sessionId, agent.id);
+  assert.equal(auxiliary.sessionId, undefined);
   assert.notEqual(main.signal, auxiliary.signal);
   assert.ok(main.messages.some(m => m.role === 'tool'));
-  for (const key of ['provider', 'model', 'reasoningEffort', 'temperature', 'tools', 'toolHistory', 'sessionId']) {
-    assert.deepEqual(auxiliary[key], main[key]);
-  }
-  assert.deepEqual(auxiliary.messages.slice(0, -2), main.messages);
+  assert.equal(auxiliary.provider, main.provider);
+  assert.equal(auxiliary.model, main.model);
+  assert.equal(auxiliary.tools, undefined);
+  assert.equal(auxiliary.toolHistory, undefined);
+  assert.equal(auxiliary.messages.length, 1);
+  assert.equal(auxiliary.messages[0].role, 'user');
+  assert.deepEqual(auxiliary.messages[0].content, [{ type: 'text', text: answer }]);
+  assert.doesNotMatch(JSON.stringify(auxiliary), /Question|lookup|hidden history|privateCode|isolated-answer/);
+  assert.match(auxiliary.system, /about three short sentences; use more if needed/);
+  assert.match(auxiliary.system, /Target 200–240 characters including spaces/);
+  assert.match(auxiliary.system, /320 UTF-16 code units/);
   const events = agent.session.snapshotEvents();
-  assert.deepEqual(auxiliary.messages.at(-2), events.findLast(e => e.type === 'assistant/message').data.message);
-  assert.equal(auxiliary.messages.at(-1).role, 'user');
-  assert.deepEqual(deliveries.map(d => d.assistant), [answer]);
+  assert.deepEqual(deliveries.map(d => [d.user, d.assistant]), [['Question', '']]);
   assert.deepEqual(summaries, []);
   gate.resolve();
   await tick();
-  assert.deepEqual(summaries, [{ id: deliveries[0].messageId, result: conclusion + ' ' + caveat }]);
-  assert.deepEqual(indexed, [[agent.id, answer, conclusion + ' ' + caveat]]);
+  assert.deepEqual(summaries, [{ id: deliveries[0].messageId, result: paraphrase }]);
+  assert.deepEqual(indexed, [[agent.id, answer, paraphrase]]);
+  assert.deepEqual(deliveries.map(d => d.assistant), [paraphrase]);
   assert.deepEqual(agent.session.snapshotEvents(), events);
   await send();
   assert.equal(requests.length, 4);
   assert.equal(summaries.at(-1).result, 'Direct reply.');
-  assert.doesNotMatch(JSON.stringify(requests[3].messages), /extractive summary|never publish this|answerSummary/);
+  assert.doesNotMatch(JSON.stringify(requests[3].messages), /Summarize only|never publish this|answerSummary/);
   assert.deepEqual(calls, ['lookup']);
 });
 
-test('summary cannot invoke tools, quote other messages, drop negation, accept a partial response or retry', async t => {
-  const attempts = [tool, text('["Question"]'), text('["跳过最后一步。"]'), text(selection), null];
-  const { send, summaries, requests, calls } = await fixture(t, async function* (options) {
+test('local summary rejects tool calls, unsafe prose, invalid formats, oversize or partial replies without retries', async t => {
+  const attempts = [tool, text('["Question"]'), text('not JSON'), ...['', 'token=example', '<think>hidden</think>',
+    '```js\nprivateCode()\n```', '🌱'.repeat(160) + '。', '\ud800'].map(summary => text(JSON.stringify({ summary }))),
+    text(selection), null];
+  const count = attempts.length;
+  const { send, summaries, requests, calls, deliveries } = await fixture(t, async function* (options) {
     if (!options.purpose) {
       yield { type: 'block-end', block: { type: 'reasoning', text: 'hidden thinking' }, index: 1 };
       yield text(answer); yield stop; return;
@@ -119,12 +136,14 @@ test('summary cannot invoke tools, quote other messages, drop negation, accept a
     yield block;
     yield attempts.length === 1 ? { type: 'finish', reason: { kind: 'max-tokens' } } : stop;
   });
-  for (let i = 0; i < 5; i++) await send();
-  assert.equal(requests.length, 10);
+  for (let i = 0; i < count; i++) await send();
+  assert.equal(requests.length, count * 2);
+  assert.equal(deliveries.length, count);
+  assert.ok(deliveries.every(d => d.user === 'Question' && d.assistant === ''));
   assert.deepEqual(calls, []);
   assert.deepEqual(summaries, []);
   for (const request of requests.filter(r => r.purpose)) {
-    assert.deepEqual(request.messages.at(-2).content, [{ type: 'text', text: answer }]);
+    assert.deepEqual(request.messages[0].content, [{ type: 'text', text: answer }]);
   }
 });
 
@@ -147,7 +166,7 @@ test('route changes abort only the auxiliary stream and discard a late result', 
 
 test('Memory sees only the complete final prose through the authenticated summary route, never the agent prefix', async t => {
   const exact = conclusion + '🌱'.repeat(65_536 - conclusion.length - caveat.length - 1) + '。' + caveat;
-  const remote = t.mock.method(globalThis, 'fetch', async () => Response.json({ sentences: [conclusion, caveat] }));
+  const remote = t.mock.method(globalThis, 'fetch', async () => Response.json({ summary: paraphrase }));
   const { send, requests, summaries, calls, deliveries } = await fixture(t, async function* (_, n) {
     if (n === 1) { yield tool; yield { type: 'finish', reason: { kind: 'tool-calls' } }; return; }
     yield { type: 'block-end', block: { type: 'reasoning', text: 'hidden thinking' }, index: 1 };
@@ -156,11 +175,12 @@ test('Memory sees only the complete final prose through the authenticated summar
   }, dreamClient('https://memory.invalid', 'fixture'));
   await send();
   await tick();
-  assert.equal(deliveries[0].assistant.length, 12_000);
-  assert.deepEqual(summaries.map(s => s.result), [conclusion + ' ' + caveat]);
-  await send(); // One code point too long: never truncate the answer or reuse the local provider.
+  assert.equal(deliveries[0].assistant, paraphrase);
+  assert.deepEqual(summaries.map(s => s.result), [paraphrase]);
+  await send(); // Oversize: no partial summary request or provider fallback.
+  assert.equal(deliveries[1].assistant, '');
   await send();
-  assert.deepEqual(summaries.map(s => s.result), [conclusion + ' ' + caveat, 'Short reply.']);
+  assert.deepEqual(summaries.map(s => s.result), [paraphrase, 'Short reply.']);
   assert.equal(requests.length, 4);
   assert.deepEqual(calls, ['lookup']);
   assert.equal(remote.mock.callCount(), 1);
@@ -172,55 +192,46 @@ test('Memory sees only the complete final prose through the authenticated summar
   assert.deepEqual(JSON.parse(options.body), { assistant: exact });
 });
 
-test('Memory selections must be complete ordered sentences within 320 UTF-16 units; failures never fall back', async t => {
-  const long = '🌱'.repeat(160) + '。';
-  const background = '这是背景信息。';
-  const selections = [null, { sentences: [1] }, { sentences: [] }, { sentences: ['跳过最后一步。'] },
-    { sentences: [caveat, conclusion] }, { sentences: [conclusion, conclusion] }, { sentences: [long] },
-    { sentences: [conclusion, background, background, caveat] }, { sentences: [conclusion, background, caveat] }];
+test('Memory returns a safe paraphrase up to 320 UTF-16 units; failures never fall back', async t => {
+  const limit = '🌱'.repeat(160);
+  const selections = [null, { sentences: [conclusion] }, { summary: 1 }, { summary: '' }, { summary: 'password: TEST' },
+    { summary: '<think>hidden</think>' }, { summary: limit + '。' }, { summary: limit }, { summary: paraphrase }];
   const remote = t.mock.method(globalThis, 'fetch', async () => {
     const data = selections.shift();
     return data ? Response.json(data) : new Response(null, { status: 503 });
   });
   const { send, summaries, requests } = await fixture(t, async function* () {
-    yield text(answer + long); yield stop;
+    yield text(answer); yield stop;
   }, dreamClient('https://memory.invalid', 'fixture'));
   const count = selections.length;
   for (let i = 0; i < count; i++) await send();
   await tick();
   assert.equal(remote.mock.callCount(), count);
   assert.equal(requests.length, count);
-  assert.deepEqual(summaries.map(s => s.result), [[conclusion, background, caveat].join(' ')]);
+  assert.deepEqual(summaries.map(s => s.result), [limit, paraphrase]);
 });
 
-test('the summary target guides generation without sending replies that fit the hard limits', async t => {
-  const atTarget = '甲'.repeat(219) + '。';
-  const above = '乙'.repeat(220) + '。';
-  const atLimit = '丙'.repeat(319) + '。';
+test('short safe answers bypass generation regardless of sentence count and count emoji as two units', async t => {
+  const limit = '🌱'.repeat(160);
   const short = '一。二。三。四。';
-  const replies = [atTarget, above, atLimit, atLimit + '补充。', short];
-  const selections = [[atLimit], ['一。', '二。', '三。', '四。']];
-  const { send, requests, summaries } = await fixture(t, async function* (options) {
-    yield text(options.purpose ? JSON.stringify(selections.shift()) : replies.shift()); yield stop;
-  });
-  for (let i = 0; i < 3; i++) await send();
-  assert.equal(requests.length, 3);
-  await send();
-  await send();
-  await tick();
-  assert.deepEqual(summaries.map(s => s.result), [atTarget, above, atLimit, atLimit]);
-  const auxiliary = requests.filter(r => r.purpose);
-  assert.equal(auxiliary.length, 2);
-  assert.match(auxiliary[0].messages.at(-1).content[0].text, /220/);
-});
-
-test('short multi-sentence answers require validated extraction through Memory too', async t => {
-  const { send, summaries } = await fixture(t, async function* () {
-    yield text('备选一。备选二。选择第二项。仅限这次。'); yield stop;
-  }, { summary: async () => ['选择第二项。', '仅限这次。'] });
-  await send();
-  await tick();
-  assert.deepEqual(summaries.map(s => s.result), ['选择第二项。 仅限这次。']);
+  const aboveTarget = '甲'.repeat(300);
+  for (const remote of [false, true]) {
+    const replies = [short, aboveTarget, limit, limit + '。'];
+    let calls = 0;
+    const memory = remote ? { summary: async () => { calls++; return paraphrase; } } : undefined;
+    const { send, requests, summaries } = await fixture(t, async function* (options) {
+      yield text(options.purpose ? selection : replies.shift()); yield stop;
+    }, memory);
+    await send();
+    await send();
+    await send();
+    assert.equal(requests.length, 3);
+    assert.equal(calls, 0);
+    await send();
+    await tick();
+    assert.equal(calls + requests.filter(r => r.purpose).length, 1);
+    assert.deepEqual(summaries.map(s => s.result), [short, aboveTarget, limit, paraphrase]);
+  }
 });
 
 test('model updates and withdrawals discard Memory results even if the service ignores abort', async t => {
@@ -239,9 +250,57 @@ test('model updates and withdrawals discard Memory results even if the service i
   assert.equal(pending.length, 2);
   for (const { signal, gate } of pending) {
     assert.equal(signal.aborted, true);
-    gate.resolve([conclusion]);
+    gate.resolve(paraphrase);
   }
   await tick();
   assert.deepEqual(indexed, []);
   assert.deepEqual(summaries, []);
 });
+
+for (const remote of [true, false]) {
+  test(`summary uses the same assembled final as Chat, including early published parts (${remote ? 'Memory' : 'local'})`, async t => {
+    const opening = '先给出平衡建议。' + '首段已确认的约束。'.repeat(34);
+    const middle = '第二段来自已发布的结论。';
+    const tail = '这是最终的补充。';
+    const complete = [opening, middle, tail].join('\n\n');
+    const requestsToMemory = [];
+    const client = remote ? dreamClient('https://memory.invalid', 'fixture') : undefined;
+    if (remote) t.mock.method(globalThis, 'fetch', async (url, options) => {
+      assert.equal(url, 'https://memory.invalid/v1/dream/summary');
+      requestsToMemory.push(JSON.parse(options.body));
+      return Response.json({ summary: paraphrase });
+    });
+    const publish = (id, markdown) => ({ type: 'block-end', index: 0, block: { type: 'tool-call',
+      name: PUBLISH_PART, id, arguments: JSON.stringify({ markdown }) } });
+    const parts = [publish('opening', opening), tool, publish('second', middle)];
+    const run = await fixture(t, async function* (options, n) {
+      if (n <= parts.length) {
+        yield parts[n-1]; yield { type: 'finish', reason: { kind: 'tool-calls' } }; return;
+      }
+      if (options.purpose) yield text(selection);
+      else {
+        yield { type: 'reasoning-delta', index: 1, text: 'not an answer' };
+        yield text(tail);
+      }
+      yield stop;
+    }, client);
+    run.ctx.tools.register(publishAnswerPart);
+    await run.send();
+    await tick();
+    const events = run.agent.session.snapshotEvents();
+    const rendered = buildTranscript(events, { busy: false }).rows.filter(row => row.role === 'assistant');
+    assert.deepEqual(rendered.map(row => row.text), [complete]);
+    assert.equal(searchableMessages(events).at(-1).text, complete);
+    assert.deepEqual(run.calls, ['lookup']);
+    const auxiliary = run.requests.filter(req => req.purpose);
+    if (remote) {
+      assert.deepEqual(requestsToMemory, [{ assistant: complete }]);
+      assert.equal(auxiliary.length, 0);
+    } else {
+      assert.equal(auxiliary.length, 1);
+      assert.deepEqual(auxiliary[0].messages[0].content, [{ type: 'text', text: complete }]);
+    }
+    assert.deepEqual(run.deliveries.map(d => d.assistant), [paraphrase]);
+    assert.deepEqual(run.indexed.map(([, raw, summary]) => [raw, summary]), [[complete, paraphrase]]);
+  });
+}

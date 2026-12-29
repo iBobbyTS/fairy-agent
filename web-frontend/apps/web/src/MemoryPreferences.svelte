@@ -17,6 +17,30 @@
   let conflict = $state(false);
   let saved = $state(false);
   let error = $state<SettingsKey>();
+  let editor = $state<HTMLTextAreaElement>();
+  let retry = $state<HTMLButtonElement>();
+  let focusPending = $state(false);
+
+  export function focusEditor() {
+    if (busy) {
+      focusPending = true;
+      return;
+    }
+    const target = error === 'memoryPreferencesLoadFailed' ? retry : editor;
+    target?.focus({preventScroll: true});
+    target?.scrollIntoView({block: 'center'});
+  }
+
+  $effect(() => {
+    if (focusPending && !busy) {
+      focusPending = false;
+      focusEditor();
+    }
+  });
+
+  function focusFromRoute() {
+    if (location.hash === '#settings/memory/preferences') focusEditor();
+  }
 
   function useCurrent(value: Preferences) {
     current = value;
@@ -64,13 +88,18 @@
     void request({content, revision: current.revision});
   }
 
-  onMount(() => { void request(); });
+  onMount(() => {
+    void request();
+    focusFromRoute();
+  });
 </script>
+
+<svelte:window onhashchange={focusFromRoute} />
 
 <SettingsSection title={t('memoryPreferences')} surface>
   {#if current}
     <p class="setting-hint" id="preferences-hint">{t('memoryPreferencesHint')}</p>
-    <textarea class="setting-control" rows="3" aria-label={t('memoryPreferences')} placeholder={t('memoryPreferencesExample')}
+    <textarea bind:this={editor} class="setting-control" rows="3" aria-label={t('memoryPreferences')} placeholder={t('memoryPreferencesExample')}
       aria-describedby="preferences-hint preferences-count" aria-invalid={count > limit} disabled={busy}
       bind:value={draft} oninput={() => { saved = false; if (error !== 'memoryPreferencesLoadFailed') error = undefined; }}></textarea>
     <SettingsActions>
@@ -85,7 +114,8 @@
   {#if error}<p class="setting-feedback" role="alert">{t(error)}</p>{/if}
   {#if error === 'memoryPreferencesLoadFailed'}
     <SettingsActions>
-      <button class="setting-button secondary" type="button" onclick={() => void request()}>{t('retry')}</button>
+      <button bind:this={retry} class="setting-button secondary" type="button"
+        onclick={() => { focusPending = true; void request(); }}>{t('retry')}</button>
     </SettingsActions>
   {:else if !current}
     <p class="setting-hint" role="status">{t('moduleLoading')}</p>

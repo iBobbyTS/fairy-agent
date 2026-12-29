@@ -4,15 +4,18 @@ Private Dream service using Python and SQLite. Chat settings provide owner manag
 
 ## Test
 
-From `memory/`, run the standard-library tests with Python 3.12 or newer. They use temporary databases and model fixtures.
+From `memory/`, use Python 3.12 or newer and install the pinned local tokenizer runtime. They use temporary databases and model fixtures.
 
 ```sh
-(cd services/memory && python3 -B -m unittest discover -s tests)
+cd services/memory
+python3 -m venv .venv
+.venv/bin/python -m pip install --only-binary=:all: -r requirements.txt
+.venv/bin/python -B -m unittest discover -s tests
 ```
 
 ## Build the NAS image
 
-Build from a clean `memory/` checkout on the build machine. The image contains only the Python service; the host port in [NAS Compose](services/memory/compose.nas.yaml) is loopback-only.
+Build from a clean `memory/` checkout on the build machine. The image contains the Python service and its offline tokenizer; the host port in [NAS Compose](services/memory/compose.nas.yaml) is loopback-only.
 
 ```sh
 release=v0.1.0

@@ -11,19 +11,13 @@
 
   let {apiBase}: {apiBase: string} = $props();
 
-  type Source = {threadId: string; branchId: string; messageId: number; observedAt: number};
-  const kindLabels = {
-    core: 'memoryKindCore', topic: 'memoryKindTopic',
-    overview: 'memoryKindOverview', goals: 'memoryKindGoals',
-    structure: 'memoryKindStructure', timeline: 'memoryKindTimeline',
-  } as const;
-  type Entry = {
-    id: string; title: string; content: string; updatedAt: string; sources: Source[]; muted: boolean;
-    kind: keyof typeof kindLabels;
-  };
+  type Entry = {id: string; title: string; content: string; updatedAt: string};
+  const editableCodeTitles = new Map<string, SettingsKey>([
+    ['项目简介', 'memoryCodeOverview'], ['近期目标', 'memoryCodeGoals'], ['目录导航', 'memoryCodeStructure'],
+  ]);
   type Space = {id: string; label: string};
-  type Change = {action: 'save'; content: string} | {action: 'mute' | 'unmute' | 'forget'};
-  const actionErrors = {save: 'memorySaveFailed', mute: 'memoryMuteFailed', unmute: 'memoryUnmuteFailed', forget: 'memoryDeleteFailed'} as const;
+  type Change = {action: 'save'; content: string} | {action: 'forget'};
+  const actionErrors = {save: 'memorySaveFailed', forget: 'memoryDeleteFailed'} as const;
   type ActionError = {id: string; key: SettingsKey; detail: string};
 
   let spaces = $state<Space[]>([]);
@@ -39,6 +33,8 @@
   let error = $state<SettingsKey>();
   let detail = $state('');
   let actionError = $state<ActionError>();
+  let deleted = $state<SettingsKey>();
+  let preferences = $state<ReturnType<typeof MemoryPreferences>>();
   let t = $derived(settingsTranslator($language));
   let codeProject = $derived(space.startsWith('code:unit:'));
   let draftLength = $derived(Array.from(draft.trim()).length);
@@ -61,6 +57,10 @@
 
   function showActionError(id: string, key: SettingsKey, cause: unknown) {
     actionError = {id, key, detail: cause instanceof Error ? cause.message : ''};
+  }
+
+  function reveal(node: HTMLElement) {
+    node.scrollIntoView({block: 'nearest'});
   }
 
   function shortId(value: string) {
@@ -174,6 +174,7 @@
 
   function selectSpace(value: unknown) {
     if (typeof value !== 'string' || value === space || busy || pending || editing) return;
+    deleted = undefined;
     clearActionError();
     space = value;
     void load();
@@ -182,18 +183,27 @@
   function search(event: SubmitEvent) {
     event.preventDefault();
     if (busy || pending || editing) return;
+    deleted = undefined;
     void load();
   }
 
+  function isMain(entry: Entry) {
+    return !codeProject && entry.title === 'main';
+  }
+
+  function isTimeline(entry: Entry) {
+    return codeProject && entry.title === '近期时间线';
+  }
+
   function topicLabel(entry: Entry) {
-    const label = kindLabels[entry.kind];
-    if (!label) return entry.title;
-    return codeProject ? t(label) : `${t(label)} · ${entry.title}`;
+    if (isMain(entry)) return t('memoryMain');
+    if (isTimeline(entry)) return t('memoryCodeTimeline');
+    const label = codeProject && editableCodeTitles.get(entry.title);
+    return label ? t(label) : entry.title;
   }
 
   function canEdit(entry: Entry) {
-    return codeProject ? ['overview', 'goals', 'structure'].includes(entry.kind)
-      : entry.kind === 'core' || entry.kind === 'topic';
+    return !codeProject || editableCodeTitles.has(entry.title);
   }
 
   function canSave(entry: Entry) {
@@ -203,6 +213,7 @@
 
   function startEdit(entry: Entry) {
     if (busy || pending || editing || !canEdit(entry)) return;
+    deleted = undefined;
     editing = entry.id;
     draft = entry.content;
     actionError = undefined;
@@ -218,7 +229,8 @@
   async function mutate(entry: Entry, change: Change) {
     if (busy || pending) return;
     if (change.action === 'save' && !canSave(entry)) return;
-    if (change.action === 'forget' && !window.confirm(t('confirmDeleteMemory'))) return;
+    deleted = undefined;
+    if (change.action === 'forget' && !window.confirm(t(isMain(entry) ? 'confirmClearMain' : 'confirmDeleteMemory'))) return;
     const selectedSpace = space;
     pending = entry.id;
     clearActionError(entry.id);
@@ -226,13 +238,14 @@
       const result = await request<{ok?: unknown}>(undefined, {space: selectedSpace, id: entry.id, ...change});
       if (result?.ok !== true) throw new Error();
       if (selectedSpace !== space) return;
-      if (change.action === 'mute' || change.action === 'unmute') {
-        items = items.map(item => item.id === entry.id ? {...item, muted: change.action === 'mute'} : item);
-      } else if (change.action === 'forget' && items.length === 1) {
+      if (change.action === 'forget') {
+        deleted = codeProject ? 'memoryCodeDeleted' : isMain(entry) ? 'memoryMainCleared' : 'memoryDeleted';
+      }
+      if (change.action === 'forget' && items.length === 1) {
         items = [];
         await init();
       } else {
-        // Edits can change sources, the timestamp and whether the topic matches the search.
+        // Edits can change the timestamp and whether the topic matches the search.
         await load();
       }
     } catch (cause) {
@@ -248,7 +261,17 @@
 {#if enabled === false}
   <p class="setting-hint">{t('memoryDisabled')}</p>
 {:else if enabled}
-  <div class="preferences"><MemoryPreferences {apiBase} /></div>
+  <div class="preferences"><MemoryPreferences {apiBase} bind:this={preferences} /></div>
+  {#if deleted}
+    <div class="deletion" use:reveal>
+      <span role="status">{t(deleted)}</span>
+      <SettingsActions>
+        <button class="setting-button" type="button" onclick={() => { preferences?.focusEditor(); deleted = undefined; }}>
+          {t('updateMemoryPreferences')}
+        </button>
+      </SettingsActions>
+    </div>
+  {/if}
   {#if !spaces.length}
     <p class="setting-hint">{t('noMemorySpaces')}</p>
   {:else}
@@ -267,7 +290,7 @@
           {#each items as entry (entry.id)}
             <SettingsRow stacked>
               <span class="memory-topic">{topicLabel(entry)}</span>
-              {#if entry.kind === 'timeline'}
+              {#if isTimeline(entry)}
                 <span class="setting-hint">{t('memoryTimelineHint')}</span>
               {/if}
               {#if editing === entry.id}
@@ -286,28 +309,10 @@
               {:else}
                 <details>
                   <summary>
-                    <span class="memory-content">{entry.content}</span>
-                    {#if entry.muted}<span class="memory-badge">{t('memoryMuted')}</span>{/if}
+                    <span class="memory-content">{entry.content || t('memoryEmptyContent')}</span>
                   </summary>
-                  <div class="memory-detail">
-                    <p class="setting-hint"><TimeText value={entry.updatedAt} locale={$language} /></p>
-                    {#if space.startsWith('chat:')}
-                      <p class="memory-sources-label">{t('memorySources')}</p>
-                      {#if entry.sources.length}
-                        <ul class="memory-source-links">
-                          {#each entry.sources as source, index}
-                            <li><a href={`#chat/${source.threadId}/${source.branchId}/${source.messageId}`}>{t('openSourceMessage', {index: index + 1})}</a></li>
-                          {/each}
-                        </ul>
-                      {:else}
-                        <p class="setting-hint">{t('noMemorySources')}</p>
-                      {/if}
-                    {/if}
-                  </div>
+                  <p class="setting-hint"><TimeText value={entry.updatedAt} locale={$language} /></p>
                 </details>
-              {/if}
-              {#if entry.muted && editing !== entry.id}
-                <p class="setting-hint memory-muted-hint">{t('memoryMutedHint')}</p>
               {/if}
               {#if editing === entry.id}
                 <SettingsActions>
@@ -321,9 +326,7 @@
                     <button class="setting-button secondary" type="button" disabled={busy || Boolean(pending) || Boolean(editing)}
                       onclick={() => startEdit(entry)}>{t('editMemory')}</button>
                   {/if}
-                  <button class="setting-button secondary" type="button" disabled={busy || Boolean(pending) || Boolean(editing)}
-                    onclick={() => void mutate(entry, {action: entry.muted ? 'unmute' : 'mute'})}>{entry.muted ? t('restoreMemory') : t('muteMemory')}</button>
-                  <button class="setting-button danger" type="button" disabled={busy || Boolean(pending) || Boolean(editing)}
+                  <button class="setting-button danger" type="button" disabled={!entry.content || busy || Boolean(pending) || Boolean(editing)}
                     onclick={() => void mutate(entry, {action: 'forget'})}>{t('delete')}</button>
                 </SettingsActions>
               {/if}
@@ -351,6 +354,7 @@
 
 <style>
   .preferences {margin-bottom:16px}
+  .deletion {display:grid;gap:8px;margin-bottom:16px;overflow-wrap:anywhere}
   .memory-panel {display:grid;gap:12px}
   .memory-controls,.memory-search {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
   .memory-search input {flex:1;min-width:0}
@@ -358,15 +362,9 @@
   .memory-topic {font-weight:600;overflow-wrap:anywhere}
   summary {cursor:pointer;overflow-wrap:anywhere}
   .memory-content {white-space:pre-wrap}
-  .memory-badge {display:inline-block;margin-inline-start:6px;padding:1px 7px;border:1px solid var(--agent-border-strong);border-radius:999px;font-size:.78rem;font-weight:500;vertical-align:middle;color:var(--agent-text-muted)}
-  .memory-detail {display:grid;gap:6px;margin-top:6px}
-  .memory-detail p {margin:0}
-  .memory-sources-label {font-size:.875rem;font-weight:600}
-  .memory-source-links {display:grid;gap:4px;margin:0;padding:0;list-style:none}
+  details p {margin:6px 0 0}
   .memory-edit {display:grid;gap:6px;min-width:0}
   .memory-edit label {font-weight:600}
   .memory-edit .over-limit {color:var(--agent-danger)}
   .memory-edit textarea {min-width:0}
-  .memory-muted-hint {margin:0}
-  a {color:inherit}
 </style>

@@ -4,8 +4,7 @@ from dream_rank import choose
 
 
 def topic(name, text, *, at=1):
-    return dict(id=name, title=name, normalized=name.casefold(), kind="topic",
-                at=at, content=text)
+    return dict(title=name, at=at, content=text)
 
 
 class DreamRankTest(unittest.TestCase):

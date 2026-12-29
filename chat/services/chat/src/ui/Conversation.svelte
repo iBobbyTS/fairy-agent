@@ -30,7 +30,7 @@
   import { artifactKey } from './artifact-links';
 
   let { header, path, apiBase, catalog, onThread, onTitle, onFork, branches, branchId, preferred, versionAnchor, onVersion, requestedMessage, onFiles,
-    firstMessage, firstChoice, onFirstMessage, notice }: {
+    firstMessage, firstChoice, onFirstMessage, onMemoryPreferences, notice }: {
     header: Snippet;
     path: string;
     requestedMessage?: SearchTarget;
@@ -48,6 +48,7 @@
     firstMessage?: Extract<MessageRow, { role: 'user' }>;
     firstChoice?: ModelChoice;
     onFirstMessage?: () => void;
+    onMemoryPreferences?: () => void;
     // Something outside this conversation that the user should see where they work, with what can be done about it.
     notice?: { text: string; action?: { label: string; run: () => void } };
   } = $props();
@@ -833,6 +834,11 @@
           </li>
         {:else if row.role === 'artifact' || row.role === 'save-error'}
           <li class="ac-message ac-assistant" data-message={row.id}>{@render documentResult(row)}</li>
+        {:else if row.role === 'memory-forgotten'}
+          <li class="ac-message ac-assistant" data-message={row.id}>
+            <AssistantNotice text={$t(chatText.memoryForgotten)}
+              action={onMemoryPreferences ? { label: $t(chatText.editMemoryPreferences), run: onMemoryPreferences } : undefined} />
+          </li>
         {:else if row.role === 'scheduled'}
           <li class="ac-message ac-assistant" data-message={row.id}>
             <ScheduleCard task={row.task} apiBase={apiBase} />

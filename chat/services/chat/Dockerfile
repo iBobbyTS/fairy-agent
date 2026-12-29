@@ -38,6 +38,9 @@ RUN --mount=type=cache,target=/root/.npm npm ci --workspace agent-chat --include
     && ln -s /opt/fairy/dsh/node_modules/@deepseek-ai node_modules/@deepseek-ai \
     && mkdir -p node_modules/.bin \
     && ln -s /usr/local/bin/dsh node_modules/.bin/dsh
+# Same MIT-licensed DeepSeek V4 tokenizer as Memory, outside this build context.
+ADD --chmod=0444 --checksum=sha256:8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/resolve/60d8d70770c6776ff598c94bb586a859a38244f1/tokenizer.json /app/services/chat/runtime/tokenizer/tokenizer.json
+ADD --chmod=0444 --checksum=sha256:f2c6c602815669d292889e5be8c802f2ed950653b77999b1584e8e6aed25d040 https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/resolve/60d8d70770c6776ff598c94bb586a859a38244f1/LICENSE /app/services/chat/runtime/tokenizer/LICENSE
 COPY --from=build /app/services/chat/dist ./services/chat/dist
 COPY services/chat/runtime ./services/chat/runtime
 COPY services/chat/executor/broker-target.mjs ./services/chat/executor/

@@ -3,6 +3,7 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { frozenReferences, referenceBlock } from '../dist/host/chat-references.mjs';
 import { createChatSearch, historyRequest } from '../dist/host/chat-search.mjs';
 import { ThreadStore } from '../dist/host/store.mjs';
 
@@ -65,6 +66,23 @@ test('unfiled recall follows a visible bounded source, including when a caller s
   assert.equal(quoted.sources[0].id, ref);
   assert.equal((await search.readExcerpt({ chat_id: id(1), references }, signal())).hit.excerpt, quoted.hit.excerpt);
   await assert.rejects(search.readExcerpt({ chat_id: id(1), references, message_id: 11 }, signal()), { status: 404 });
+});
+
+test('date context is local to the displayed search batch, never lost on standalone excerpt reads', async t => {
+  const when = (day, minute) => new Date(2026, 0, day, 9, minute, 59).getTime();
+  const { search, directory } = setup([thread(1, [[1, when(1, 2), 'user', 'Topic one'],
+    [2, when(2, 3), 'user', 'Topic two'], [3, when(2, 4), 'user', 'Topic three']])]);
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { hits, refs } = await search.search({ query: 'Topic' }, signal());
+  const dates = ['2026-01-02 09:04', '09:03', '2026-01-01 09:02'];
+  assert.deepEqual(hits.map(hit => hit.date), dates);
+  const block = referenceBlock(refs);
+  const frozen = frozenReferences([{ type: 'text', text: 'context' }, ...block]);
+  assert.deepEqual(frozen.map(ref => ref.date), dates);
+  assert.deepEqual(referenceBlock(frozen), block);
+  assert.equal(refs[1].date, '2026-01-02 09:03');
+  const { hit } = await search.readExcerpt({ ref: hits[1].id }, signal(), key => refs.find(ref => ref.id === key));
+  assert.equal(hit.date, refs[1].date);
 });
 
 test('search finds literal text in messages and titles, and cites each hit with a stable source id', async () => {

@@ -683,14 +683,17 @@ export function startHttp(ctx: Context, chat: ChatRoutes) {
         return json(res, 200, await memoryAdmin.manage(space, query));
       }
       if (path === '/api/chat/memory' && method === 'PATCH') {
-        const { space, id, action, content } = await body(req);
-        if (typeof space !== 'string' || !space || typeof id !== 'string' || !id.trim()) {
+        const input = await body(req);
+        const { space, id, action, content } = input;
+        const fields = action === 'save' ? ['space', 'id', 'action', 'content'] : ['space', 'id', 'action'];
+        if (Object.keys(input).some(key => !fields.includes(key)) ||
+            typeof space !== 'string' || !space || typeof id !== 'string' || !id.trim()) {
           throw new HttpError(400, 'Choose a memory to update.');
         }
         if (action === 'save' && typeof content === 'string' && content.trim()) {
           return json(res, 200, await chat.memoryAdmin.update({ space, id, action, content: content.trim() }));
         }
-        if (action === 'forget' || action === 'mute' || action === 'unmute') {
+        if (action === 'forget') {
           return json(res, 200, await chat.memoryAdmin.update({ space, id, action }));
         }
         throw new HttpError(400, 'Invalid memory change.');

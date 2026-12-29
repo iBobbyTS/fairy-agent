@@ -23,7 +23,7 @@ const sensitive = [
 ];
 const opaque = /[a-z0-9_+/=-]{40,}/i;
 const command = /^(?:git|npm|pnpm|yarn|curl|python3?|node)\s|^(?:select|insert|update|delete)\s+\S.*\s(?:from|into|set)\s/i;
-const code = /(?:^|\s)(?:import|export|def|class|function|const|let|var|package|interface|struct|return)\s+[\w*{]+|[{};]|=>|\w\(|^(?:#include|diff --git|@@|[+\-]{3}|\$ |#!|<\/?\w+)|\w\s*(?:=|:=)\s*\S/i;
+const code = /(?:^|\s)(?:import|export|def|class|function|const|let|var|package|interface|struct|return)\s+[\w*{]+|[{}]|=>|^\s*(?:[\w$.]+\([^)]*\)\s*;?\s*$|(?:console\.log|print|printf)\()|^(?:#include|diff --git|@@|[+\-]{3}|\$ |#!|<\/?\w+)|\w\s*(?:=|:=)\s*\S/i;
 const location = /[a-z]+:\/\/[^\s)\]，。]+|(?:[a-z]:[\\/]|\\\\|~\/|\/(?:users|home|private|var|tmp|opt|etc|volumes)\/|(?<![\w}])\/(?=[\w.]))[^\s)\]，。]+/gi;
 const contact = /\b[\w.+-]{1,128}@[\w.-]+|(?:\d[ ().+-]*){10,}/g;
 
@@ -54,7 +54,7 @@ function prose(text: string, token: string, root?: string, injected?: string) {
     .filter(line => line && !command.test(line) && !code.test(line.replace(/\{[a-z_][a-z0-9_]*\}/gi, '')))
     .join('\n');
   if (plain.includes(token)) return '';
-  return Array.from(plain).slice(0, 12_000).join('').replace(/[\uD800-\uDFFF]/gu, '');
+  return Array.from(plain).slice(0, 65_536).join('').replace(/[\uD800-\uDFFF]/gu, '');
 }
 
 export function visibleProse(message: Message | undefined, user: boolean, token: string, root = '', injected?: string) {

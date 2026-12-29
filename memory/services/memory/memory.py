@@ -58,7 +58,7 @@ class MemoryHandler(BaseHTTPRequestHandler):
                 role == "chat" and operation in dream_api.MANAGEMENT or
                 operation == "preferences" and role in ("chat", "ambient")):
             raise RequestError(HTTPStatus.FORBIDDEN, "Unavailable operation")
-        data = self.read_json()
+        data = self.read_json(operation)
         try:
             dream_api.validate(operation, data)
             if operation == "summary":
@@ -75,14 +75,15 @@ class MemoryHandler(BaseHTTPRequestHandler):
             raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE, "Dream request unavailable") from None
         self.send_json(HTTPStatus.OK, result)
 
-    def read_json(self):
+    def read_json(self, operation):
         if self.headers.get_content_type() != "application/json":
             raise RequestError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Use application/json")
         lengths = self.headers.get_all("Content-Length", [])
         if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,8}", lengths[0]):
             raise RequestError(HTTPStatus.BAD_REQUEST, "A valid Content-Length is required")
         length = int(lengths[0])
-        if length > 320 * 1024:
+        limit = 2 * 1024 * 1024 if operation in ("ingest", "summary") else 320 * 1024
+        if length > limit:
             raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body is too large")
         try:
             return json.loads(self.rfile.read(length).decode("utf-8"))

@@ -4,6 +4,7 @@
 .DS_Store
 /.agent-work/
 __pycache__/
+/.venv/
 /data/
 /ui/node_modules/
 /ui/dist/

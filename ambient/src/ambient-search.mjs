@@ -6,6 +6,12 @@ export const HIT_RADIUS = 4;
 export const USER_REACH = 12;
 const hitCharacters = 600;
 const contextCharacters = 300;
+const localClock = new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeStyle: 'short' });
+function minute(instant) {
+  const at = Date.parse(instant);
+  return Number.isFinite(at) ? localClock.format(at) : undefined;
+}
+
 const defaultLimit = 8;
 const maxLimit = 20;
 
@@ -76,20 +82,24 @@ export function createAmbientSearch({ assistants, messages }) {
     const entry = list[index];
     const [start, end] = windowOf(list, index);
     const context = [];
+    let previousDay;
     let omitted = 0;
     for (let i = start; i <= end; i++) {
       const item = list[i];
       // Records the user does not see stand between two visible messages; the next one says how many.
       if (i > start) omitted += item.rawIndex - list[i - 1].rawIndex - 1;
-      context.push({ role: item.role, at: item.at,
+      const time = minute(item.at);
+      const day = time?.slice(0, 10);
+      context.push({ role: item.role, at: day && day === previousDay ? time.slice(11) : time,
         ...(item.text !== undefined ? { text: i === index ? excerpt(item.text, at) : clip(item.text, contextCharacters) } : {}),
         ...(item.card ? { card: item.card } : {}), ...(item.kind ? { kind: item.kind } : {}), ...(item.error ? { error: true } : {}),
         ...(item.source ? { source: item.source } : {}), ...(item.reply_to ? { reply_to: item.reply_to } : {}),
         ...(i === index ? { hit: true } : {}), ...(omitted ? { omitted_before: omitted } : {}) });
+      previousDay = day;
       omitted = 0;
     }
     return { ref: 'A-' + createHash('sha256').update(assistant.id + ':' + entry.id).digest('hex').slice(0, 8),
-      assistant_id: assistant.id, assistant_name: assistant.name, message_id: entry.id, role: entry.role, at: entry.at,
+      assistant_id: assistant.id, assistant_name: assistant.name, message_id: entry.id, role: entry.role, at: minute(entry.at),
       text: excerpt(entry.text, at), ...(titleMatch ? { title_match: true } : {}), context,
       ...(start === 0 ? { starts_conversation: true } : { omitted_before: start }),
       ...(end === list.length - 1 ? { ends_conversation: true } : { omitted_after: list.length - 1 - end }) };

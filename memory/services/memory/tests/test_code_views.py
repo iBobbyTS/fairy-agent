@@ -17,8 +17,6 @@ class Projects(unittest.TestCase):
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "notebook"
         self.clock = self.enterContext(patch("dreams.time.time", return_value=ms("2026-04-03") / 1000))
         self.store = DreamStore(self.path, self.generate)
-        self.topic = "工作台"
-        self.events = []
         self.calls = []
 
     def generate(self, system, payload):
@@ -33,8 +31,7 @@ class Projects(unittest.TestCase):
         changes = {"项目简介": "工作台是摄影选片工具。", "近期目标": "接下来支持打印。",
                    "目录导航": "编辑器入口位于 src/private/board.ts。"}
         self.ingest("".join(changes.values()) + "已新增批量导出。", "one")
-        self.reply = dict(items=[dict(title=k, content=v, refs=["1"], quotes=[v]) for k, v in changes.items()],
-                          events=[dict(kind="feature", title="批量导出", aspect="GUI", ref="1", quote="已新增批量导出。")])
+        self.reply = dict(items=changes, events=[["00:00", "feature", "GUI", "批量导出"]])
         self.assertEqual(self.store.run_due(ms("2026-04-02")), 0)
         self.assertEqual(len(self.calls), 1)  # no second Code global writer
 
@@ -66,7 +63,22 @@ class Projects(unittest.TestCase):
             self.assertNotIn("目录导航", public)
             self.assertNotIn("board.ts", self.view(role, "board.ts"))
             self.assertIn("批量导出", self.view(role, "导出"))
-        self.assertEqual({i["kind"] for i in self.manage()}, {"overview", "goals", "structure", "timeline"})
+        items = self.manage()
+        self.assertEqual({i["title"] for i in items}, {"项目简介", "近期目标", "目录导航", "近期时间线"})
+        for item in items:
+            self.assertEqual(set(item), {"id", "title", "content", "updatedAt"})
+
+    def test_reported_work_in_progress_can_revise_goals_but_not_the_timeline(self):
+        self.first()
+        progress = "正在联调打印，尚未完成。"
+        self.ingest(progress, "progress", "2026-04-02")
+        self.reply = dict(items={"近期目标": progress}, events=[])
+        self.assertEqual(self.store.run_due(ms("2026-04-03")), 0)
+        self.assertIn(progress, self.view("code"))
+        self.assertIn(progress, self.view("chat"))
+        timeline, = [item for item in self.manage() if item["title"] == "近期时间线"]
+        self.assertNotIn("打印", timeline["content"])
+        self.assertIn("批量导出", timeline["content"])
 
     def test_code_external_boundaries_hold_for_writes(self):
         self.first()
@@ -75,28 +87,26 @@ class Projects(unittest.TestCase):
                 self.store.request("chat", "update", dict(space="code:unit:/private/one", action="save", title=title,
                                                         content="src/private/board.ts"))
         self.ingest("已修改 src/private/board.ts", "bad", "2026-04-02")
-        self.reply = dict(items=[dict(title="近期目标", content="src/private/board.ts", refs=["1"])], events=[])
+        self.reply = dict(items={"近期目标": "src/private/board.ts"}, events=[])
         self.assertEqual(self.store.run_due(ms("2026-04-03")), 1)
         self.assertNotIn("board.ts", self.view("chat"))
         self.assertIn("支持打印", self.view("chat"))
 
-    def test_one_turn_may_support_several_spans_but_all_must_match(self):
-        self.ingest("已完成试点。", "m")
-        item = dict(title="近期目标", content="按计划继续项目，试点完成。", refs=["1"], quotes=["请继续项目", "伪造结果"])
-        self.reply = dict(items=[item], events=[])
-        self.assertEqual(self.store.run_due(ms("2026-04-02")), 1)
-        self.assertFalse(self.manage())
-        item["quotes"][1] = "已完成试点"
+    def test_model_classification_needs_no_literal_match_or_completion_verb(self):
+        self.ingest("打印试点结束，入口现可使用。", "pilot")
+        self.reply = dict(items={"近期目标": "打印试点完成，接下来完善用户引导。"},
+                          events=[["00:00", "feature", "GUI", "打印预览（试点）"]])
         self.assertEqual(self.store.run_due(ms("2026-04-02")), 0)
-        self.assertIn("试点完成", self.view("code"))
-        self.assertIn("试点完成", self.view("chat"))
+        self.assertIn("打印试点完成", self.view("code"))
+        self.assertIn("打印预览（试点）", self.view("chat"))
+        self.assertEqual(set(self.calls[0]), {"date", "previous", "conversations"})
+        self.assertEqual(self.calls[0]["previous"], {})
 
     def test_feature_and_followup_across_days_existing_fix_is_coarse(self):
         self.first()
         self.ingest("已修复批量导出新引入的卡顿。已修复弹窗失焦。", "two", "2026-04-02")
-        self.reply = dict(items=[], events=[dict(kind="regression", title="批量导出", aspect="性能",
-                                                 ref="1", quote="已修复批量导出新引入的卡顿。"),
-                                            dict(kind="fix", title="弹窗失焦", aspect="GUI", ref="1", quote="已修复弹窗失焦。")])
+        self.reply = dict(items={}, events=[["00:00", "regression", "性能", "批量导出"],
+                                            ["00:00", "fix", "GUI", "弹窗失焦"]])
         self.assertEqual(self.store.run_due(ms("2026-04-03")), 0)
         text = self.view("ambient")
         self.assertEqual(text.count("批量导出"), 1)
@@ -108,12 +118,12 @@ class Projects(unittest.TestCase):
     def test_closed_month_is_evicted_on_read_and_silent_midnight(self):
         self.first()
         self.assertEqual(self.store.next_due_ms(), ms("2026-04-03"))
-        self.reply = dict(items=[], events=[], weeklySummaries={"2026-03-30": "改进工作台批量导出。"})
+        self.reply = dict(items={}, events=[], weeklySummaries={"2026-03-30": "改进工作台批量导出。"})
         self.clock.return_value = ms("2026-04-09") / 1000
         self.assertEqual(self.store.run_due(ms("2026-04-09")), 0)
         self.assertIn("2026-03-30 至 2026-04-05", self.view("chat"))
-        self.assertEqual(self.calls[-1]["previous"], [])
-        self.assertEqual(self.calls[-1]["changes"], [])
+        self.assertEqual(self.calls[-1]["previous"], {})
+        self.assertEqual(self.calls[-1]["conversations"], [])
         self.assertNotIn("src/private", str(self.calls[-1]))
         self.assertEqual(self.store.run_due(ms("2026-04-10")), 0)
         self.clock.return_value = ms("2026-05-05") / 1000
@@ -128,34 +138,28 @@ class Projects(unittest.TestCase):
             self.assertFalse(db.execute("SELECT 1 FROM topics WHERE timeline IS NOT NULL").fetchone())
         self.assertEqual(len(self.calls), 2)
 
-
-    def test_completed_repairs_do_not_outlive_timeline_in_goals(self):
-        self.first()
-        self.ingest("已修复意外退出。", "fix", "2026-04-02")
-        self.reply = dict(events=[dict(kind="fix", title="意外退出", ref="1", aspect="运行时错误处理", quote="已修复意外退出。")],
-                          items=[dict(title="近期目标", refs=["1"], content="已修复意外退出。")])
-        self.assertEqual(self.store.run_due(ms("2026-04-03")), 1)
-        self.assertNotIn("意外退出", self.view("chat"))
-        self.reply["items"] = []
-        self.assertEqual(self.store.run_due(ms("2026-04-03")), 0)
-        self.assertIn("运行时错误处理", self.view("chat"))
-        self.assertNotIn("意外退出", self.view("code"))
-        self.assertIn("接下来支持打印", self.view("code"))
-
-    def test_ambiguous_or_unverified_events_cannot_consume_batch(self):
-        self.ingest("计划新增批量导出。", "plan")
-        self.reply = dict(items=[], events=[dict(kind="feature", title="批量导出", aspect="GUI", ref="1",
-                                                quote="新增批量导出")])
-        self.assertEqual(self.store.run_due(ms("2026-04-02")), 1)
-        self.assertFalse(self.view("chat"))
-        self.reply = dict(items=[], events=[], ignored=["1"])
+    def test_event_format_and_safety_failures_roll_back_items(self):
+        self.ingest("已修复意外退出。", "fix")
+        self.reply = dict(items={"近期目标": "继续稳定性测试。"})
+        for bad in (None, [["00:00", "fix", "GUI"]], [["00:00", "feature", "GUI", "src/private/board.ts"]],
+                    [["00:00", "fix", "GUI", "密码:example"]]):
+            if bad is not None:
+                self.reply["events"] = bad
+            with self.subTest(bad=bad):
+                self.assertEqual(self.store.run_due(ms("2026-04-02")), 1)
+                self.assertFalse(self.manage())
+        self.reply["events"] = [["00:00", "fix", "运行时错误处理", "意外退出"]]
         self.assertEqual(self.store.run_due(ms("2026-04-02")), 0)
-        self.assertEqual(len(self.calls), 3)
+        self.assertIn("运行时错误处理", self.view("chat"))
+        self.assertNotIn("意外退出", self.view("chat"))
+        self.assertIn("继续稳定性测试", self.view("code"))
 
-    def test_owner_controls_do_not_require_rebuilding_projection(self):
+    def test_forget_timeline_withdraws_it_without_rebuilding_projection(self):
         self.first()
-        for action, present in (("mute", False), ("unmute", True), ("forget", False)):
-            self.store.request("chat", "update", dict(space="code:unit:/private/one", action=action, title="近期时间线"))
-            self.assertEqual("批量导出" in self.view("chat"), present)
-            self.assertEqual("批量导出" in self.view("ambient"), present)
-            self.assertIn("board.ts", self.view("code"))
+        result = self.store.request("chat", "update", dict(space="code:unit:/private/one", action="forget",
+                                                          title="近期时间线"))
+        self.assertEqual(result, {"ok": True})
+        self.assertNotIn("批量导出", self.view("chat"))
+        self.assertNotIn("批量导出", self.view("ambient"))
+        self.assertIn("board.ts", self.view("code"))
+        self.assertEqual(len(self.calls), 1)

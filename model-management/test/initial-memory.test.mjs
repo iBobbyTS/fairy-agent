@@ -6,9 +6,9 @@ import { join } from 'node:path';
 import { assignmentRevision, openAssignments } from '../src/assignments.mjs';
 
 const initial = { provider: 'opencode-go', model: 'deepseek-v4.1-flash', seedMemoryFromChat: true };
-const other = { id: 'deepseek-official:same', provider: 'deepseek-official', model: initial.model };
-const go = { id: initial.model, provider: initial.provider, model: initial.model };
-const first = { id: 'deepseek-official:first', provider: other.provider, model: 'first' };
+const other = { id: 'deepseek-official:same', provider: 'deepseek-official', model: initial.model, contextWindow: 65_536 };
+const go = { id: initial.model, provider: initial.provider, model: initial.model, contextWindow: 32_768 };
+const first = { id: 'deepseek-official:first', provider: other.provider, model: 'first', contextWindow: 16_384 };
 const catalog = [first, other, go];
 const empty = { models: [], defaultModel: null };
 const selection = id => ({ models: [id], defaultModel: id });
@@ -38,6 +38,17 @@ test('local opt-in uses only the compatible Chat default including its provider'
   assert.deepEqual(current({ model: unsupported.model }, [...catalog, unsupported]).memory, empty);
 });
 
+test('Memory requires a known positive context window for defaults and explicit assignments', async t => {
+  const path = await fixture(t);
+  const store = openAssignments(path, { ...initial, memoryModel: first.model });
+  for (const contextWindow of [undefined, null, 0, -1, 1.5, '8000', Number.MAX_SAFE_INTEGER + 1]) {
+    const entries = [go, { ...first, contextWindow }];
+    const defaults = store.current(entries);
+    assert.deepEqual(defaults.memory, empty);
+    assert.throws(() => store.update(entries, { ...defaults, memory: selection(first.id) }), /available model for Memory/);
+  }
+});
+
 test('local seeding never upgrades legacy assignments or replaces saved Memory choices', async t => {
   const path = await fixture(t);
   const saved = { chat: selection(go.id), ambient: empty };
@@ -51,9 +62,9 @@ test('Dream defaults to the exact subscription, preserves overrides and validate
   const path = await fixture(t);
   const model = 'gpt-6.3-astra';
   const id = 'openai-codex:' + model;
-  const astra = { id, model, provider: 'openai-codex', defaultEffort: 'medium',
+  const astra = { id, model, provider: 'openai-codex', contextWindow: 128_000, defaultEffort: 'medium',
     efforts: ['low', 'medium', 'high', 'xhigh'].map(id => ({ id })) };
-  const namesake = { id: 'deepseek-official:' + model, model, provider: other.provider, efforts: [{ id: 'max' }] };
+  const namesake = { id: 'deepseek-official:' + model, model, provider: other.provider, contextWindow: 65_536, efforts: [{ id: 'max' }] };
   const entries = [namesake, go, astra];
   const settings = overrides => openAssignments(path, { provider: go.provider, ...overrides });
   const defaults = settings().current(entries);

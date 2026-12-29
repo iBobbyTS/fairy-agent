@@ -31,9 +31,9 @@ class EvidenceBoundary(unittest.TestCase):
 
 class RecallBudget(unittest.TestCase):
     def test_cost_counts_ascii_runs_numbers_and_cjk(self):
-        self.assertEqual(dreams._tokens("data 档案:12345"), 2 + 2 + 1 + 2)
-        self.assertEqual(dreams._tokens("a" * 90), 90)
-        self.assertEqual(dreams._tokens("看图。\n"), 4)
+        self.assertEqual(dreams._tokens("data 档案:12345"), 6)
+        self.assertEqual(dreams._tokens("a" * 90), 12)
+        self.assertEqual(dreams._tokens("看图。\n"), 2)
 
     def test_final_whole_line_can_cross_target_but_not_hard_limit(self):
         budget = dreams._ContextBudget(600, 700)

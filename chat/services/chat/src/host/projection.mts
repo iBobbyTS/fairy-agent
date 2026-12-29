@@ -290,6 +290,7 @@ function artifactCard(meta: unknown): ArtifactCard | undefined {
 type Row = WorkRow | { id: number; role: 'delivery'; fileIds: string[] } | { id: number; role: 'tables'; tableId: string }
   | { id: number; role: 'artifact'; artifact: ArtifactCard; settledFor?: number }
   | { id: number; role: 'save-error'; title: string; settledFor?: number }
+  | { id: number; role: 'memory-forgotten' }
   | { id: number; role: 'scheduled'; task: ScheduleCard }
   | { id: number; role: 'user'; text: string; time: number; fileIds?: string[]; artifacts?: ArtifactCard[]; boundary?: number; canEdit: boolean; steering?: true; chatReferences?: HistorySource[] }
   | { id: number; role: 'assistant'; text: string; time: number; boundary?: number; continuationOf?: number; publishedParts?: number[]; partial?: true; canRegenerate: boolean; canFork?: true; savedMemory?: string; historySources?: HistorySource[]; checks?: AnswerCheck[] };
@@ -317,6 +318,7 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
   const evidence = new Map<string, string | null>();
   const python = new Set<ToolCallId>();
   const native = new Set<ToolCallId>();
+  const memoryCalls = new Set<ToolCallId>();
   const history = new Set<ToolCallId>();
   const artifactCalls = new Set<ToolCallId>();
   const scheduleCalls = new Set<ToolCallId>();
@@ -373,6 +375,7 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
       rows.push({ id: seq, role: 'assistant', text: data.text, time, canRegenerate: false });
     }
     if (type === 'turn/start') {
+      memoryCalls.clear();
       history.clear();
       previousAnswer = answerId;
       answerId = continuationOf = undefined;
@@ -457,6 +460,7 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
     }
     if (type === 'tool/call') {
       if (data.name === SEARCH_TOOL || data.name === 'web_fetch') web.set(data.callId, data.name);
+      if (data.name === UPDATE_MEMORY_TOOL) memoryCalls.add(data.callId);
       if (data.name === PYTHON_TOOL) python.add(data.callId);
       if (data.name === NATIVE_TOOL || data.name === 'imagegen') native.add(data.callId);
       // Older transcripts still need the recorded tool/result metadata to resolve citations.
@@ -472,6 +476,11 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
       }
     }
     if (type === 'tool/result' && !prunedReplacement(events, events[seq])) {
+      // Only host-issued presentation metadata from this turn can enable the fixed settings action.
+      if (memoryCalls.delete(data.message.source.callId) && !data.message.isError && turnStart &&
+          data.meta && typeof data.meta === 'object' && !Array.isArray(data.meta) && data.meta.kind === 'chat-memory-forgotten') {
+        rows.push({ id: seq, role: 'memory-forgotten' });
+      }
       const artifact = !data.message.isError && artifactCalls.has(data.message.source.callId) && artifactCard(data.meta);
       if (artifact) rows.push({ id: seq, role: 'artifact', artifact });
       const scheduled = !data.message.isError && scheduleCalls.has(data.message.source.callId) && scheduleCard(data.meta);

@@ -248,8 +248,7 @@ try {
         if (params.has('space')) assert.deepEqual(Object.fromEntries(params), {space: 'chat:global', q: ''});
         result = !params.has('space') ? {enabled: true, spaces: [{id: 'chat:global', label: 'All chats'}]}
           : {items: memoryDeleted ? [] : [{
-            id: 'm1', title: 'Preferences', kind: 'topic', content: 'A remembered preference', muted: false,
-            updatedAt: '2026-11-25T00:00:00+00:00', sources: [{threadId: 'thread-1', branchId: 'branch-1', messageId: 42, observedAt: 1760000000000}],
+            id: 'm1', title: 'main', content: 'A remembered preference', updatedAt: '2026-11-25T00:00:00+00:00',
           }]};
       }
       response.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(result));
@@ -2586,7 +2585,7 @@ try {
 
   await openFromMore(page, 'Settings');
   await page.getByRole('link', {name: 'Memory', exact: true}).click();
-  await page.getByText('Topic · Preferences', {exact: true}).waitFor();
+  await page.getByText('Main entry', {exact: true}).waitFor();
   const memoryPreferences = page.getByRole('region', {name: 'Memory preferences', exact: true});
   await memoryPreferences.getByRole('textbox').fill('Keep decisions');
   await memoryPreferences.getByRole('button', {name: 'Save preferences'}).click();
@@ -2595,11 +2594,20 @@ try {
     ['GET', '/api/chat/memory/preferences'], ['PUT', '/api/chat/memory/preferences'],
   ]);
   await page.getByText('A remembered preference').click();
-  assert.equal(await page.getByRole('link', {name: 'Open source message 1'}).getAttribute('href'),
-    '#chat/thread-1/branch-1/42');
+  assert.equal(await page.locator('.memory-panel a').count(), 0);
   page.once('dialog', dialog => dialog.accept());
   await page.getByRole('button', {name: 'Delete', exact: true}).click();
   await page.getByText('No memories found.').waitFor();
+  await page.getByRole('button', {name: 'Update memory preferences'}).click();
+  assert.ok(await memoryPreferences.getByRole('textbox').evaluate(node => node === document.activeElement));
+  assert.equal(await memoryPreferences.getByRole('textbox').inputValue(), 'Keep decisions');
+  await page.getByRole('link', {name: 'Back to Settings', exact: true}).click();
+  await page.getByRole('tab', {name: 'Chat', exact: true}).click();
+  await page.locator('.ac-layout[lang="en"]').waitFor();
+  await page.evaluate(() => { location.hash = '#settings/memory/preferences'; });
+  await memoryPreferences.getByRole('textbox').waitFor();
+  assert.ok(await memoryPreferences.getByRole('textbox').evaluate(node => node === document.activeElement));
+  assert.deepEqual(memoryRequests.filter(([method]) => method === 'PUT'), [['PUT', '/api/chat/memory/preferences']]);
   await page.getByRole('link', {name: 'Back to Settings', exact: true}).click();
   const settingsNavigation = page.getByRole('navigation', {name: 'Settings sections'});
   await settingsNavigation.getByRole('region', {name: 'Chat', exact: true})

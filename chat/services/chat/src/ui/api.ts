@@ -159,7 +159,8 @@ export interface Snapshot {
   rows: (MessageRow | WorkRow | { id: number; role: 'delivery'; files: ChatFile[] } |
     { id: number; role: 'tables' } | { id: number; role: 'artifact'; artifact: ArtifactCard; settledFor?: number }
     | { id: number; role: 'save-error'; title: string; settledFor?: number }
-  | { id: number; role: 'scheduled'; task: ScheduleCard })[];
+    | { id: number; role: 'memory-forgotten' }
+    | { id: number; role: 'scheduled'; task: ScheduleCard })[];
   before: number | null;
   replaceFrom?: number;
   queued: { id: string; text: string; files: ChatFile[]; artifacts?: RowArtifact[] }[];

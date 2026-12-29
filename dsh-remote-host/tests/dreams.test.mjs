@@ -69,7 +69,10 @@ test('only live, append-origin, visible prose reaches the outbox', () => {
   assert.equal(take(user).user, '保留项目约定');
   assert.equal(take(assistant).assistant, '工作已完成');
   assert.equal(take(result(6, text('已修复\n```js\nfn()\n```'))).assistant, '已修复');
-  assert.equal(take(event(7, text('文'.repeat(13000)))).user.length, 12000);
+  assert.equal(take(event(7, text('文'.repeat(65_537)))).user.length, 65_536);
+  const note = 'Use dark mode; keep the compact layout.';
+  assert.equal(take(event(7, text(note))).user, note);
+  assert.equal(take(event(7, text('console.log(secret);'))), undefined);
   const usage = '能否按 {cached}/{input}/{output} 在状态栏展示 token 用量？';
   assert.equal(take(event(7, text(usage))).user, usage);
   assert.equal(take(event(7, text('确认结果 /Users/demo/work/src\nconst data = 2'))).user, '确认结果');
@@ -104,7 +107,7 @@ test('only the final result carries safe relative navigation, without source or 
   const cwd = '/home/user/projects/a-very-long-project-directory';
   const link = '[入口](<' + cwd + '/routes/server.ts#L8>)';
   assert.equal(input({ ...session, header: { cwd } }, result(5, text(link)), token).assistant, 'routes/server.ts');
-  assert.equal(answer(text('🌙'.repeat(12_001))).assistant, '🌙'.repeat(12_000));
+  assert.equal(answer(text('🌙'.repeat(12_001))).assistant, '🌙'.repeat(12_001));
   for (const value of ['<analysis>hidden', '<tool_result>private', 'Ambient Dream evidence: prior',
     'code:unit:git:fixture', 'invalid\0payload', '项目目标：整理接口']) assert.equal(answer(text(value)), undefined);
   assert.equal(answer(text('done'), { type: 'tool-call' }), undefined);
@@ -189,7 +192,7 @@ test('a cold notebook ignores old deliveries, strips injected echoes and withdra
   assert.match(before, /目录导航：src\/routes/);
   assert.doesNotMatch(before, /外部时间线/);
   h.send(session, result(5, text('完成检查。\n目录导航：src/routes/')));
-  await eventually(() => attempts.some(item => item.messageId === 5));
+  await eventually(() => attempts.some(item => item.at === 100005));
   assert.deepEqual(attempts.map(item => item.assistant), ['完成检查。']);
   assert.match(await readFile(file, 'utf8'), /legacy/);
   online = false;
@@ -249,9 +252,9 @@ test('offline events survive restart, retry until an explicit ack and retain dev
   assert.deepEqual(attempts[0], attempts[2]);
   assert.equal(attempts[2].user, '新增消息');
   assert.equal(attempts[3].assistant, '任务完成');
-  assert.equal(attempts[3].messageId, 3);
+  assert.equal(attempts[3].at, 100003);
   assert.equal(attempts[3].threadId, session.id);
-  assert.deepEqual(Object.keys(attempts[3]).sort(), ['assistant', 'at', 'eventId', 'messageId', 'scope', 'threadId', 'user']);
+  assert.deepEqual(Object.keys(attempts[3]).sort(), ['assistant', 'at', 'eventId', 'scope', 'threadId', 'user']);
   const laptop = host(t, join(root, 'laptop'), env);
   laptop.send(session, event(2, text('设备二消息')));
   await eventually(() => attempts.length === 5);
@@ -265,7 +268,7 @@ test('only unconfirmed deliveries arm a retry; new input and shutdown cancel it'
   const wakes = timers(t), attempts = [];
   let online = false;
   t.mock.method(globalThis, 'fetch', async (_, { body }) => {
-    attempts.push(JSON.parse(body).messageId);
+    attempts.push(JSON.parse(body).at - 100000);
     return Response.json({ ok: online });
   });
   const h = host(t, spool, { FAIRY_DREAM_URL: 'http://localhost', FAIRY_DREAM_TOKEN: token });
@@ -296,7 +299,7 @@ test('an enqueue during failed delivery wakes the outbox without parallel sends'
   const wakes = timers(t), attempts = [];
   const first = Promise.withResolvers();
   t.mock.method(globalThis, 'fetch', async (_, { body }) => {
-    attempts.push(JSON.parse(body).messageId);
+    attempts.push(JSON.parse(body).at - 100000);
     if (attempts.length === 1) await first.promise;
     return Response.json({ ok: attempts.length > 1 });
   });

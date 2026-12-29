@@ -55,7 +55,7 @@ function outbox(ctx, path, post, controller) {
             if (!/^[0-9]+-[0-9]+-[a-f0-9]{64}[.]json$/.test(file))
                 continue;
             const source = join(path, file);
-            const entry = JSON.parse(await readFile(source, 'utf8'));
+            const { messageId: _localSequence, ...entry } = JSON.parse(await readFile(source, 'utf8'));
             const reply = await post('ingest', entry).catch(() => undefined);
             if (!reply || typeof reply !== 'object' || !('ok' in reply) || reply.ok !== true)
                 return false;

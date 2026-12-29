@@ -20,6 +20,10 @@ def ms(local):
     return int(datetime.fromisoformat(local).timestamp() * 1000)
 
 
+def turns(payload):
+    return [row for group in payload["conversations"] for rows in group.values() for row in rows]
+
+
 class WeeklyCode(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "topics"
@@ -37,17 +41,13 @@ class WeeklyCode(unittest.TestCase):
 
     def generate(self, system, payload):
         self.calls.append(payload)
-        result = dict(items=[], events=[], ignored=[])
-        for row in payload["changes"]:
-            ref = row["ref"]
-            sentence, _, navigation = row["assistant"].partition("。")
+        result = dict(items={}, events=[])
+        for stamp, _, answer in turns(payload):
+            sentence, _, navigation = answer.partition("。")
             if navigation:
-                result["items"].append(dict(title="目录导航", content=navigation, refs=[ref], quotes=[navigation]))
+                result["items"]["目录导航"] = navigation
             if sentence.startswith("已新增"):
-                result["events"].append(dict(ref=ref, kind="feature", aspect="GUI",
-                                             title=sentence.removeprefix("已新增"), quote=sentence + "。"))
-            else:
-                result["ignored"].append(ref)
+                result["events"].append([stamp, "feature", "GUI", sentence.removeprefix("已新增")])
         if "weeksToSummarize" in payload:
             result["weeklySummaries"] = self.summaries
         return result
@@ -78,11 +78,12 @@ class WeeklyCode(unittest.TestCase):
         self.ingest(SUNDAY + " 23:59:59", "批量归档")
         self.ingest(MONDAY, "图库预览")
         closing, = self.settle(MONDAY)
-        sunday, = closing["changes"]
+        sunday, = turns(closing)
         week, = closing["weeksToSummarize"]
         self.assertEqual((week["start"], week["end"]), (START, SUNDAY))
-        self.assertEqual(week["refs"], [sunday["ref"]])
-        self.assertIn("批量归档", sunday["assistant"])
+        self.assertEqual(set(week), {"start", "end", "days", "recentDates"})
+        self.assertEqual(closing["date"], SUNDAY)
+        self.assertEqual(sunday, ["23:59", "继续选片项目", "已新增批量归档。"])
         self.assertIn("相册导入", week["days"][START])
         self.assertNotIn("相册导入", closing["recent"])
         self.assertNotIn("图库预览", str(closing))
@@ -123,7 +124,9 @@ class WeeklyCode(unittest.TestCase):
         self.assertEqual(self.store.next_due_ms(), ms(MONDAY))
         self.summaries = {START: SUMMARY}
         retry, = self.settle(MONDAY)
-        self.assertEqual(retry["changes"], [])
+        self.assertEqual(retry["conversations"], [])
+        self.assertEqual(retry["previous"], {})
+        self.assertNotIn("date", retry)
         self.assertNotIn("album.py", str(retry))
         self.assertEqual(retry["weeksToSummarize"], failed[0]["weeksToSummarize"])
         self.assertIn(SUMMARY, self.view("ambient"))
@@ -140,18 +143,19 @@ class WeeklyCode(unittest.TestCase):
 
     def test_only_last_batch_seals_and_wrong_week_rolls_back_that_batch(self):
         self.ingest(SUNDAY, "人像筛选")
-        for _ in range(31):
-            self.ingest(SUNDAY, "")
         self.ingest(SUNDAY, "标签归档", navigation=True)
         self.summaries = {MONDAY: SUMMARY}  # Valid Monday, but for a different week.
-        first, *failed = self.settle(MONDAY, failures=1)
-        self.assertEqual(len(first["changes"]), 32)
+        # Fit exactly one turn, regardless of the prompt and tokenizer versions.
+        with patch("dreams.input_tokens", side_effect=lambda system, body: body.count("继续选片项目") * 1000):
+            self.store.window = lambda: 1500
+            first, *failed = self.settle(MONDAY, failures=1)
+        self.assertEqual(len(turns(first)), 1)
         self.assertNotIn("weeksToSummarize", first)
         self.assertTrue(failed)
         for last in failed:
             week, = last["weeksToSummarize"]
             self.assertIn("人像筛选", week["days"][SUNDAY])
-            self.assertEqual(len(last["changes"]), 1)
+            self.assertEqual(len(turns(last)), 1)
         self.assertIn("人像筛选", self.view("chat"))
         self.assertNotIn("标签归档", self.view("chat"))
         self.assertFalse(self.view("code"))
@@ -160,9 +164,8 @@ class WeeklyCode(unittest.TestCase):
         self.ingest(SUNDAY + " 21:00", "按月归档")
         self.summaries = {START: SUMMARY}
         retry, = self.settle(MONDAY)
-        changes = retry["changes"]
-        self.assertEqual([c["assistant"] for c in changes], ["已新增标签归档。" + NAVIGATION, "已新增按月归档。"])
-        self.assertEqual(retry["weeksToSummarize"][0]["refs"], [c["ref"] for c in changes])
+        self.assertEqual([r[2] for r in turns(retry)], ["已新增标签归档。" + NAVIGATION, "已新增按月归档。"])
+        self.assertEqual(retry["weeksToSummarize"][0]["start"], START)
         self.assertIn(NAVIGATION, self.view("code"))
         self.assertIn(SUMMARY, self.view("chat"))
         self.assertIn("按月归档", self.view("chat"))
@@ -203,20 +206,22 @@ class WeeklyCode(unittest.TestCase):
         self.summaries = {START: SUMMARY, MONDAY: printing}
         catch_up, = self.settle("2026-01-13")
         weeks = catch_up["weeksToSummarize"]
-        self.assertEqual({(w["start"], w["end"]): w["refs"] for w in weeks},
-                         {(START, SUNDAY): ["1", "2"], (MONDAY, "2026-01-11"): ["3"]})
+        self.assertEqual([(w["start"], w["end"]) for w in weeks], [(START, SUNDAY), (MONDAY, "2026-01-11")])
+        self.assertNotIn("date", catch_up)
+        self.assertEqual([r[0] for r in turns(catch_up)],
+                         [f"{day} 00:00" for day in (START, SUNDAY, MONDAY, "2026-01-12")])
         text = self.view("chat")
         for title in (SUMMARY, printing, "图像标注"):
             self.assertEqual(text.count(title), 1)
         self.assertIn(NAVIGATION, self.view("code"))
         self.assertNotIn(printing, self.view("code"))
 
-    def test_ignored_only_week_cannot_create_a_summary(self):
+    def test_week_without_events_cannot_create_a_summary(self):
         self.ingest(SUNDAY, "")
         self.settle(MONDAY, failures=1)
         self.assertFalse(self.view("chat"))
         self.summaries = {}
         retry, = self.settle(MONDAY)
-        self.assertEqual(len(retry["changes"]), 1)
+        self.assertEqual(len(turns(retry)), 1)
         self.assertIsNone(self.store.next_due_ms())
         self.assertFalse(self.view("ambient"))

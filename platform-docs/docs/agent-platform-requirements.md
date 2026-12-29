@@ -166,8 +166,8 @@ Intelligent UI 是消息内容的一种正式类型，不是聊天界面之外�
 
 **明确需求：** Model Management 是 Fairy 全系统唯一的模型与搜索凭据持有者、刷新者与分发者。供应商配置、provider key 与 Codex 登录都在部署时完成；前端 Model 面板只管理各应用的模型权限、默认模型与搜索供应商顺序。provider key 从部署环境写入 Model Management 的凭据库，Codex 的浏览器 OAuth 在部署机完成并由部署脚本传入 Model Management 容器；轮换 key 或重新授权均重跑部署步骤。升级后已保存的 key 与模型分配继续生效。
 
-- 面板只保留 Model access 与 Search Provider，不再提供 Model providers、API key 或 Codex 登录。Model access 分 Chat、Ambient、Memory 三列，各自选择模型与默认模型；Codex 模型只可分配给 Chat/Ambient，不出现在 Memory 列。Search Provider 是一份可拖拽的全局顺序，只读展示可用状态；调整后所有会话从下一轮起按新顺序执行。
-- Model Management 向三个独立的 Docker 卷发布只读投影，Chat、Ambient、Memory 各自只读挂载对应卷。Chat/Ambient 投影包含模型目录、provider 配置、搜索策略与只含短期 access token 的 Codex 凭据；Memory 投影为 `{revision, url, model, apiKey}`，其中 `url` 是 OpenAI 兼容 chat completions 的完整地址。消费者永远拿不到 Codex refresh token。Chat、Ambient 与 Memory 直连供应商，不实现模型网关。
+- 面板只保留 Model access 与 Search Provider，不再提供 Model providers、API key 或 Codex 登录。Model access 分 Chat、Ambient、Memory 三列，各自选择模型与默认模型；Memory 仅可分配具备有效上下文窗口的受支持模型，含已登录的 Codex。Search Provider 是一份可拖拽的全局顺序，只读展示可用状态；调整后所有会话从下一轮起按新顺序执行。
+- Model Management 向三个独立的 Docker 卷发布只读投影，Chat、Ambient、Memory 各自只读挂载对应卷。Chat/Ambient 投影包含模型目录、provider 配置、搜索策略与只含短期 access token 的 Codex 凭据；Memory 投影包含选中模型、推理档位、`contextWindow` 和对应的调用凭据，见[模型投影](../../model-management/README.md#read-only-projections)。消费者永远拿不到 Codex refresh token。Chat、Ambient 与 Memory 直连供应商，不实现模型网关。
 - Search Provider 包括 Codex（`web_run`，含抓取）与 DeepSeek（`web_search` 与 `web_fetch`）。DeepSeek 的可用性只取决于是否配置 DeepSeek 官方 key，与模型分配无关。每个新轮次和每个模型步前按当前顺序选择第一个可用项；两个都不可用时不给搜索与抓取工具。
 - 首选请求失败（网络错误、超时、HTTP 非 2xx 含 401/429；用户 abort 与零结果不算）时，失败结果追加面向模型的 `Try again with {下一工具名称}`，同一轮下一步换入第二选项，且 Chat 与 Ambient 都将该 provider 标记一小时不可用；每次失败重新计时。冷却到期后下一步直接换回首选，不探测。不可用标记在本地持久化并尽力上报 Model Management；Model Management 不可达时本地保留，恢复后合并，取最晚的恢复时间。
 - 在 Codex 登录有效时，`imagegen` 对所有 Chat 与 Ambient 模型开放，复用 Codex 凭据，生成图片作为会话附件交付并可查看、下载，不写工作区。`audio_understanding` 与 `video_understanding` 不进入 Chat/Ambient 的允许列表。
@@ -175,9 +175,9 @@ Intelligent UI 是消息内容的一种正式类型，不是聊天界面之外�
 
 ## 3. 记忆系统（SHARED-MEMORY）
 
-统一私人助手按产品、工作单元整理证据，按使用端组合上下文。不同产品不重复巩固彼此注入的记忆。原始历史、任务及索引保留在各自产品。服务端只保留巩固结果、来源与处理记录；暂存的生成输入成功后清理。
+统一私人助手按产品、工作单元整理证据，按使用端组合上下文。不同产品不重复巩固彼此注入的记忆。原始历史、任务及索引保留在各自产品。服务端保留主题正文、整理偏好及必要的调度和去重信息；暂存的生成输入成功后清理。
 
-普通聊天自动使用适用记忆，服务失败不阻止聊天。用户可以查看、搜索、纠正、删除或要求不再主动提及，不需要每轮手动加载工具。取消项目共享/独立空间开关。自动分组不授予新权限。详细行为、优先级与验收依据见[统一记忆](unified-dreams.md)。
+普通聊天自动使用适用记忆，服务失败不阻止聊天。用户可以查看、搜索、纠正、删除或更新未来整理偏好，不需要每轮手动加载工具。取消项目共享/独立空间开关。自动分组不授予新权限。详细行为、优先级与验收依据见[统一记忆](unified-dreams.md)。
 
 ## 4. Ambient 的产品方向（AMBIENT）
 

@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { load as loadVectorExtension } from 'sqlite-vec';
 import { createChatSearch } from '../dist/host/chat-search.mjs';
+import { dreamJournal } from '../dist/host/dream-journal.mjs';
 import { ThreadStore } from '../dist/host/store.mjs';
 
 const id = n => `a5a5a5a5-a5a5-45a5-85a5-${String(n).padStart(12, '0')}`;
@@ -138,71 +139,116 @@ test('edits invalidate immediately, unchanged chunks survive restart, model chan
   assert.deepEqual((await ready(open({ embeddingVersion: 'changed' }))).hits, []);
 });
 
-test('only titles, user text and safe extractive sentences reach embeddings; exact search still sees the original', async t => {
+// Wait for indexing without including gaps in the date range, then inspect full coverage.
+async function withGaps(search) {
+  await ready(search, { before: '2026-01-01' });
+  const result = await search.search(semantic, signal);
+  assert.equal(result.incomplete, true);
+  return result;
+}
+
+test('missing summaries never send long answers or fallback quotes; exact search still sees the original', async t => {
   const detail = '不上传的背景段落'.repeat(60) + '。';
   const answer = '检查配置。' + detail + '确认后才能现场部署。';
-  const other = answer.replace('背景段落', '更多信息');
   const user = '用户原文'.repeat(120);
   const short = '选项一。选项二。选项三。选项四。';
   const { search, sent } = fixture(t, [thread(1)], { 'session-1': [
-    row(1, user), row(2, answer), row(4, other), row(6, short),
+    row(1, user), row(2, answer), row(6, short),
     row(8, '这里只能现场部署。\n```js\nprivateCode()\n```'), row(10, 'password: TEST-ONLY。请现场部署。'),
     row(12, '需要`check()`才能现场部署。'),
   ] });
-  const { hits, refs } = await ready(search);
+  const { hits } = await withGaps(search);
   const indexed = sent.filter(call => call.purpose === 'index').flatMap(call => call.input);
-  assert.deepEqual(indexed.sort(), ['Chat 1', user, '检查配置。 确认后才能现场部署。', '选项一。 选项二。 选项四。',
-    '这里只能现场部署。'].sort());
-  assert.deepEqual(hits.map(hit => hit.message_id), [8, 4, 2]);
-  assert.equal(hits[2].excerpt, '检查配置。 确认后才能现场部署。');
-  const original = await search.readExcerpt({ ref: hits[2].id, before: 0, after: 0 }, signal,
-    ref => refs.find(item => item.id === ref));
-  assert.ok(original.hit.excerpt.includes(answer));
+  assert.deepEqual(indexed.sort(), ['Chat 1', user, short, '这里只能现场部署。'].sort());
+  assert.deepEqual(hits.map(hit => hit.message_id), [8]);
   const exact = await search.search({ query: '不上传的背景段落' }, signal);
-  assert.deepEqual(exact.hits.map(hit => hit.message_id), [4, 2]);
+  assert.deepEqual(exact.hits.map(hit => hit.message_id), [2]);
+  assert.equal(exact.incomplete, false);
+  const references = [{ threadId: id(1), branchId: branch(1).id, through: 1 }];
+  assert.equal((await search.search({ ...semantic, references }, signal)).incomplete, false);
 });
 
-test('a long indivisible sentence has no embedding but can still anchor its title', async t => {
+test('a long answer without a summary can still anchor its title within search bounds', async t => {
   const answer = '现场部署'.repeat(100);
   const { sent, search } = fixture(t, [{ ...thread(1), title: '现场部署计划' }], { 'session-1': [row(2, answer)] });
-  const { hits } = await ready(search);
+  const { hits } = await withGaps(search);
   assert.deepEqual(sent.filter(call => call.purpose === 'index').flatMap(call => call.input), ['现场部署计划']);
   assert.deepEqual(hits.map(hit => [hit.message_id, hit.excerpt]), [[2, '']]);
-  assert.deepEqual((await search.search({ ...semantic, before: '2026-01-02' }, signal)).hits, []);
+  const filtered = await search.search({ ...semantic, before: '2026-01-02' }, signal);
+  assert.deepEqual(filtered.hits, []);
+  assert.equal(filtered.incomplete, false);
 });
 
-test('validated late summaries replace fallback vectors, survive restart and model changes, and follow visibility', async t => {
-  const answer = '首先核对信息。现场部署。' + '详细背景和说明。'.repeat(70) + '结论不变。';
+test('late paraphrases index by safe answer, survive model changes and never replace original evidence', async t => {
+  const answer = '首先核对信息。' + '详细背景和说明。'.repeat(70) + '确认后上门安装。';
+  const summary = '核实后再现场部署。';
   const sessions = { 'session-1': [row(2, answer)] };
   const { search, open, sent, path } = fixture(t, [thread(1)], sessions);
   const indexed = () => sent.filter(call => call.purpose === 'index').flatMap(call => call.input);
-  assert.deepEqual((await ready(search)).hits, []);
-  assert.ok(indexed().includes('首先核对信息。 详细背景和说明。 结论不变。'));
+  assert.deepEqual((await withGaps(search)).hits, []);
+  assert.deepEqual(indexed(), ['Chat 1']);
   sent.length = 0;
-  search.recordSummary('session-1', answer, '虚构的现场部署。');
-  search.recordSummary('session-1', answer, '场部署。');
-  search.recordSummary('unavailable', answer, '现场部署。');
-  assert.equal((await search.search(semantic, signal)).incomplete, false);
-  search.recordSummary('session-1', answer, '现场部署。 结论不变。');
+  search.recordSummary('session-1', answer, 'token=TEST');
+  search.recordSummary('session-1', answer, '🌱'.repeat(161));
+  search.recordSummary('unavailable', answer, summary);
+  search.recordSummary('session-1', answer, summary);
   assert.equal((await search.search(semantic, signal)).incomplete, true);
   const first = await ready(search);
-  assert.deepEqual(indexed(), ['现场部署。 结论不变。']);
-  assert.equal(first.hits[0].excerpt, '现场部署。 结论不变。');
+  assert.deepEqual(indexed(), [summary]);
+  assert.equal(first.hits[0].excerpt, answer.slice(0, 400) + '…');
+  assert.doesNotMatch(JSON.stringify(first), /现场部署/);
+  const original = await search.readExcerpt({ ref: first.hits[0].id, before: 0, after: 0 }, signal,
+    ref => first.refs.find(item => item.id === ref));
+  assert.ok(original.hit.excerpt.includes(answer));
+  assert.deepEqual((await search.search({ query: '现场部署' }, signal)).hits, []);
   sent.length = 0;
   assert.deepEqual((await ready(open())).hits, first.hits);
   assert.deepEqual(indexed(), []);
   const changed = open({ embeddingVersion: 'replacement' });
   assert.deepEqual((await ready(changed)).hits, first.hits);
-  assert.deepEqual(indexed().sort(), ['Chat 1', '现场部署。 结论不变。']);
+  assert.deepEqual(indexed().sort(), ['Chat 1', summary]);
   sessions['session-1'] = [row(2, '修订后的可见正文。')];
   changed.markSessionDirty('session-1');
-  changed.recordSummary('session-1', answer, '现场部署。');
+  changed.recordSummary('session-1', answer, summary);
   assert.deepEqual((await ready(changed)).hits, []);
   changed.close();
   const db = new DatabaseSync(path);
   t.after(() => db.close());
-  assert.deepEqual(db.prepare('SELECT * FROM selections').all(), []);
+  assert.deepEqual(db.prepare('SELECT * FROM summaries').all(), []);
   assert.equal(db.prepare('SELECT count(*) AS n FROM vectors').get().n, 2);
+});
+
+test('recent summaries from disabled indexing backfill only safe hash matches and deduplicate by original', async t => {
+  const a = '先确认。' + '独立细节。'.repeat(80);
+  const b = a + '额外条件。';
+  const summary = '确认后再现场部署。';
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  const sessions = { 'session-1': [row(2, a + '\n```js\nprivateCode()\n```'), row(4, b)] };
+  const { store, sent, open, path } = fixture(t, [thread(1)], sessions, { loadVectorExtension: undefined });
+  let now = Date.UTC(2026, 0, 5);
+  const journal = dreamJournal(':memory:', store, undefined, () => now);
+  t.after(() => journal.close());
+  for (const [messageId, assistant] of [[1, a], [3, b]]) {
+    const event = { threadId: id(1), branchId: branch(1).id, messageId, at: now, user: '问题', assistant };
+    journal.user(event);
+    journal.summary(event, summary);
+  }
+  assert.deepEqual(sent, []);
+  const enabled = { loadVectorExtension, summaryFor: journal.summaryFor };
+  const search = open(enabled);
+  const result = await ready(search);
+  assert.deepEqual(result.hits.map(hit => hit.message_id), [4, 2]);
+  assert.deepEqual(sent.filter(call => call.purpose === 'index').flatMap(call => call.input), [summary, 'Chat 1']);
+  now += 15 * 86400_000;
+  assert.equal(journal.summaryFor(digest(a)), undefined);
+  search.close();
+  const db = new DatabaseSync(path);
+  db.prepare('UPDATE summaries SET summary = ? WHERE answer = ?').run('password: TEST', digest(a));
+  db.close();
+  sent.length = 0;
+  const rebuilt = open({ ...enabled, embeddingVersion: 'replacement' });
+  assert.deepEqual((await withGaps(rebuilt)).hits.map(hit => hit.message_id), [4]);
+  assert.deepEqual(sent.filter(call => call.purpose === 'index').flatMap(call => call.input), [summary, 'Chat 1']);
 });
 
 test('a summary arriving in flight retires the provisional embedding before it can become searchable', { timeout: 5000 }, async t => {
@@ -219,6 +265,7 @@ test('a summary arriving in flight retires the provisional embedding before it c
       return input.map(vector);
     },
   });
+  search.recordSummary('session-1', answer, '准备现场部署。');
   const pending = await started.promise;
   search.recordSummary('session-1', answer, '最后确认。');
   assert.equal(pending.aborted, true);
@@ -227,15 +274,15 @@ test('a summary arriving in flight retires the provisional embedding before it c
   assert.ok(sent.some(call => call.input.includes('最后确认。')));
 });
 
-test('a shared answer uses the same selection only after the originating session confirms visibility', async t => {
+test('a shared answer uses the same summary only after the originating session confirms visibility', async t => {
   const answer = '首先核对信息。现场部署。' + '详细背景和说明。'.repeat(70) + '结论不变。';
   const { search, sent } = fixture(t, [{ ...thread(1), branches: [branch(1), branch(2)] }, thread(3)], {
     'session-1': [row(2, answer)], 'session-2': [row(2, answer)], 'session-3': [row(2, '不同的内容。')],
   });
-  assert.deepEqual((await ready(search)).hits, []);
+  assert.deepEqual((await withGaps(search)).hits, []);
   search.recordSummary('session-3', answer, '现场部署。');
   search.markSessionDirty('session-2');
-  assert.deepEqual((await ready(search)).hits, []);
+  assert.deepEqual((await withGaps(search)).hits, []);
   search.recordSummary('session-1', answer, '现场部署。');
   const references = [{ threadId: id(1), branchId: branch(1).id, through: 1 }];
   const { hits } = await ready(search, { references });

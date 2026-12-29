@@ -11,7 +11,7 @@ import { ARTIFACT_SAVED, ARTIFACT_UNSAVED, createArtifactEdits } from './artifac
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import type {} from '@deepseek-ai/dsh-compaction';
 import type {} from '@deepseek-ai/dsh-token-meter';
-import { clipExcerpt, frozenReferences, referenceBlock, referenceTargets, type ChatReference } from './chat-references.mjs';
+import { clipExcerpt, frozenReferences, localMinute, referenceBlock, referenceTargets, type ChatReference } from './chat-references.mjs';
 import { readFileSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { createHash, randomUUID } from 'node:crypto';
@@ -32,7 +32,7 @@ import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import type { AskUserQuestionAnswer } from '@deepseek-ai/dsh-user-questions';
 import { loadPersonalization, personalizationPrompt, type Personalization } from './personalization.mjs';
 import { historySourceId } from './history-sources.mjs';
-import { dreamClient, dreamTurn, memoryAdmin, registerMemoryPrompt, updateMemory, visibleDreams, type DreamClient, type Retract } from './dream-client.mjs';
+import { dreamClient, dreamTurn, memoryAdmin, registerMemoryPrompt, updateMemory, visibleDreams, type DreamClient } from './dream-client.mjs';
 import { dreamJournal } from './dream-journal.mjs';
 import { answerSummaries } from './answer-summary.mjs';
 import { captureTurn, memoryChange, memoryQuery, memoryGuide, memoryText, preferenceRequest, topicRequest } from './memory-turn.mjs';
@@ -246,7 +246,7 @@ const chatEvidenceOutput = {
 
 function evidence(hits: ChatReference[], nextCursor?: number) {
   return {
-    text: JSON.stringify({ hits: hits.map(({ id, title, date, excerpt }) => ({ id, title, date: new Date(date).toISOString(), excerpt })), next_cursor: nextCursor }),
+    text: JSON.stringify({ hits: hits.map(({ id, title, date, excerpt }) => ({ id, title, date: typeof date === 'number' ? localMinute(date) : date, excerpt })), next_cursor: nextCursor }),
     sources: hits.map(({ id, title, threadId, branchId, messageId }) => ({ id, title, threadId, branchId, messageId })),
   };
 }
@@ -772,19 +772,14 @@ export function apply(ctx: Context) {
   const chatSearch = createChatSearch({
     directory: join(home, 'chat-search-index'), store, messagesFor,
     semantic: semanticHistory
-      ? { ...vectors, path: join(home, 'chat-semantic-index.sqlite') } : undefined,
+      ? { ...vectors, path: join(home, 'chat-semantic-index.sqlite'), summaryFor: journal.summaryFor } : undefined,
   });
   const summaries = answerSummaries(ctx, journal, memory, chatSearch.recordSummary);
   ctx.effect(() => () => chatSearch.close());
   const states = new Map<SessionId, BranchState>();
-  const retract: Retract = sources => {
-    journal.retract(sources);
-    summaries.invalidate();
-    for (const state of states.values()) {
-      state.recent = undefined;
-      state.dream?.invalidate();
-    }
-  };
+  function invalidateDreams() {
+    for (const state of states.values()) state.dream?.invalidate();
+  }
   const connectorRun = (id: string) => states.get(SessionId(id))?.connectorRun;
   const { FAIRY_CONNECTOR_URL: connectorUrl, FAIRY_CHAT_CONNECTOR_TOKEN: connectorToken } = process.env;
   const connectors = connectorUrl && connectorToken ? createConnectorTools(connectorUrl, connectorToken, connectorRun,
@@ -1027,48 +1022,58 @@ export function apply(ctx: Context) {
     allowedTools.push(UPDATE_MEMORY_TOOL, PREFERENCES_TOOL);
     ctx.tools.register(defineTool({
       name: UPDATE_MEMORY_TOOL,
-      description: 'Manage user-requested topics in this Chat group only. Never use for future collection rules. Load action=guide first. Confirm only success.',
+      description: 'Manage topics only on explicit request in this Chat group. Forget deletes the whole topic, not future collection rules. Load action=guide first. Confirm only success.',
       parameters: {
-        action: { type: 'string', enum: ['guide', 'save', 'correct', 'forget', 'mute', 'unmute'], required: true },
+        action: { type: 'string', enum: ['guide', 'save', 'correct', 'forget'], required: true },
         title: { type: 'string', description: 'Exact topic title (1–48 Unicode code points), required for changes.' },
         content: { type: 'string', description: 'For save or correct, provide the entire replacement topic, up to 1200 Unicode code points.' },
       },
-      output: { schema: { type: 'string' }, render: (_args, result) => [{ type: 'text', text: result }] },
+      output: {
+        schema: { type: 'object', properties: {
+          text: { type: 'string', required: true }, forgotten: { type: 'boolean' },
+        }, additionalProperties: false },
+        render: (_args, result) => [{ type: 'text', text: result.text }],
+        presentationMeta: (args, result) => args.action === 'forget' && result.forgotten ? { kind: 'chat-memory-forgotten' } : null,
+      },
       async execute(args, { agent, signal }) {
         const state = agent && states.get(agent.id);
         const lookup = state?.memoryContext;
         const permission = state?.memoryWrite;
-        if (!state || !lookup || !permission || permission.remaining <= 0) return 'Memory changes are unavailable for this turn.';
-        if (permission.preferences) return 'Use memory_preferences for future rules. Ask separately about existing topics.';
+        if (!state || !lookup || !permission || permission.remaining <= 0) return { text: 'Memory changes are unavailable for this turn.' };
+        if (permission.preferences) return { text: 'Use memory_preferences for future rules. Ask separately about existing topics.' };
         using cut = await observe(state);
         signal.throwIfAborted();
         const evidence = cut.events.findLast(event => event.type === 'user/message' && event.data.id === permission.messageId);
         if (evidence?.type !== 'user/message' || !['user', STEER_SOURCE].includes(evidence.data.source.kind) ||
             !memoryText(textOf(evidence.data))) {
-          return 'This turn has no eligible user message.';
+          return { text: 'This turn has no eligible user message.' };
         }
         const scope = chatScope(getThread(lookup.threadId));
         const question = textOf(evidence.data);
         if (state.memoryWrite !== permission || permission.messageId !== evidence.data.id || permission.preferences) {
-          return 'The request changed. Ask again.';
+          return { text: 'The request changed. Ask again.' };
         }
         if (args.action === 'guide') {
           const guide = await memoryGuide(memory, scope, question, signal);
           if (state.memoryWrite !== permission || permission.messageId !== evidence.data.id ||
-              chatScope(getThread(lookup.threadId)) !== scope) return 'The request changed. Ask again.';
-          return guide;
+              chatScope(getThread(lookup.threadId)) !== scope) return { text: 'The request changed. Ask again.' };
+          return { text: guide };
         }
-        if (!topicRequest(question)) return 'Only an explicit request to edit the current topics allows a change.';
+        if (!topicRequest(question, args.action)) return { text: 'This action requires an explicit request for that change.' };
         permission.remaining--;
         const change = memoryChange(scope, args);
-        if (!change) return 'Invalid memory change.';
+        if (!change) return { text: 'Invalid memory change.' };
         try {
-          journal.track(lookup.threadId, scope);
-          await updateMemory(memory, { ...change, threadId: lookup.threadId, branchId: permission.branchId, messageId: evidence.seq }, retract, signal);
-          const latest = getThread(lookup.threadId);
-          if (chatScope(latest) !== scope) journal.changed(latest.id, latest);
-          return 'Memory change confirmed.';
-        } catch { return 'Memory change not confirmed.'; }
+          await updateMemory(memory, change, () => {
+            // Only the command itself must not be collected again as an automatic observation.
+            journal.retract([{ threadId: lookup.threadId, branchId: permission.branchId, messageId: evidence.seq }]);
+            for (const turn of states.values()) turn.recent = undefined;
+            invalidateDreams();
+          }, signal);
+          if (change.action === 'forget') return { forgotten: true,
+            text: 'Topic deleted. Future collection is unchanged. To prevent it being remembered again, suggest updating memory preferences.' };
+          return { text: 'Memory change confirmed.' };
+        } catch { return { text: 'Memory change not confirmed.' }; }
       },
     }));
   }
@@ -1478,7 +1483,7 @@ export function apply(ctx: Context) {
         if (controller.signal.aborted) return;
         turnTools.set(state.agent, state);
         if (!delegationId) state.captureMemory = captureTurn(journal, threadId, branchId, message.id, scheduled,
-          scheduled ? undefined : summaries.begin(state.agent.id));
+          summaries.begin(state.agent.id));
         state.agent.followup(projected);
         for (const id of ids) queueChatFile(files.info(id));
         await state.agent.whenIdle();
@@ -1756,7 +1761,7 @@ export function apply(ctx: Context) {
       const budget = Math.min(1200, Math.floor(4000 / targets.length));
       const neighbors = context.filter(message => message.id !== anchor.id);
       refs.push({ id: historySourceId(thread.id, branch.id, anchor.id), title: threadTitle(thread),
-        threadId: thread.id, branchId: branch.id, messageId: anchor.id, through: latest.id, date: anchor.time,
+        threadId: thread.id, branchId: branch.id, messageId: anchor.id, through: latest.id, date: localMinute(anchor.time),
         excerpt: [anchor, ...neighbors].map((message, index) =>
           message.role + ': ' + clipExcerpt(message.text, index === 0 ? Math.floor(budget * 0.7) : Math.floor(budget * 0.15))).join('\n') });
     }
@@ -1996,7 +2001,7 @@ export function apply(ctx: Context) {
         }, signal);
       },
     } : undefined,
-    memoryAdmin: memoryAdmin(memory, store, retract),
+    memoryAdmin: memoryAdmin(memory, store, invalidateDreams),
     files,
     projectSources,
     resourceUploads,

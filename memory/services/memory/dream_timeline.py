@@ -1,48 +1,33 @@
-"""Pure reduction of confirmed Code results to one expiring project timeline."""
+"""Reduce classified Code events to one expiring project timeline."""
 from calendar import monthrange
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import json
-import re
 from typing import NamedTuple
+
+from dream_topics import validate_body
 
 
 SYSTEM = """
-另在顶层输出 events 数组（最多32项，存疑或无结果给 []），例如：
-"events":[{"ref":"1","quote":"已新增批量导出。","kind":"feature","aspect":"GUI","title":"批量导出"}]。
-每项仅以上五个字符串。只记本项目正式 assistant 明确报告已做完的粗粒度成果；quote 逐字复制该 ref 的 assistant 连续原文（单句，至多200字，含明确完成标志如“已新增”“修复了”或英文过去式）；不要需求、计划、假设、未证实的结果或引用他人。
-title 从 quote 连续摘取 2–32 字的功能或问题名（仅汉字、英文字母、数字、词间空格）；不含动作、路径、标识符、命令或实现细节。
-kind：feature 新增功能；change 其他已完成改动；fix 修复既有问题或来源不明的错误；仅当 quote 明说由新增功能新引入时用 regression，title 必须是该功能原名。
-aspect 选 GUI、运行时错误处理、性能、数据、集成、工程、其他之一；同一事项只记一次，不要自行推算时间或合并不同功能。"""
+顶层必须输出 events 数组。只记录本项目已完成的粗粒度成果，不记需求、计划、假设和待办；无成果给 []。
+每项为 [时间,类别,方面,标题]，例如 "events":[["14:30","feature","GUI","批量导出"]]。
+沿用对话行时间：有 date 时为 HH:MM，否则为 YYYY-MM-DD HH:MM。
+类别：feature 新增功能；change 其他改动；fix 修复既有或原因不明的问题；regression 修复新增功能引入的问题，标题用该功能原名，72 小时内自动归并。
+方面选 GUI、运行时错误处理、性能、数据、集成、工程、其他之一。标题为 2–32 字的功能或问题名，不含动作、路径、文件名、秘密或实现细节。
+同一事项只记一次；recent 为此前近期成果，仅供识别同名功能和周结，不重复记录。"""
+
+WEEKLY = """
+本次还需返回 weeklySummaries 对象，仅以 weeksToSummarize 指定的自然周 start 原样日期为键。
+按每周起止日期，综合 days、recent 中 recentDates 指定的明细及本次 events，按功能方向合并成一段对外可读的中文进展。
+每段目标 60–100 字，最多 120 字，无换行，不写日期，不逐日罗列。修复只写方面；新功能引入的修复并入功能。
+禁止路径、文件名、代码、秘密、授权、具体故障或无依据的发布结论。无成果的周省略该键。
+无新对话时仍需返回 items 和 events，例如：
+{"items":{},"events":[],"weeklySummaries":{"2026-12-21":"完善选片工具的批量导出与筛选能力，改善界面稳定性。"}}。"""
 
 _ASPECTS = {"GUI", "运行时错误处理", "性能", "数据", "集成", "工程", "其他"}
 _ACTIONS = {"feature": "新增", "change": "调整", "fix": "修复"}
-
-
-def _verbs(chinese, english):
-    # Require a completion marker, not a bare task label from a checklist.
-    return re.compile(rf"已(?:经)?(?:{chinese})|(?:{chinese})了|\b(?:{english})\b", re.I)
-
-
-_FIX = _verbs("修复|修正|解决|修好", "fixed|resolved|corrected")
-_RESULT = {
-    "feature": _verbs("新增|添加|支持|上线|实现|推出|完成", "added|introduced|implemented|completed"),
-    "change": _verbs("更新|优化|调整|改进|改为|完成|改造|重构|移除|删除", "updated|improved|changed|removed|completed"),
-    "fix": _FIX,
-    "regression": _FIX,
-}
-_UNCERTAIN = re.compile(
-    r"[?？]|未(?!读)|没|并非|无法|不能|不确定|可能|预计|如果|假设|计划|待办|准备|打算|建议|将要|将会|即将|将(?:新增|修复|完成)|"
-    r"请(?!求)|需要|希望|是否|示例|例如|引用|用户(?:说|要求|请求)|下一步|后续|正在|尝试|尚在|声称|撤销|回滚|"
-    r"\b(?:if|not|never|might|will|would|should|could|may|plan|please|example|failed|pending|trying)\b|n[’']t\b", re.I)
-_DETAIL = re.compile(r"函数|方法名|类名|变量|字段|参数|源码|代码行|堆栈|脚本|正则表达式|数据库表|命令行参数|"
-                     r"\b(?:def|class|function|const|import|select|update|return)\b|[0-9a-f]{7,}", re.I)
+_KINDS = _ACTIONS.keys() | {"regression"}
 _MAX_ROWS = 64
 _MAX_STATE = 6800
-
-
-def reports_repair(text):
-    """Do not persist a repair log in a non-expiring Code article."""
-    return bool(_FIX.search(text))
 
 
 class _Entry(NamedTuple):
@@ -53,48 +38,30 @@ class _Entry(NamedTuple):
     title: str
 
 
+def _date(day):
+    if not isinstance(day, str) or (parsed := date.fromisoformat(day)).isoformat() != day:
+        raise ValueError("invalid timeline date")
+    return parsed
+
+
 def _entry(day, at, kind, aspect, title):
-    if (not isinstance(day, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day)
-            or type(at) is not int or not 0 <= at < 10**15
-            or not isinstance(kind, str) or kind not in _RESULT
+    if (type(at) is not int or not 0 <= at < 10**15
+            or not isinstance(kind, str) or kind not in _KINDS
             or not isinstance(aspect, str) or aspect not in _ASPECTS
-            or not isinstance(title, str) or not 2 <= len(title) <= 32
-            or not re.fullmatch(r"[a-zA-Z0-9一-鿿]+(?: [a-zA-Z0-9一-鿿]+)*", title)
-            or not re.search(r"[a-zA-Z一-鿿]", title) or _DETAIL.search(title)):
+            or not isinstance(title, str) or len(title) > 32 or len(title.strip()) < 2 or not title.isprintable()):
         raise ValueError("invalid timeline entry")
-    return _Entry(date.fromisoformat(day), at, kind, aspect, title)
+    return _Entry(day, at, kind, aspect, validate_body(title, external=True))
 
 
-def _confirmed(event, refs):
-    if (not isinstance(event, dict) or event.keys() != {"ref", "quote", "kind", "aspect", "title"}
-            or not all(isinstance(v, str) and v.strip() for v in event.values())):
+def _event(row, day):
+    if not isinstance(row, list) or len(row) != 4 or not isinstance(row[0], str):
         raise ValueError("invalid timeline event")
-    source = refs.get(event["ref"])
-    if not isinstance(source, dict) or not isinstance(source.get("assistant"), str):
-        raise ValueError("missing timeline source")
-    entry = _entry(source.get("localDate"), source.get("at"), event["kind"], event["aspect"], event["title"])
-    quote, answer = event["quote"], source["assistant"]
-    # Inspect the enclosing sentence: a model may have omitted a leading negation.
-    if (len(quote) > 200 or entry.title not in quote or quote not in answer
-            or not _RESULT[entry.kind].search(quote)
-            or not any(quote.strip(" 。！!；;\n.") in sentence and not _UNCERTAIN.search(sentence)
-                       and "失败" not in sentence.replace(entry.title, "")
-                       for sentence in re.split(r"[。！!；;\n]|\.(?=\s|$)", answer))):
-        raise ValueError("unsupported timeline result")
-    if entry.kind == "regression":
-        name = re.escape(entry.title)
-        if not re.search(rf"{name}(?:功能)?新引入|(?:新增|本次).{{0,8}}{name}.{{0,8}}(?:引发|引入|导致|造成)|"
-                         rf"\bintroduced by (?:the )?{name}\b", quote, re.I):
-            raise ValueError("unsupported timeline regression")
-    return entry
-
-
-WEEKLY = """本次还需做固定自然周归纳。仅对 weeksToSummarize 指定的周额外返回 weeklySummaries 对象，
-键为该周 start 原样日期，值为一段对外可读的中文进展（目标60–100字，最多120字，无换行、不写日期）。
-综合该周 days、recent 中 recentDates 指定的明细以及该周 refs 对应的本次有效 events，按功能方向合并，
-不要逐日罗列、复制原文或跨周引用。修复只写方面；新功能引入的修复并入功能。禁止路径、文件名、代码、授权、具体故障或无依据的发布结论。
-该周没有任何已确认成果则省略该键。无 changes 时 items、events、ignored 均为空数组。
-例如："weeklySummaries":{"2026-12-21":"完善选片工具的批量导出与筛选能力，改善界面稳定性。"}。"""
+    stamp = row[0] if day is None else f"{day} {row[0]}"
+    fmt = "%Y-%m-%d %H:%M"
+    minute = datetime.strptime(stamp, fmt)
+    if minute.strftime(fmt) != stamp:
+        raise ValueError("invalid timeline time")
+    return _entry(minute.date(), int(minute.timestamp()) * 1000, *row[1:])
 
 
 def _monday(day):
@@ -106,7 +73,7 @@ def _cutoff(today):
     return date(year, month, min(today.day, monthrange(year, month)[1]))
 
 
-def _load(previous):
+def _load(previous, today):
     if previous == "":
         return [], {}
     if not isinstance(previous, str) or len(previous) > _MAX_STATE:
@@ -121,21 +88,23 @@ def _load(previous):
     if (not isinstance(rows, list) or len(rows) > _MAX_ROWS
             or any(not isinstance(row, list) or len(row) != 5 for row in rows)):
         raise ValueError("invalid timeline state")
-    entries = [_entry(*row) for row in rows]
+    entries = [_entry(_date(day), *fields) for day, *fields in rows]
     if any(row.kind == "regression" or row.kind == "fix" and row.title != "问题" for row in entries):
         raise ValueError("unexpected timeline repair details")
     _check_weeks(weeks)
-    return entries, weeks
+    # Weekly prose expires once its Sunday leaves the calendar month.
+    cutoff = _cutoff(today)
+    return entries, {k: v for k, v in weeks.items() if date.fromisoformat(k) + timedelta(days=6) >= cutoff}
 
 
 def _check_weeks(weeks):
     if not isinstance(weeks, dict) or len(weeks) > 5:
         raise ValueError("invalid weeks")
     for start, text in weeks.items():
-        if (not isinstance(start, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", start)
-                or date.fromisoformat(start).weekday() != 0 or not isinstance(text, str)
-                or not text.strip() or len(text) > 120 or not text.isprintable() or _DETAIL.search(text)):
+        if (_date(start).weekday() != 0 or not isinstance(text, str)
+                or len(text) > 120 or not text.isprintable()):
             raise ValueError("invalid weekly summary")
+        validate_body(text, external=True)
 
 
 def _daily(entries, today, weeks, *, final=True):
@@ -190,18 +159,20 @@ def _days(entries):
 
 
 def _active(previous, today):
-    entries, weeks = _load(previous)
-    # Weekly prose is indivisible. Expire it once its Sunday leaves the calendar month.
-    cutoff = _cutoff(today)
-    weeks = {k: v for k, v in weeks.items() if date.fromisoformat(k) + timedelta(days=6) >= cutoff}
+    entries, weeks = _load(previous, today)
     return _daily(entries, today, weeks), weeks
 
 
-def context(previous, changes, today, *, final):
-    """No sealed prose in prompts. Share recent daily details with week input by date."""
-    # The batch being organized is in changes, so include the three preceding days.
+def context(previous, payload, today, *, final):
+    """Share recent daily details with the week close without repeating sealed prose."""
+    if "date" in payload:
+        batch_days = {_date(payload["date"])}
+    else:
+        batch_days = {_date(row[0][:10]) for group in payload.get("conversations", [])
+                      for rows in group.values() for row in rows}
+    # Include the three days preceding yesterday when settling its conversations.
     yesterday = today - timedelta(days=1)
-    end = yesterday if changes and changes[-1]["at"].startswith(yesterday.isoformat()) else today
+    end = yesterday if yesterday in batch_days else today
     entries, weeks = _active(previous, end)
     days = _days(entries)
     recent, requests = [], {}
@@ -212,7 +183,7 @@ def context(previous, changes, today, *, final):
         if not final or start >= _monday(today) or key in weeks or day < _cutoff(today):
             return None
         return requests.setdefault(key, dict(start=key, end=(start + timedelta(days=6)).isoformat(),
-                                             days={}, recentDates=[], refs=[]))
+                                             days={}, recentDates=[]))
 
     for day, text in days.items():
         week = request(day)
@@ -222,23 +193,20 @@ def context(previous, changes, today, *, final):
                 week["recentDates"].append(day.isoformat())
         elif week:
             week["days"][day.isoformat()] = text
-    for row in changes:
-        if week := request(date.fromisoformat(row["at"][:10])):
-            week["refs"].append(row["ref"])
+    for day in batch_days:
+        request(day)
     fields = {"recent": "\n".join(recent)} if recent else {}
     if requests:
         fields["weeksToSummarize"] = [requests[k] for k in sorted(requests)]
     return fields
 
 
-def merge(previous: str, events: list, refs: dict[str, dict], today: date, *, summaries=None, final=True) -> str:
-    """Seal only completed weeks. No old prose, quotes or references in the next request."""
-    if not isinstance(events, list) or len(events) > 32 or not isinstance(refs, dict):
+def merge(previous: str, events: list, day: str | None, today: date, *, summaries=None, final=True) -> str:
+    """Keep minute precision in local time and seal only completed weeks."""
+    if not isinstance(events, list):
         raise ValueError("invalid timeline batch")
-    entries, weeks = _load(previous)
-    entries.extend(_confirmed(event, refs) for event in events)
-    cutoff = _cutoff(today)
-    weeks = {k: v for k, v in weeks.items() if date.fromisoformat(k) + timedelta(days=6) >= cutoff}
+    entries, weeks = _load(previous, today)
+    entries.extend(_event(event, day) for event in events)
     rows = _daily(entries, today, weeks, final=final)
     if summaries is not None:
         _check_weeks(summaries)

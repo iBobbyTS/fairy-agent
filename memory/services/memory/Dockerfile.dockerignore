@@ -6,5 +6,9 @@
 !services/memory/dream_topics.py
 !services/memory/dream_timeline.py
 !services/memory/dream_rank.py
+!services/memory/dream_tokens.py
+!services/memory/requirements.txt
+!services/memory/tokenizer/tokenizer.json
+!services/memory/tokenizer/LICENSE
 **/.env*
 **/.DS_Store

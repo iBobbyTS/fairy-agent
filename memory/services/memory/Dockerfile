@@ -5,9 +5,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MEMORY_BIND=0.0.0.0 \
     DREAM_DB_PATH=/data/dream.sqlite3
 
+COPY --chmod=0644 services/memory/requirements.txt ./
+RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements.txt
+COPY --chmod=0644 services/memory/tokenizer/tokenizer.json services/memory/tokenizer/LICENSE ./tokenizer/
+
 RUN install -d -m 0700 -o 10001 -g 10001 /data
 COPY --chmod=0644 services/memory/memory.py services/memory/dream_api.py services/memory/dreams.py \
-    services/memory/dream_topics.py services/memory/dream_timeline.py services/memory/dream_rank.py ./
+    services/memory/dream_topics.py services/memory/dream_timeline.py services/memory/dream_rank.py \
+    services/memory/dream_tokens.py ./
 
 USER 10001:10001
 EXPOSE 8782

@@ -13,7 +13,28 @@ import * as native from '@deepseek-ai/dsh-tool-registry-native';
 import ChatCompaction from '../dist/host/chat-compaction.mjs';
 import { dreamClient, dreamTurn, registerMemoryPrompt, updateMemory } from '../dist/host/dream-client.mjs';
 import { dreamJournal } from '../dist/host/dream-journal.mjs';
-import { branchPoints } from '../dist/host/projection.mjs';
+import { branchPoints, project } from '../dist/host/projection.mjs';
+
+test('only a confirmed update_memory result can offer the memory preferences shortcut', () => {
+  const meta = { kind: 'chat-memory-forgotten' };
+  const preview = JSON.stringify(meta);
+  const callId = 'topic';
+  const call = (name = 'update_memory') => ({ type: 'tool/call', data: { name, callId, arguments: JSON.stringify({ action: 'forget' }) } });
+  const result = (data = meta, isError = false) => ({ type: 'tool/result', data: { meta: data,
+    message: { isError, source: { callId }, content: [{ type: 'text', text: preview }] } } });
+  const start = { type: 'turn/start', data: {} };
+  const end = { type: 'turn/end', data: { reason: { kind: 'completed' } } };
+  function notices(...events) {
+    return project([start, ...events, end].map((event, seq) => ({ ...event, seq, time: seq })),
+      { busy: false, canStop: false, interactions: [], draft: null }).rows.filter(row => row.role === 'memory-forgotten');
+  }
+  assert.deepEqual(notices(call(), result(), result()), [{ id: 2, role: 'memory-forgotten' }]);
+  assert.deepEqual(notices(call(), result(null)), []);
+  assert.deepEqual(notices(call(), result(meta, true)), []);
+  assert.deepEqual(notices(call('web_fetch'), result()), []);
+  assert.deepEqual(notices(call(), end, start, result()), []);
+  assert.deepEqual(notices({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: preview }] } } }), []);
+});
 
 async function harness(t) {
   const ctx = new Context();
@@ -35,16 +56,18 @@ async function harness(t) {
   return { ctx, requests, compactions };
 }
 
-test('withdrawn automatic facts stay out of current and fresh requests while safe siblings and original text survive', async t => {
+test('forgetting a topic retires only its snapshot and the command, not original chat or other recent messages', async t => {
   const { ctx, requests, compactions } = await harness(t);
   const threads = ['source', 'answer'].map(id => ({ id, title: id, branches: [{ id: 'main' }] }));
   const store = { threads, get: id => threads.find(row => row.id === id), defaultBranch: thread => thread.branches[0] };
   const journal = dreamJournal(':memory:', store, undefined, () => 100);
   t.after(() => journal.close());
-  const source = { threadId: 'source', branchId: 'main', messageId: 3, at: 50, user: '收件代号是海风，笔记主题色是紫色。' };
+  const source = { threadId: 'source', branchId: 'main', messageId: 3, at: 50, user: '收件代号是海风，笔记主题色是紫色。', assistant: '收到，海风。' };
   journal.user(source);
   journal.summary(source, '收到，海风。');
-  let text = source.user;
+  const command = { ...source, messageId: 4, at: 60, user: '请忘记配送信息' };
+  journal.user(command);
+  let text = '长期配送主题：海风。笔记主题色是紫色。';
   const create = async sessionId => (await ctx.agents.create({ sessionId, agentOptions: { provider: 'synthetic', model: 'example' },
     setup(scope, agent) {
       scope.systemPrompt.context({ name: 'unrelated', order: 80, text: 'other-runtime' });
@@ -62,17 +85,20 @@ test('withdrawn automatic facts stay out of current and fresh requests while saf
   };
   const original = await create('original');
   const quote = 'Chat Dream evidence: 这是我手写的示例';
-  assert.match(await send(original, quote), /海风/);
-  await updateMemory({ update: async () => ({ ok: true, sources: [source] }) },
-    { space: 'chat:unit:unfiled', title: 'delivery', action: 'forget' }, journal.retract);
-  journal.user(source);
-  journal.summary(source, '过时的海风。');
+  const before = await send(original, quote);
+  assert.match(before, /长期配送主题/);
+  assert.match(before, /请忘记配送信息/);
+  await updateMemory({ update: async () => ({ ok: true }) },
+    { space: 'chat:unit:unfiled', title: 'delivery', action: 'forget' }, () => journal.retract([command]));
+  journal.user(command); // delayed replay cannot reinsert the command
   text = '笔记主题色是紫色。';
   const fresh = await create('fresh');
   for (const agent of [original, fresh]) {
     const request = await send(agent);
     assert.match(request, /紫色/);
-    assert.doesNotMatch(request, /海风/);
+    assert.doesNotMatch(request, /长期配送主题|请忘记配送信息/);
+    assert.match(request, /收件代号是海风/);
+    assert.match(request, /收到，海风/);
     assert.match(request, /other-runtime/);
     assert.equal(request.includes(quote), agent === original);
   }
@@ -80,11 +106,12 @@ test('withdrawn automatic facts stay out of current and fresh requests while saf
   await ChatCompaction.prototype.summarize.call({ ctx }, { messages: original.session.deriveMessages() }, original);
   assert.doesNotMatch(JSON.stringify(compactions), /海风|紫色/);
   assert.ok(JSON.stringify(compactions).includes(quote));
-  text = ''; // muted in the current service view
-  assert.doesNotMatch(await send(original), /紫色|海风/);
+  text = ''; // absent from the current service view
+  const withoutTopics = await send(original);
+  assert.doesNotMatch(withoutTopics, /长期配送主题|请忘记配送信息/);
+  assert.match(withoutTopics, /收件代号是海风/);
   text = '笔记主题色是紫色。';
-  assert.match(await send(original), /紫色/);
-  assert.doesNotMatch(JSON.stringify(requests.at(-1)), /海风/);
+  assert.match(await send(original), /笔记主题色是紫色/);
 });
 
 test('project constraints, recent corrections and observations have distinct roles regardless of display order', async t => {

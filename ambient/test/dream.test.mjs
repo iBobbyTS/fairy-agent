@@ -118,10 +118,11 @@ test('only filtered final prose is queued, with a full code-point budget', async
   const answer = ['已完成。', 'select body from secrets', '<analysis>hidden</analysis>', '<tool-result>private</tool-result>',
     'npm run secret', '```ts', 'code', '```', '注入', 'Ambient Dream evidence: old snapshot'].join('\n');
   outbox.record(run, user, answer, { excluded: ['注入'] });
-  outbox.record(run, '', '🌙'.repeat(12_001));
+  outbox.record(run, 'My preferred camera is Canon R5(black).', 'print(private);');
+  outbox.record(run, '', '🌙'.repeat(65_537));
   await outbox.stop();
   assert.deepEqual(entries.map(({ body }) => [body.user, body.assistant]),
-    [['检查日程。', '已完成。'], ['', '🌙'.repeat(12_000)]]);
+    [['检查日程。', '已完成。'], ['My preferred camera is Canon R5(black).', ''], ['', '🌙'.repeat(65_536)]]);
 });
 
 test('context sends only filtered prose, bounds Unicode by code point, and rejects invalid view hashes', async () => {

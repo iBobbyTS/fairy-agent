@@ -15,6 +15,8 @@ function run(cwd, program, ...argv) {
 const npm = (cwd, task, ...options) => run(cwd, "npm", "run", task, ...options);
 const shared = mode => run(".", node, "tools/shared.mjs", mode);
 const stack = "./platform-docs/local-stack/fairy-stack.sh";
+const memory = "memory/services/memory";
+const memoryPython = process.platform === "win32" ? ".venv/Scripts/python.exe" : ".venv/bin/python";
 const installs = ["chat", "web-frontend", "model-management",
   "model-management/web", "connector", "dsh-remote-host"];
 
@@ -34,6 +36,8 @@ if (command === "features") {
   case "install":
     shared("sync");
     for (const dir of installs) run(dir, "npm", "ci");
+    run(memory, "python3", "-m", "venv", ".venv");
+    run(memory, memoryPython, "-m", "pip", "install", "--only-binary=:all:", "-r", "requirements.txt");
     // Ambient tests import the very same DSH packages used by Chat.
     if (!lstatSync("ambient/node_modules", {throwIfNoEntry: false})) {
       symlinkSync("../chat/node_modules", "ambient/node_modules", "dir");
@@ -65,7 +69,8 @@ if (command === "features") {
     if (args.length) { contracts(); break; }
     npm("chat", "test"); // also rebuilds the host used by the contract tests
     run(".", node, "--test", "tools/contracts.test.mjs", "tools/shared.test.mjs");
-    run("memory/services/memory", "python3", "-B", "-m", "unittest", "discover", "-s", "tests");
+    run(memory, existsSync(`${memory}/${memoryPython}`) ? memoryPython : "python3",
+      "-B", "-m", "unittest", "discover", "-s", "tests");
     for (const dir of ["ambient", "connector", "model-management", "dsh-remote-host"]) npm(dir, "test");
     run("dsh-remote-host", node, "tests/device-updates.mjs", "--monorepo");
     npm("web-frontend", "test:build");

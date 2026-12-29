@@ -1,134 +1,138 @@
-"""The model proposes rewrites; the real store owns capacity, provenance and scheduling."""
-import json
-from pathlib import Path
+"""Exercise the complete previous notebook, deltas and capacity through public store operations."""
 import tempfile
 import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import Mock
 
 from dreams import DAY, DreamStore
-
-
-def article(title, content, *quotes, **kw):
-    return dict(title=title, content=content, refs=[str(i + 1) for i in range(len(quotes))],
-                quotes=list(quotes), **kw)
 
 
 class Notebooks(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "test.topics"
+        self.writer = Mock()
         self.store = DreamStore(self.path, self.writer)
         self.seq = 0
-        self.calls = []
-        self.outputs = []
+        self.start = int(datetime(2026, 12, 21, 8).timestamp()) * 1000
 
-    def send(self, text, scope="art", thread="thread-private", role="chat"):
+    def send(self, text, scope="art", thread="thread-private", role="chat", title="摄影"):
         self.seq += 1
-        self.store.request(role, "ingest", dict(scope=scope, threadId=thread, branchId="hidden-branch",
-                                               messageId=self.seq, eventId=str(self.seq), at=self.seq * DAY,
-                                               user=text, assistant=""))
+        data = dict(scope=scope, threadId=thread, branchId="hidden-branch", eventId=str(self.seq),
+                    at=self.start + self.seq * 60_000, user=text, assistant="")
+        if role == "chat":
+            data["conversationTitle"] = title
+        self.store.request(role, "ingest", data)
 
-    def writer(self, system, payload):
-        self.calls.append(payload)
-        if ":unit:" in payload["space"]:
-            return self.outputs.pop(0)
-        if hasattr(self, "rollup"):
-            return self.rollup(payload["changes"])
-        return dict(items=[], ignored=[r["ref"] for r in payload["changes"]])
-
-    def close(self, *outputs, failed=0):
-        self.outputs = list(outputs)
-        self.assertEqual(self.store.run_due((self.seq + 1) * DAY, force=True), failed)
-        self.assertFalse(self.outputs)
+    def close(self, *deltas):
+        self.writer.reset_mock()
+        self.writer.side_effect = [{"items": delta} for delta in deltas]
+        self.assertEqual(self.store.run_due(self.start + DAY, force=True), 0)
+        self.assertEqual(self.writer.call_count, len(deltas))
+        return [call.args[1] for call in self.writer.call_args_list]
 
     def listing(self, space="chat:unit:art"):
-        return self.store.request("chat", "list", dict(space=space, query=""))["items"]
+        rows = self.store.request("chat", "list", dict(space=space, query=""))["items"]
+        return {row["title"]: row for row in rows}
 
-    def test_rewrite_complete_notebook_unchanged_titles_and_reopen(self):
+    def test_complete_previous_and_only_changed_articles_after_reopen(self):
         self.send("我有甲相机")
-        self.send("我住在湖城", thread="elsewhere")
-        self.close(dict(items=[article("摄影", "甲相机", "甲相机"),
-                               dict(title="生活", content="住在湖城", refs=["2"], quotes=["住在湖城"], kind="core")]))
-        original = {r["title"]:r for r in self.listing()}
+        self.send("我住在湖城", thread="elsewhere", title="近况")
+        self.send("买了镜头")
+        initial = {"main": "住在湖城", "摄影": "甲相机", "器材": "镜头"}
+        unit, rollup = self.close(initial, {"main": "摄影爱好者"})
+        self.assertEqual(unit, {
+            "date": "2026-12-21", "previous": {"main": ""},
+            "conversations": [{"摄影": [["08:01", "我有甲相机", ""], ["08:03", "买了镜头", ""]]},
+                              {"近况": [["08:02", "我住在湖城", ""]]}],
+        })
+        self.assertEqual(rollup, {"previous": {"main": ""}, "notebooks": [initial]})
+        original = self.listing()
         self.store = DreamStore(self.path, self.writer)
         self.send("另买了35毫米镜头")
-        self.close(dict(items=[article("摄影", "甲相机配35毫米镜头", "35毫米镜头", retain=True)]))
-        unit = self.calls[-2]
-        self.assertEqual({r["content"] for r in unit["previous"]}, {"住在湖城", "甲相机"})
-        self.assertNotIn("hidden-branch", json.dumps(unit))
-        self.assertNotIn("thread-private", json.dumps(unit))
-        self.assertEqual([c["group"] for c in self.calls[0]["changes"]], [1,2])
-        now = {r["title"]:r for r in self.listing()}
-        self.assertEqual(original["生活"], now["生活"])
-        self.assertEqual(original["摄影"]["id"], now["摄影"]["id"])
-        self.assertEqual(now["摄影"]["content"], "甲相机配35毫米镜头")
-        self.assertEqual(len(now["摄影"]["sources"]), 2)
+        delta = {"摄影": "甲相机配35毫米镜头"}
+        unit, rollup = self.close(delta, {})
+        self.assertEqual(unit["previous"], initial)
+        self.assertEqual(rollup, {"previous": {"main": "摄影爱好者"}, "notebooks": [delta]})
+        current = self.listing()
+        for unchanged in ("main", "器材"):
+            self.assertEqual(original[unchanged], current[unchanged])
+        self.assertEqual(original["摄影"]["id"], current["摄影"]["id"])
+        self.assertEqual(current["摄影"]["content"], delta["摄影"])
         self.send("卖掉了甲，只有35毫米镜头")
-        self.close(dict(items=[article("摄影", "只有35毫米镜头", "只有35毫米镜头")]))
-        photo, = [r for r in self.listing() if r["title"] == "摄影"]
-        self.assertEqual([r["messageId"] for r in photo["sources"]], [4])
+        _, rollup = self.close({"摄影": "只有35毫米镜头", "器材": None}, {})
+        self.assertEqual(rollup["notebooks"], [{"摄影": "只有35毫米镜头"}])
+        self.assertEqual(set(self.listing()), {"main", "摄影"})
         self.assertNotIn("甲相机", str(self.listing()))
+        self.assertEqual(self.listing("chat:global")["main"]["content"], "摄影爱好者")
 
-    def test_merge_prior_articles_under_pressure_is_atomic(self):
-        self.send("十个独立主题")
-        self.close(dict(items=[article(f"领域{i}", f"旧内容{i}", "十个独立主题") for i in range(10)]))
+    def test_merge_under_pressure_checks_final_capacity_atomically(self):
+        self.send("九个独立主题")
+        topics = {f"领域{i}": f"旧内容{i}" for i in range(9)}
+        self.close(topics, {})
         original = self.listing()
+        self.assertEqual(original["main"]["content"], "")
         self.send("新增线索")
-        overflow = dict(items=[article("另一篇", "新增线索", "新增线索")])
-        self.close(overflow, overflow, failed=1)
-        self.close(overflow, dict(items=[], ignored=["1"]), failed=1)
+        self.writer.side_effect = None
+        self.writer.return_value = {"items": {"领域1": "改动", "另一篇": "超出容量"}}
+        self.assertEqual(self.store.run_due(self.start + DAY, force=True), 1)
         self.assertEqual(self.listing(), original)
-        self.assertEqual(len(self.calls[-1]["previous"]), 10)
-        recovered = dict(items=[article("综合", "旧内容1与旧内容2，新增线索", "新增线索", replaces=["领域1", "领域2"])])
-        self.close(overflow, recovered)
-        self.assertEqual(len(self.listing()), 9)
-        merged, = [i for i in self.listing() if i["title"] == "综合"]
-        self.assertEqual(len(merged["sources"]), 2)
-        with self.store._db() as db:
-            self.assertFalse(db.execute("SELECT 1 FROM pending").fetchone())
+        failed = self.writer.call_args.args[1]
+        self.assertEqual(failed["previous"], {"main": "", **topics})
+        merged = "旧内容1与旧内容2，新增线索"
+        unit, rollup = self.close({"综合": merged, "领域1": None, "领域2": None}, {})
+        self.assertEqual(unit, failed)
+        self.assertEqual(rollup["notebooks"], [{"综合": merged}])
+        current = self.listing()
+        self.assertEqual(set(current), (set(original) - {"领域1", "领域2"}) | {"综合"})
+        self.assertEqual(current["综合"]["content"], merged)
+        self.close()
 
-    def test_muted_rows_consume_capacity_but_never_enter_generation(self):
-        self.store.request("chat", "update", dict(space="chat:unit:art", title="隐藏", content="密"*1200, action="save"))
-        self.store.request("chat", "update", dict(space="chat:unit:art", title="隐藏", action="mute"))
+    def test_forget_frees_capacity_and_previous_never_loses_main(self):
+        target = dict(space="chat:unit:art", title="隐藏")
+        self.store.request("chat", "update", dict(target, content="密" * 1200, action="save"))
+        self.store.request("chat", "update", dict(target, action="forget"))
         self.send("继续")
-        oversized = dict(items=[article(str(i), "长"*999, "继续") for i in range(5)])
-        self.close(oversized, oversized, failed=1)
-        self.assertEqual(len(self.listing()), 1)
-        self.assertFalse(self.calls[-1]["previous"])
-        self.assertEqual(self.calls[-1]["limits"], {"topics":9, "characters":4800})
-        self.close(dict(items=[article("随笔", "短"*1201, "继续")]),
-                   dict(items=[article("随笔", "有效正文", "继续")]))
-        self.assertEqual(len(self.listing()), 2)
+        articles = {str(i): "长" * 1200 for i in range(5)}
+        unit, _ = self.close(articles, {})
+        self.assertEqual(unit["previous"], {"main": ""})
+        self.assertEqual({k: row["content"] for k, row in self.listing().items()}, {"main": "", **articles})
+        system = self.writer.call_args_list[0].args[0].replace(",", "")
+        for limit in ("10", "1200", "6000"):
+            self.assertIn(limit, system)
 
-    def test_synthesis_recalled_across_units_and_revoked_on_dependency_change(self):
+    def test_synthesis_keeps_separate_books_even_when_titles_overlap(self):
         self.send("住在河畔", "home")
-        self.send("摄影爱好", "studio")
-        self.rollup = lambda changes: dict(items=[dict(title="个人背景", kind="core", content="河畔的摄影爱好者",
-                                                     refs=[r["ref"] for r in changes])])
-        self.close(dict(items=[article("生活", "住在河畔", "住在河畔")]),
-                   dict(items=[article("兴趣", "摄影爱好", "摄影爱好")]))
-        combined, = self.listing("chat:global")
-        self.assertEqual(len(combined["sources"]), 2)
-        self.assertEqual(combined["content"], "河畔的摄影爱好者")
+        self.send("摄影爱好", "studio", thread="studio")
+        home = {"main": "住在河畔", "活动": "散步"}
+        studio = {"main": "摄影爱好", "活动": "冲洗胶片"}
+        _, _, rollup = self.close(home, studio, {"main": "河畔的摄影爱好者"})
+        self.assertCountEqual(rollup["notebooks"], [home, studio])
+        self.assertEqual(self.listing("chat:unit:home")["活动"]["content"], "散步")
+        self.assertEqual(self.listing("chat:unit:studio")["活动"]["content"], "冲洗胶片")
         self.assertIn("河畔的摄影爱好者", str(self.store.request("ambient", "context", dict(scope="bot"))))
-        self.store.request("chat", "update", dict(space="chat:unit:home", title="生活", action="forget"))
-        self.assertFalse(self.listing("chat:global"))
-        self.assertNotIn("河畔", str(self.store.request("ambient", "context", dict(scope="bot"))))
-        self.assertEqual(len(self.listing("chat:unit:studio")), 1)
+        self.store.request("chat", "update", dict(space="chat:unit:home", title="活动", action="forget"))
+        self.close()
+        self.assertEqual(self.listing("chat:global")["main"]["content"], "河畔的摄影爱好者")
+        self.assertEqual(self.listing("chat:unit:studio")["活动"]["content"], "冲洗胶片")
 
-    def test_no_episode_or_hidden_topic_corpus(self):
+    def test_empty_delta_consumes_the_input_without_creating_an_article(self):
         self.send("这次请写邮件")
-        wrong = dict(items=[article("历史", "曾要求写邮件", "这次请写邮件", kind="episode")])
-        self.close(wrong, wrong, failed=1)
-        self.close(dict(items=[], ignored=["1"]))
-        with self.store._db() as db:
-            self.assertFalse(db.execute("SELECT 1 FROM topics").fetchone())
-            self.assertFalse(db.execute("SELECT 1 FROM pending").fetchone())
-            self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name LIKE '%vector%'").fetchone())
+        self.close({})
+        self.store = DreamStore(self.path, self.writer)
+        self.close()
+        for space in ("chat:unit:art", "chat:global"):
+            self.assertFalse(self.listing(space))
+        self.assertFalse(self.store.request("chat", "context", {"scope": "art"})["dreams"])
 
     def test_ambient_uses_the_same_compact_complete_notebook(self):
+        previous = {"main": ""}
         for i in range(5):
             text = f"目前考察第{i}条路线"
             self.send(text, role="ambient")
-            self.close(dict(items=[article("行程", text, text)]))
-            self.assertEqual(len(self.calls[-2]["previous"]), int(i > 0))
-        self.assertEqual(len(self.listing("ambient:unit:art")), 1)
+            unit, rollup = self.close({"main": text}, {})
+            self.assertEqual(unit["previous"], previous)
+            self.assertEqual(rollup, {"previous": {"main": ""}, "notebooks": [{"main": text}]})
+            previous = {"main": text}
+        self.assertEqual(set(self.listing("ambient:unit:art")), {"main"})
         self.assertIn("第4条", str(self.store.request("ambient", "context", dict(scope="art"))))

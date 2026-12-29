@@ -123,13 +123,14 @@ async function host(t, { history, files, dream = false, select = visible }) {
     events.push(event);
     for (const notify of listeners) notify({ id: branch.sessionId }, event);
   }
-  return { thread, branch, doc, request, outbound, tools, append, contexts, models };
+  return { thread, branch, doc, request, outbound, tools, append, contexts, models, home };
 }
 
 test('Dream tools use title and content without replacing original history search', async t => {
   const { tools } = await host(t, { dream: true });
   const fields = name => Object.keys(tools.get(name).parameters.properties).sort();
   assert.deepEqual(fields('update_memory'), ['action', 'content', 'title']);
+  assert.deepEqual(tools.get('update_memory').parameters.properties.action.enum, ['guide', 'save', 'correct', 'forget']);
   assert.equal(tools.has('search_memory'), false);
   assert.equal(tools.has('search_chat_history'), false);
   assert.ok(tools.has('search_chats') && tools.has('read_chat_excerpt'));
@@ -213,8 +214,16 @@ test('chat semantics are available to agents but not a standalone browser mode',
 
 test('semantic assistant summaries locate details only available in the original answer', async t => {
   const quote = '仅在原文的细节：审核编号 XQ-824。';
-  const { append, request, outbound, models } = await host(t, { history: true, select: quote });
+  const { append, request, outbound, models, thread, branch, home } = await host(t, { history: true, select: quote });
   const answer = visible + '。' + '主体说明和额外条件。'.repeat(38) + quote + '我们仍需确认机柜空间、散热和电力的具体限制。最后再执行迁移。';
+  const { dreamJournal } = await import('../dist/host/dream-journal.mjs');
+  const journal = dreamJournal(join(home, 'chat-dream-journal.sqlite'), { get: () => thread });
+  const turn = { threadId: thread.id, branchId: branch.id, messageId: 1, at: Date.now(), user: visible, assistant: answer };
+  const summary = visible + '，需先验证基础设施是否适合迁移。';
+  assert.ok(!answer.includes(summary));
+  journal.user(turn);
+  journal.summary(turn, summary);
+  journal.close();
   append({ type: 'assistant/message', time: 300, seq: 3, data: { message: { content: [{ type: 'text', text: answer }] } } });
   const search = () => request('/internal/v1/chats/search', { query: concept, search_type: 'semantic' });
   await t.waitFor(async () => {
@@ -223,6 +232,8 @@ test('semantic assistant summaries locate details only available in the original
     const match = result.data.hits.find(hit => hit.message_id === 3);
     assert.ok(match?.excerpt.includes(visible));
     assert.ok(!match.excerpt.includes(quote));
+    assert.ok(!match.excerpt.includes(summary));
+    assert.ok(outbound.includes(summary));
   });
   assert.ok(!outbound.some(value => value.includes(quote)));
   const listing = await request('/api/chat/threads?q=XQ-824&limit=5');

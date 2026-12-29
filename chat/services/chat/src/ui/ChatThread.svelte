@@ -1152,6 +1152,7 @@
       {#if conversation || firstMessage}
         {#key conversation?.path}
           <Conversation header={chatHeader} {requestedMessage} path={conversation?.path ?? ''} apiBase={base} {catalog} onThread={update} onFork={finishFork(navigation)}
+            onMemoryPreferences={onPortalNavigation ? () => { location.hash = '#settings/memory/preferences'; } : undefined}
             firstMessage={firstMessage?.row} firstChoice={firstMessage?.choice} onFirstMessage={() => optimistic = undefined}
             onTitle={title => {
               const thread = conversation?.thread;
