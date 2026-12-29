@@ -202,3 +202,21 @@ test('a failed title index is incomplete and never recommends expanding scope or
   assert.deepEqual(result.items, []);
   assert.equal(result.notice, undefined);
 });
+
+test('rapid saves coalesce pending indexing; no-op and old receipts do not displace the new head', async t => {
+  const { index, artifacts, calls } = await fixture(t);
+  const editSessionId = randomUUID();
+  const first = artifacts.create({ title: 'Archive', markdown: 'old marker', editSessionId }, 'user');
+  const patch = { editSessionId, baseRevisionId: first.revisionId, operationId: randomUUID(), markdown: 'middle marker' };
+  const middle = artifacts.edit(first.id, patch, 'user');
+  const last = artifacts.edit(first.id, { ...patch, operationId: randomUUID(), baseRevisionId: middle.revisionId, markdown: 'current marker' }, 'user');
+  await ready(index, last.revisionId);
+  assert.deepEqual(calls.loads.map(file => file.id), [last.revisionId]);
+  const same = artifacts.edit(first.id, { editSessionId, baseRevisionId: last.revisionId, markdown: last.markdown }, 'user');
+  assert.equal(same.changed, false);
+  assert.equal(artifacts.edit(first.id, patch, 'user').replayed, true);
+  const found = await artifacts.search({ query: 'current marker', kind: 'document' }, signal);
+  assert.deepEqual(found.items.map(item => item.revisionId), [last.revisionId]);
+  assert.deepEqual(calls.loads.map(file => file.id), [last.revisionId]);
+  assert.equal(artifacts.revisions(first.id).items[0].saveCount, 3);
+});

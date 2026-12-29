@@ -1,6 +1,6 @@
 import { fileIdPattern } from './files.mjs';
 import { HttpError } from './http.mjs';
-import { markdownOf, mergeDocument, titleOf, type ArtifactDocument, type createArtifactStore } from './artifact-store.mjs';
+import { markdownOf, mergeDocument, titleOf, type ArtifactDocument, type DocumentSave, type createArtifactStore } from './artifact-store.mjs';
 
 // A literal replacement of the kind the native edit tool makes.
 export interface ArtifactReplacement { oldString: string; newString: string; replaceAll: boolean }
@@ -8,6 +8,7 @@ export interface ArtifactChange { old_string?: unknown; new_string?: unknown; re
 export type ArtifactWorking = { baseRevisionId: string; title: string; markdown: string };
 export interface ArtifactEdit {
   id: string; kind: 'document'; title: string; revisionId: string; uncommitted: boolean; replaced: number;
+  versionId?: string; changed?: boolean;
 }
 export interface UnsavedEdit { id: string; title: string; revisionId: string; reason: string }
 
@@ -59,7 +60,7 @@ export function applyEdit(source: Pick<ArtifactDocument, 'title' | 'markdown'>, 
 }
 
 export function createArtifactEdits(store: ReturnType<typeof createArtifactStore>,
-  save: (id: string, input: ArtifactWorking) => ArtifactDocument) {
+  save: (id: string, input: ArtifactWorking & { saveKind: 'auto' | 'explicit' }, sessionId: string) => DocumentSave) {
   const working = new Map<string, Map<string, ArtifactWorking>>();
   function pending(sessionId: string, id: string) {
     return working.get(sessionId)?.get(id);
@@ -98,8 +99,9 @@ export function createArtifactEdits(store: ReturnType<typeof createArtifactStore
       }
       // A rejected commit must not be retried by turn settlement.
       forget();
-      const doc = save(id, next);
-      return { id, kind: 'document', title: doc.title, revisionId: doc.revisionId, uncommitted: false, replaced };
+      const doc = save(id, { ...next, saveKind: 'explicit' }, sessionId);
+      return { id, kind: 'document', title: doc.title, revisionId: doc.revisionId, uncommitted: false, replaced,
+        versionId: doc.versionId, changed: doc.changed };
     },
     settle(sessionId: string) {
       const saved: ArtifactDocument[] = [];
@@ -108,9 +110,8 @@ export function createArtifactEdits(store: ReturnType<typeof createArtifactStore
       working.delete(sessionId);
       for (const [id, state] of documents ?? []) {
         try {
-          const before = store.requireDocument(id).revisionId;
-          const doc = save(id, state);
-          if (doc.revisionId !== before) saved.push(doc);
+          const doc = save(id, { ...state, saveKind: 'auto' }, sessionId);
+          if (doc.changed) saved.push(doc);
         } catch (error) {
           unsaved.push({ id, title: state.title, revisionId: state.baseRevisionId,
             reason: error instanceof Error ? error.message : 'The changes could not be saved.' });

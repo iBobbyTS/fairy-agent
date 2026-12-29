@@ -4,7 +4,7 @@ import { defineTool } from '../../../../packages/runtime/tools.mjs';
 import type { ChatsUsing } from './artifact-uses.mjs';
 import type { ArtifactEdit, ArtifactWorking, createArtifactEdits } from './artifact-edits.mjs';
 import { applyEdit } from './artifact-edits.mjs';
-import type { ArtifactDocument, ArtifactSource, createArtifactStore } from './artifact-store.mts';
+import type { ArtifactDocument, ArtifactSource, DocumentSave, createArtifactStore } from './artifact-store.mts';
 import type { DocumentLocation } from './documents.mjs';
 import { fileIdPattern, type ChatFile } from './files.mjs';
 import { HttpError, type RequestBody } from './http.mjs';
@@ -137,25 +137,27 @@ export function createArtifacts(store: ReturnType<typeof createArtifactStore>, l
     await enqueue(await library.sharedFiles(signal), file => library.queueShared(file, semantic));
   }
 
-  function preload(doc: ArtifactDocument) {
-    index.queue(forIndex({ ...doc, bytes: Buffer.byteLength(doc.markdown) }), { semantic });
+  function published(doc: DocumentSave, previous?: string | null) {
+    // A replay returns the original snapshot, not necessarily the head. Only new writes replace the index.
+    if (doc.changed && !doc.replayed) {
+      if (previous) index.remove(previous);
+      index.queue(forIndex({ ...doc, bytes: Buffer.byteLength(doc.markdown) }), { semantic });
+    }
     return documentShape(doc);
   }
 
   function create(input: RequestBody, actor: Actor) {
-    return preload(store.create(input, actor));
+    return published(store.create(input, actor));
   }
 
   function edit(id: string, input: RequestBody, actor: Actor) {
     const { previous, document } = store.edit(idOf(id), input, actor);
-    if (document.revisionId !== previous) index.remove(previous);
-    return preload(document);
+    return published(document, previous);
   }
 
   function restore(id: string, input: RequestBody) {
     const doc = store.restore(idOf(id), input, 'user');
-    if (typeof input.baseRevisionId === 'string' && doc.revisionId !== input.baseRevisionId) index.remove(input.baseRevisionId);
-    return preload(doc);
+    return published(doc, input.baseRevisionId as string);
   }
 
   // A document by ID and version, an email draft reference, or a file by version ID, resource ID and version.
@@ -174,15 +176,20 @@ export function createArtifacts(store: ReturnType<typeof createArtifactStore>, l
   async function read(input: RequestBody, signal: AbortSignal, imageModel: boolean | (() => Promise<boolean>) = true, inline = false) {
     const target = get(input.id, input.revisionId);
     const offset = offsetOf(input.offset);
+    if (input.version_id !== undefined && (input.list_revisions !== true || target.kind !== 'document')) {
+      throw new HttpError(400, 'Use version_id with list_revisions on a document.');
+    }
     if (input.list_revisions === true) {
       if (target.kind === 'email_draft') throw new HttpError(400, 'Email drafts have no version history.');
       const resourceId = target.kind === 'file' ? target.resourceId! : target.id;
       const history = target.kind === 'file'
         ? library.revisions(resourceId).files.map(file => ({ id: file.id, title: file.filename, bytes: file.bytes,
           createdBy: file.createdBy, createdAt: file.versionAt, producer: file.producer }))
-        : store.revisions(resourceId).items.map(({ revisionId, ...item }) => ({ ...item, id: revisionId }));
+        : store.revisions(resourceId, input.version_id === undefined ? undefined : idOf(input.version_id))
+          .items.map(({ revisionId, ...item }) => ({ ...item, id: revisionId }));
       const revisions = history.slice(offset, offset + pageSize).map((item, i) => ({ ...item, version: history.length - offset - i }));
-      return { resource_id: resourceId, current_revision_id: history[0]?.id, revisions,
+      const current = target.kind === 'document' ? store.currentRevision(resourceId) : history[0]?.id;
+      return { resource_id: resourceId, current_revision_id: current, revisions,
         nextOffset: offset + revisions.length < history.length ? offset + revisions.length : null };
     }
     if (target.kind === 'email_draft') return target;
@@ -280,7 +287,8 @@ export function createArtifacts(store: ReturnType<typeof createArtifactStore>, l
         const id = idOf(input.id);
         const baseRevisionId = idOf(input.baseRevisionId);
         const { title, markdown } = applyEdit(store.requireDocument(id, baseRevisionId), input);
-        return edit(id, { baseRevisionId, title, markdown }, actor);
+        const { editSessionId, operationId } = input;
+        return edit(id, { baseRevisionId, title, markdown, editSessionId, operationId }, actor);
       }
       case 'record_email_draft': return recordEmailDraft(input);
       default: throw new HttpError(400, 'Unknown artifact action.');
@@ -323,7 +331,8 @@ export function artifactTools(artifacts: ReturnType<typeof createArtifacts>, opt
     const current = artifacts.get(id);
     if (current.kind !== 'document') throw new HttpError(404, 'Document not found.');
     if (offset > state.markdown.length) throw new HttpError(400, 'The offset is past the end of the document.');
-    return { ...current, title: state.title, revisionId: state.baseRevisionId, ...pageOf(state.markdown, offset),
+    const base = current.revisionId === state.baseRevisionId ? current : artifacts.get(id, state.baseRevisionId);
+    return { ...base, title: state.title, revisionId: state.baseRevisionId, ...pageOf(state.markdown, offset),
       uncommitted: true, latestRevisionId: current.revisionId };
   }
 
@@ -363,7 +372,8 @@ export function artifactTools(artifacts: ReturnType<typeof createArtifacts>, opt
     ].join(' '),
     parameters: {
       id: required,
-      list_revisions: { type: 'boolean', description: 'List saved file or document revisions newest first instead of reading content. Continue with nextOffset.' },
+      list_revisions: { type: 'boolean', description: 'List file revisions or grouped document versions newest first. Each id pins the last save. Continue with nextOffset.' },
+      version_id: { ...string, description: 'With list_revisions, expand a document versionId to individual saves. Read a save by its revision_id.' },
       revision_id: { ...string, description: 'Version to read. Defaults to the latest.' },
       offset: { ...integer, description: 'Continuation returned as nextOffset.' },
       page: { ...integer, description: 'PDF page or PowerPoint slide, 1-based.' },
@@ -385,7 +395,7 @@ export function artifactTools(artifacts: ReturnType<typeof createArtifacts>, opt
     },
     async execute({ revision_id, ...args }, { agent, signal }) {
       const id = idOf(args.id);
-      const state = agent && !args.list_revisions && revision_id === undefined ? options.edits?.working(agent.id, id) : undefined;
+      const state = agent && !args.list_revisions && args.version_id === undefined && revision_id === undefined ? options.edits?.working(agent.id, id) : undefined;
       const imageModel = async () => (await options.viewable?.(agent, signal)) ?? true;
       const value = state ? await workingRead(id, state, args.offset, signal)
         : await artifacts.read({ ...args, revisionId: revision_id }, signal, imageModel);
@@ -415,9 +425,10 @@ export function artifactTools(artifacts: ReturnType<typeof createArtifacts>, opt
     },
     output: {
       schema: { type: 'object', properties: { id: required, kind: required, title: required, revisionId: required,
-        uncommitted: { type: 'boolean', required: true }, replaced: { type: 'integer', required: true } }, additionalProperties: false },
+        versionId: string, changed: { type: 'boolean' }, uncommitted: { type: 'boolean', required: true },
+        replaced: { type: 'integer', required: true } }, additionalProperties: false },
       render: (_args: unknown, result: ArtifactEdit) => [{ type: 'text' as const, text: JSON.stringify(result) }],
-      presentationMeta: (_args: unknown, result: ArtifactEdit) => result.uncommitted ? null
+      presentationMeta: (_args: unknown, result: ArtifactEdit) => !result.changed ? null
         : { kind: 'chat-artifact', artifact: { id: result.id, kind: 'document', title: result.title, revisionId: result.revisionId } },
     },
     async execute(args, { agent, signal }) {

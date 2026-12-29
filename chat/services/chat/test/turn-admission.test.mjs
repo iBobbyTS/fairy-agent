@@ -69,9 +69,9 @@ async function host(t, respond) {
     if (task) await writeFile(join(home, 'chat-scheduled-tasks.json'), JSON.stringify([task]));
     runtime = startChat({ home, setup });
   }
-  async function api(path, body) {
+  async function api(path, body, method = body ? 'POST' : 'GET') {
     const response = await localFetch(`http://127.0.0.1:${port}/api/chat/${path}`, {
-      method: body ? 'POST' : 'GET', body: JSON.stringify(body), redirect: 'error',
+      method, body: JSON.stringify(body), redirect: 'error',
       headers: { 'content-type': 'application/json', connection: 'close' },
     });
     const result = await response.json();
@@ -174,4 +174,95 @@ test('Chat delivers one full answer, reuses its stored summary at pressure and r
   assert.equal(requests.at(-1).messages.find(m => m.role === 'assistant').content[0].text, 'Verified report summary.');
   assert.equal((await snapshot()).rows.find(row => row.role === 'assistant').text, answer);
   assert.equal(requests.length, 5);
+});
+
+test('document groups preserve a pinned mid-edit attachment through Chat edits, restore and restart', async t => {
+  let current, path;
+  const { api, post, idle, events, snapshot, restart } = await host(t, async (_, n) => {
+    if (n === 1) return 'Pinned.';
+    const edit = (text, final = false) => ['artifact_edit', { description: 'Revise the report',
+      id: current.id, base_revision_id: current.revisionId, text, create_revision: final }];
+    if (n === 2) return Array.from({length: 10}, (_, i) => edit('step ' + i));
+    if (n === 4) return [edit(current.markdown, true)];
+    if (n === 6) return [edit('explicit', true)];
+    if (n === 7) {
+      current = await api(path);
+      return [edit('after explicit')];
+    }
+  });
+  const editor = { editSessionId: randomUUID(), saveKind: 'auto' };
+  const creation = { ...editor, title: 'Document', markdown: 'start', operationId: randomUUID() };
+  const doc = await api('artifacts', creation);
+  path = 'artifacts/' + doc.id;
+  const save = body => api(path, body, 'PATCH');
+  const patch = { ...editor, operationId: randomUUID(), baseRevisionId: doc.revisionId, markdown: 'middle' };
+  const middle = await save(patch);
+  await post('messages', { text: 'Keep this version', artifacts: [{ kind: 'document', id: doc.id }] });
+  await idle();
+  current = await save({ ...patch, operationId: randomUUID(), baseRevisionId: middle.revisionId, markdown: 'end' });
+  assert.equal(current.versionId, doc.versionId);
+  const groups = () => api(path + '/revisions').then(result => result.items);
+  assert.deepEqual((await groups()).map(v => [v.revisionId, v.saveCount]), [[current.revisionId, 3]]);
+  await post('messages', { text: 'Edit ten times' });
+  await idle();
+  const staged = events.filter(e => e.type === 'tool/result').map(e => e.data.message);
+  assert.equal(staged.length, 10, JSON.stringify(events.map(e => e.type)));
+  assert.deepEqual(staged.filter(m => m.isError).map(m => m.content), []);
+  await t.waitFor(() => assert.equal(events.filter(e => e.type === 'fairy/artifact-saved').length, 1));
+  current = await api(path);
+  assert.equal(current.markdown, 'step 9');
+  await post('messages', { text: 'No change' });
+  await idle();
+  const result = events.filter(e => e.type === 'tool/result').at(-1).data;
+  assert.equal(result.message.isError, false);
+  assert.equal(JSON.parse(result.message.content[0].text).changed, false);
+  assert.ok(!result.meta);
+  assert.equal((await groups()).length, 2);
+  await post('messages', { text: 'Save explicitly then continue' });
+  await idle();
+  await t.waitFor(() => assert.equal(events.filter(e => e.type === 'fairy/artifact-saved').length, 2));
+  assert.ok(events.filter(e => e.type === 'tool/result').every(e => !e.data.message.isError));
+  const versions = await groups();
+  assert.deepEqual(versions.map(v => [v.createdBy, v.saveCount]), [['chat',1], ['chat',1], ['chat',1], ['user',3]]);
+  assert.equal((await api(path + '?revisionId=' + versions[1].revisionId)).markdown, 'explicit');
+  const saves = await api(path + '/revisions?versionId=' + doc.versionId);
+  assert.deepEqual(saves.items.map(item => item.revisionId), [versions.at(-1).revisionId, middle.revisionId, doc.revisionId]);
+  const restored = await api(path + '/restore', { baseRevisionId: versions[0].revisionId, revisionId: middle.revisionId, operationId: randomUUID() });
+  assert.notEqual(restored.versionId, middle.versionId);
+  assert.equal(restored.markdown, middle.markdown);
+  await restart();
+  assert.equal((await groups())[0].restoredFrom, middle.revisionId);
+  assert.equal((await api('artifacts', creation)).id, doc.id);
+  assert.equal((await save(patch)).replayed, true);
+  assert.equal((await api(path)).revisionId, restored.revisionId);
+  const pinned = (await snapshot()).rows.find(r => r.role === 'user').artifacts[0];
+  assert.equal(pinned.revisionId, middle.revisionId);
+  assert.equal((await api(path + '?revisionId=' + pinned.revisionId)).markdown, 'middle');
+});
+
+test('stopping a turn settles only accepted edits and never retries a conflicted proposal', async t => {
+  let current;
+  const { api, post, idle, events, requests } = await host(t, async ({ signal }, n) => {
+    const edit = text => ['artifact_edit', { description: 'Edit report', id: current.id, base_revision_id: current.revisionId, text }];
+    if (n === 1 || n === 3) return [edit('pending')];
+    if (n === 2 || n === 4) await once(signal, 'abort');
+  });
+  current = await api('artifacts', { title: 'Stop', markdown: 'first', editSessionId: randomUUID(), operationId: randomUUID() });
+  const path = 'artifacts/' + current.id;
+  await post('messages', { text: 'Stage' });
+  await t.waitFor(() => assert.equal(requests.length, 2));
+  await post('stop');
+  await idle();
+  await t.waitFor(() => assert.equal(events.filter(e => e.type === 'fairy/artifact-saved').length, 1));
+  assert.equal((await api(path)).markdown, 'pending');
+  current = await api(path, { baseRevisionId: (await api(path)).revisionId, markdown: 'second', editSessionId: randomUUID(), operationId: randomUUID() }, 'PATCH');
+  await post('messages', { text: 'Stage again' });
+  await t.waitFor(() => assert.equal(requests.length, 4));
+  const manual = await api(path, { baseRevisionId: current.revisionId, markdown: 'manual', editSessionId: randomUUID(), operationId: randomUUID() }, 'PATCH');
+  await post('stop');
+  await idle();
+  await t.waitFor(() => assert.equal(events.filter(e => e.type === 'fairy/artifact-unsaved').length, 1));
+  assert.equal(events.filter(e => e.type === 'fairy/artifact-saved').length, 1);
+  assert.equal((await api(path)).revisionId, manual.revisionId);
+  assert.equal((await api(path + '/revisions')).items.length, 4);
 });

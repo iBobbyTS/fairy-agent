@@ -444,7 +444,10 @@ export function startHttp(ctx: FairyRuntime, chat: ChatRoutes) {
         const [, id, action] = artifact;
         if (method === 'GET' && action === 'uses') return await listed(res, signal => artifacts.uses(id, signal));
         if (method === 'GET' || method === 'HEAD') {
-          if (method === 'GET' && action === 'revisions') return json(res, 200, artifacts.revisions(id));
+          if (method === 'GET' && action === 'revisions') {
+            const versionId = new URL(req.url!, 'http://localhost').searchParams.get('versionId');
+            return json(res, 200, artifacts.revisions(id, versionId ?? undefined));
+          }
           const revisionId = new URL(req.url!, 'http://localhost').searchParams.get('revisionId') ?? undefined;
           if (method === 'GET' && !action) return json(res, 200, artifacts.get(id, revisionId));
           if (action === 'content') {

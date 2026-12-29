@@ -87,6 +87,7 @@ interface BranchState {
   connectorRun?: ConnectorRun;
   nativeReady?: boolean;
   workspaceNotice?: string;
+  documentTurn?: string;
   dream?: ReturnType<typeof dreamTurn>;
   recent?: { scope: string; text: string };
   captureMemory?: ReturnType<typeof captureTurn>;
@@ -679,7 +680,9 @@ export function configureChat(ctx: FairyRuntime) {
     return { threadId: thread.id, branchId: thread.branches.find(branch => branch.sessionId === sessionId)?.id,
       projectId: currentProject(thread)?.id };
   }
-  const edits = createArtifactEdits(artifactStore, (id, input) => artifacts.edit(id, input, 'chat'));
+  const edits = createArtifactEdits(artifactStore, (id, input, session) => artifacts.edit(id, {
+    ...input, editSessionId: states.get(SessionId(session))?.documentTurn,
+  }, 'chat'));
   const artifactToolkit = artifactTools(artifacts, {
     projectFor: sessionId => currentProject(threadForSession(SessionId(sessionId)))?.id,
     edits,
@@ -1079,6 +1082,7 @@ export function configureChat(ctx: FairyRuntime) {
     if (event.type === 'user/message' && state.promoted.delete(event.data.id)) {
       replaceQueue(state, state.queue.filter(item => item.message.id !== event.data.id));
     }
+    if (event.type === 'turn/start') state.documentTurn = `${session.id}:${event.data.turn}`;
     if (event.type === 'turn/end') state.promoted.clear();
     // A connector may have reloaded account permissions while executing this step.
     if (event.type === 'step/end') {
@@ -1501,6 +1505,7 @@ export function configureChat(ctx: FairyRuntime) {
         state.memoryContext = undefined;
         state.memoryWrite = undefined;
         state.task = undefined;
+        state.documentTurn = undefined;
         state.scheduledTurn = undefined;
         state.delegationAllowed = false;
         state.connectorRun = undefined;

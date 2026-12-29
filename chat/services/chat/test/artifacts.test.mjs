@@ -463,6 +463,33 @@ test('browser and Ambient share the artifact collection without sharing containe
   assert.equal((await ambient('edit', { ...fromBase, baseRevisionId: restored.revisionId, text: 'foreign' })).status, 404);
   assert.equal(store.read(shared.id, merged.revisionId).markdown, 'human\nmodel\nend');
 
+  // Ambient uses a trusted run identity, not the document ID, for adjacent version grouping.
+  const run = { id: shared.id, editSessionId: 'ambient-run-a', baseRevisionId: latest.revisionId,
+    operationId: 'a'.repeat(64), text: 'one' };
+  const startRun = await (await ambient('edit', run)).json();
+  const endRun = await (await ambient('edit', { ...run, baseRevisionId: startRun.revisionId, text: 'two', operationId: 'b'.repeat(64) })).json();
+  assert.equal(startRun.versionId, endRun.versionId);
+  const another = await (await ambient('edit', { ...run, editSessionId: 'ambient-run-b', baseRevisionId: endRun.revisionId,
+    text: 'three', operationId: 'c'.repeat(64) })).json();
+  assert.notEqual(another.versionId, startRun.versionId);
+  const retry = await (await ambient('edit', run)).json();
+  assert.equal(retry.replayed, true);
+  assert.equal(retry.revisionId, startRun.revisionId);
+  assert.equal((await ambient('edit', { ...run, text: 'other' })).status, 409);
+  const listRequest = { id: shared.id, list_revisions: true };
+  const grouped = JSON.parse(await as(listRequest));
+  assert.equal(grouped.revisions[1].id, endRun.revisionId);
+  assert.equal(grouped.revisions[1].saveCount, 2);
+  const within = { ...listRequest, version_id: startRun.versionId };
+  const expanded = JSON.parse(await as(within));
+  assert.equal(expanded.current_revision_id, another.revisionId);
+  assert.deepEqual(expanded.revisions.map(item => item.id), [endRun.revisionId, startRun.revisionId]);
+  assert.deepEqual(await (await ambient('read', within)).json(), expanded);
+  assert.equal((await request(path + '/revisions?versionId=' + startRun.versionId)).status, 404);
+  assert.equal((await request(sharedPath + '/revisions?versionId=bad')).status, 400);
+  await assert.rejects(as({ id: shared.id, version_id: startRun.versionId }), /list_revisions/);
+  await assert.rejects(as({ ...within, id: v1.id }), /document/);
+
   const accountId = randomUUID();
   const draftId = 'draft-123';
   const ref = await (await ambient('record_email_draft', { accountId, draftId, title: 'Supplier quote' })).json();
