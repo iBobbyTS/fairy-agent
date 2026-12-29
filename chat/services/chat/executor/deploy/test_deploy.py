@@ -58,12 +58,12 @@ class NasBundle(unittest.TestCase):
             root = CHAT.parent.parent
             self.assertEqual(sync, call("node", "tools/shared.mjs", "sync", "chat", cwd=root.parent))
             self.assertEqual(check, call("node", "tools/shared.mjs", "check", "chat", cwd=root.parent))
-            self.assertEqual(len(builds), 4)
+            self.assertEqual([command.args[command.args.index("--target") + 1] for command in builds],
+                             ["chat", "sandbox", "documents-relay"])
             for command in builds:
                 self.assertEqual(command.args[:3], ("docker", "buildx", "build"))
                 self.assertEqual(command.args[-1], root)
                 self.assertIn(CHAT / "Dockerfile", command.args)
-            for command in builds[1:]:
                 self.assertIn(f"org.opencontainers.image.revision={source}", command.args)
 
     def test_missing_overlay_in_new_manifest_fails_but_original_bundle_can_be_verified(self):

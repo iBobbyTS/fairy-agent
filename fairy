@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import {spawnSync} from "node:child_process";
-import {existsSync, lstatSync, symlinkSync} from "node:fs";
+import {existsSync} from "node:fs";
 import {fileURLToPath} from "node:url";
 
 process.chdir(fileURLToPath(new URL(".", import.meta.url)));
@@ -38,13 +38,6 @@ if (command === "features") {
     for (const dir of installs) run(dir, "npm", "ci");
     run(memory, "python3", "-m", "venv", ".venv");
     run(memory, memoryPython, "-m", "pip", "install", "--only-binary=:all:", "-r", "requirements.txt");
-    // Ambient tests import the very same DSH packages used by Chat.
-    if (!lstatSync("ambient/node_modules", {throwIfNoEntry: false})) {
-      symlinkSync("../chat/node_modules", "ambient/node_modules", "dir");
-    }
-    if (!existsSync("ambient/node_modules/@deepseek-ai/dsh-tools")) {
-      throw Error("Check ambient/node_modules: expected the Chat DSH runtime");
-    }
     break;
   case "sync": shared("sync"); break;
   case "check":

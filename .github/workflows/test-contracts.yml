@@ -28,7 +28,7 @@ jobs:
         working-directory: connector
       - run: npm ci
         working-directory: model-management
-      - run: ln -s ../chat/node_modules ambient/node_modules
+      - run: node --test chat/packages/runtime/test/*.test.mjs
       - run: ./fairy test --contracts
       - run: npm run check:ui --workspace agent-chat
         working-directory: chat

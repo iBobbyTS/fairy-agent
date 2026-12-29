@@ -6,7 +6,7 @@
 
 ## 在 NAS 之外构建和上传 Chat
 
-从已提交且干净的单仓根目录执行本节命令。构建机需要 Git、Node.js 24+、Python 3 和支持 `linux/amd64` 的 Docker Buildx。Apple Silicon 可使用已启用 amd64 模拟的 Colima。`build` 自动从根 `packages/` 同步共享源，Docker 上下文仅为 `chat/`；导出前复核副本和整个单仓的提交及清洁状态。归档记录固定架构、Compose 配置、镜像 ID、单仓提交、DSH 基础镜像 ID 和 SHA-256 校验表。下列 SSH 命令分别上传镜像、切换 Compose，应用时复用已安装的 VMM 连接与生产配置。
+从已提交且干净的单仓根目录执行本节命令。构建机需要 Git、Node.js 24+、Python 3 和支持 `linux/amd64` 的 Docker Buildx。Apple Silicon 可使用已启用 amd64 模拟的 Colima。`build` 自动从根 `packages/` 同步共享源，Docker 上下文仅为 `chat/`；导出前复核副本和整个单仓的提交及清洁状态。归档记录固定架构、Compose 配置、镜像 ID、单仓提交和 SHA-256 校验表。下列 SSH 命令分别上传镜像、切换 Compose，应用时复用已安装的 VMM 连接与生产配置。
 
 ```sh
 node tools/shared.mjs sync chat

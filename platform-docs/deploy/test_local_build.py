@@ -118,6 +118,7 @@ docker() {
   case "$3" in
     info) echo 4 ;;
     image) echo existing ;;
+    build) echo "image build: ${*:4}" ;;
     compose)
       [ -z "${MODEL_ADMIN_TOKEN-}${FAIRY_INTEROP_TOKEN-}" ] || return 1
       if [ "$5" = "$HOME/memory" ]; then echo "memory compose: ${*:12}"; fi ;;
@@ -211,6 +212,17 @@ fi""")
         self.assertNotIn("Starting memory", result)
         self.assertIn("Starting chat", result)
         self.assertIn("Starting Portal", result)
+
+    def test_chat_and_ambient_build_from_same_checkout(self):
+        self.settings()
+        output = self.stack("build")
+        commands = [line for line in output.splitlines() if line.startswith("image build:")]
+        chat = [line for line in commands if "fairy-local/chat" in line]
+        self.assertEqual(len(chat), 3)
+        self.assertEqual({line.split("--target ")[1] for line in chat},
+                         {f"{target} {self.root}/chat" for target in ("chat", "sandbox", "documents")})
+        ambient, = [line for line in commands if "fairy-local/ambient:" in line]
+        self.assertTrue(ambient.endswith(f"--build-context chat={self.root}/chat {self.root}/ambient"))
 
     def test_foreign_pid_does_not_receive_signals(self):
         self.settings()

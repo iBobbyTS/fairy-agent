@@ -51,7 +51,7 @@ platform-docs/local-stack/fairy-stack.sh features --planned --json # 用稳定 I
 
 ## 工作方式
 
-**镜像跟源码走。** `up`、`build` 和 `restart` 构建前从单仓根运行 `node tools/shared.mjs sync`，功能预览不做同步。镜像标签按组件目录里 Git 跟踪及未忽略的新文件的路径、内容和可执行位计算，和单仓提交号无关。Chat 与 Web 还计入根 `packages/ui` 的共享源码和 `packages/contracts/chat.ts`。Memory 仅构建 Python 服务，不消费共享 UI。Ambient 的标签同时包含 Chat 摘要，因为它依赖 Chat 的 `dsh-base` 和执行器。
+**镜像跟源码走。** `up`、`build` 和 `restart` 构建前从单仓根运行 `node tools/shared.mjs sync`，功能预览不做同步。镜像标签按组件目录里 Git 跟踪及未忽略的新文件的路径、内容和可执行位计算，和单仓提交号无关。Chat 与 Web 还计入根 `packages/ui` 的共享源码和 `packages/contracts/chat.ts`。Memory 仅构建 Python 服务，不消费共享 UI。Ambient 的标签同时包含 Chat 摘要，因为它从 Chat 构建上下文读取 Fairy 运行时、锁文件和执行器客户端。
 
 **沿用各组件的生产 Compose 文件。** 项目名、共享网络、数据卷和健康检查与 NAS 一致。本机差异只在 `compose/*.local.yaml`：
 
@@ -97,7 +97,7 @@ platform-docs/local-stack/fairy-stack.sh features --planned --json # 用稳定 I
 
 | 卷 | 内容 |
 | --- | --- |
-| `agent-chat_data` | 会话、线程索引、附件和 Chat 的 DSH 凭证 |
+| `agent-chat_data` | 会话、线程索引、附件和 Chat 的独立模型凭据 |
 | `agent-chat_document-socket` 等 | Chat 内部服务的通信套接字，可随时重建 |
 | `fairy-model-management_data` | 供应商密钥、Codex 凭据、模型分配和搜索冷却状态 |
 | `fairy-models_chat`、`fairy-models_ambient` | 发布给 Chat 和 Ambient 的模型配置、搜索策略和短期 Codex access token |

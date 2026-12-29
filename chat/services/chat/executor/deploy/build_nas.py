@@ -29,10 +29,10 @@ def target_image(reference):
     return image_id(digest)
 
 
-def build_image(target, reference, source=None):
-    arguments = ('--label', f'org.opencontainers.image.revision={source}') if source else ()
+def build_image(target, reference, source):
     run('docker', 'buildx', 'build', '--platform', PLATFORM, '--load', '--provenance=false',
-        '--file', CHAT / 'Dockerfile', '--target', target, '--tag', reference, *arguments, ROOT)
+        '--file', CHAT / 'Dockerfile', '--target', target, '--tag', reference,
+        '--label', f'org.opencontainers.image.revision={source}', ROOT)
     return target_image(reference)
 
 
@@ -98,7 +98,12 @@ def check_context(root=ROOT):
         relative = path.relative_to(root).as_posix()
         if not path.is_file() or path.is_symlink() or "!" + relative not in rules:
             raise ValueError(f"Missing source or explicit Docker allowlist entry: {relative}")
-    build_stage = (chat / "Dockerfile").read_text().split("RUN npm run build --workspace agent-chat")[0]
+    for pattern in ("packages/runtime/*.mjs", "packages/runtime/*.d.mts", "packages/runtime/adapters/*.mjs"):
+        if "!" + pattern not in rules or not any(root.glob(pattern)):
+            raise ValueError(f"Missing shared runtime sources or Docker allowlist entry: {pattern}")
+    build_stage = (chat / "Dockerfile").read_text().split("RUN npm run build:host --workspace agent-chat")[0]
+    if "COPY packages/runtime/ ./packages/runtime/" not in build_stage.splitlines():
+        raise ValueError("Chat build stage must copy the shared Fairy runtime.")
     if "COPY packages/ui/ ./packages/ui/" not in build_stage.splitlines():
         raise ValueError("Chat build stage must copy the allowed packages/ui directory.")
     if "COPY packages/contracts/chat.ts ./packages/contracts/" not in build_stage.splitlines():
@@ -119,10 +124,6 @@ def build(release, target, reuse):
     shared_sources('sync')
     check_context()
     companions = companion_images(reuse) if reuse else {}
-    base = f'fairy-dsh-base:{release}'
-    # Keep the DSH stage metadata identical in the exported base and the Chat
-    # build. OCI labels on the standalone base would change its image config.
-    base_image = build_image('dsh-base', base)
     for service in SERVICES:
         reference = tag(service, release)
         if service in companions:
@@ -149,8 +150,6 @@ def build(release, target, reuse):
         save_json(bundle / 'build.json', {
             'sourceCommit': source,
             'platform': PLATFORM,
-            'dshVersion': json.loads((ROOT / 'packages/dsh-runtime/package.json').read_text())['version'],
-            'dshBase': {'reference': base, 'imageId': base_image},
         })
         (bundle / 'SHA256SUMS').write_text(''.join(f'{hash_file(bundle / name)}  {name}\n' for name in BUILD_FILES))
         bundle.rename(target)

@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1.11.0
 # The compiled JavaScript and browser assets are portable across image targets.
 FROM --platform=$BUILDPLATFORM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS build-ui
-WORKDIR /app
+WORKDIR /app/chat
 COPY package.json package-lock.json ./
 COPY services/chat/package.json ./services/chat/
 COPY packages/contracts/package.json ./packages/contracts/
 COPY packages/ui/package.json ./packages/ui/
-RUN --mount=type=cache,target=/root/.npm npm ci --workspace agent-chat --include-workspace-root=false --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 COPY packages/contracts/chat.ts ./packages/contracts/
 # Only the explicitly allowed UI sources in Dockerfile.dockerignore enter the build.
 COPY packages/ui/ ./packages/ui/
@@ -18,46 +18,40 @@ COPY services/chat/executor/broker-target.d.mts services/chat/executor/client.d.
 RUN npm run build:ui --workspace agent-chat
 
 FROM build-ui AS build
+COPY packages/runtime/ ./packages/runtime/
 RUN npm run build:host --workspace agent-chat
 
-FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS dsh-base
-WORKDIR /opt/fairy/dsh
-COPY packages/dsh-runtime/package.json packages/dsh-runtime/package-lock.json ./
-RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev --no-audit --no-fund \
-    && ln -s /opt/fairy/dsh/node_modules/.bin/dsh /usr/local/bin/dsh
-
-FROM dsh-base AS runtime
+FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ripgrep && rm -rf /var/lib/apt/lists/*
-WORKDIR /app
+WORKDIR /app/chat
 COPY package.json package-lock.json ./
 COPY services/chat/package.json ./services/chat/
 COPY packages/contracts/package.json ./packages/contracts/
 COPY packages/ui/package.json ./packages/ui/
-RUN --mount=type=cache,target=/root/.npm npm ci --workspace agent-chat --include-workspace-root=false --omit=dev --no-audit --no-fund \
-    && test ! -e node_modules/@deepseek-ai \
-    && ln -s /opt/fairy/dsh/node_modules/@deepseek-ai node_modules/@deepseek-ai \
-    && mkdir -p node_modules/.bin \
-    && ln -s /usr/local/bin/dsh node_modules/.bin/dsh
+RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev --no-audit --no-fund
 # Same MIT-licensed DeepSeek V4 tokenizer as Memory, outside this build context.
-ADD --chmod=0444 --checksum=sha256:8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/resolve/60d8d70770c6776ff598c94bb586a859a38244f1/tokenizer.json /app/services/chat/runtime/tokenizer/tokenizer.json
-ADD --chmod=0444 --checksum=sha256:f2c6c602815669d292889e5be8c802f2ed950653b77999b1584e8e6aed25d040 https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/resolve/60d8d70770c6776ff598c94bb586a859a38244f1/LICENSE /app/services/chat/runtime/tokenizer/LICENSE
-COPY --from=build /app/services/chat/dist ./services/chat/dist
+ADD --chmod=0444 --checksum=sha256:8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/resolve/60d8d70770c6776ff598c94bb586a859a38244f1/tokenizer.json /app/chat/services/chat/runtime/tokenizer/tokenizer.json
+ADD --chmod=0444 --checksum=sha256:f2c6c602815669d292889e5be8c802f2ed950653b77999b1584e8e6aed25d040 https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/resolve/60d8d70770c6776ff598c94bb586a859a38244f1/LICENSE /app/chat/services/chat/runtime/tokenizer/LICENSE
+COPY --chmod=0444 packages/runtime/*.mjs ./packages/runtime/
+COPY --chmod=0444 packages/runtime/adapters/*.mjs ./packages/runtime/adapters/
+COPY --from=build /app/chat/services/chat/dist ./services/chat/dist
 COPY services/chat/runtime ./services/chat/runtime
 COPY services/chat/executor/broker-target.mjs ./services/chat/executor/
 COPY services/chat/executor/client.mjs ./services/chat/executor/
 COPY services/chat/scripts/check-executor.mjs ./services/chat/scripts/
-RUN ln -s services/chat/dist dist && ln -s services/chat/runtime runtime \
-    && mkdir -p /opt/fairy/dsh/node_modules/@fairy \
-    && ln -s /app/runtime/model-defaults /opt/fairy/dsh/node_modules/@fairy/chat-model-defaults \
+# Keep the NAS preflight command stable across upgrades and rollbacks.
+RUN mkdir -p /app/services/chat/scripts \
+    && ln -s /app/chat/services/chat/scripts/check-executor.mjs /app/services/chat/scripts/check-executor.mjs \
+    && chmod -R a+rX services/chat \
     && mkdir -p /data /workspace && chown node:node /data /workspace \
     && install -d -m 0700 -o node -g node /run/chat-sandbox
 USER node
 WORKDIR /workspace
-ENV DSH_HOME=/data DSH_PERMISSION_MODE=read-only
-ENTRYPOINT ["/bin/sh", "/app/runtime/start-chat.sh"]
+ENV FAIRY_HOME=/data
+ENTRYPOINT ["node", "/app/chat/services/chat/dist/host/main.mjs"]
 
 FROM runtime AS probe
-COPY services/chat/test/probe /app/test/probe
+COPY --chmod=0444 services/chat/test/probe/observer.mjs /app/chat/services/chat/test/probe/
 
 FROM python:3.13.18-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3 AS sandbox-download
 ADD --checksum=sha256:2e064d3fb8172471d39d741348efa722349c40b96301f69968dff714999c584b https://github.com/brettcannon/cpython-wasi-build/releases/download/v3.14.7/python-3.14.7-wasi_sdk-24.zip /python.zip
@@ -82,7 +76,7 @@ COPY --from=sandbox-build /build/wasmtime-LICENSE /usr/local/share/doc/wasmtime/
 COPY --from=sandbox-build /python-wasi/python.cwasm /opt/python-wasi/python.cwasm
 COPY --from=sandbox-build /python-wasi/lib /opt/python-wasi/lib
 COPY --from=sandbox-build /python-wasi/LICENSE /opt/python-wasi/LICENSE
-COPY services/chat/runtime/dsh_display.py /opt/python-wasi/lib/python3.14/dsh_display.py
+COPY services/chat/runtime/fairy_display.py /opt/python-wasi/lib/python3.14/fairy_display.py
 COPY services/chat/runtime/sandbox.mjs services/chat/runtime/display-table.mjs /app/
 RUN install -d -m 0700 -o node -g node /run/chat-sandbox
 USER node
@@ -113,8 +107,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends chromium-headle
 
 FROM preview-base AS preview
 WORKDIR /app
-COPY --from=build-ui /app/node_modules/playwright-core ./node_modules/playwright-core
-COPY --from=build-ui /app/services/chat/dist/openui ./openui
+COPY --from=build-ui /app/chat/node_modules/playwright-core ./node_modules/playwright-core
+COPY --from=build-ui /app/chat/services/chat/dist/openui ./openui
 COPY --chmod=0444 services/chat/runtime/preview.mjs ./
 USER node
 ENV HOME=/tmp

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Local-only executor. Invoke after building dsh-base, before starting consumers.
+# Local-only executor. Invoke after building Chat, before starting consumers.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 workspace=${FAIRY_WORKSPACE:-$(cd "$here/../.." && pwd -P)}
@@ -22,7 +22,7 @@ esac
 [[ $(dk info --format '{{.Name}}') = colima-fairy ]] || exit 1
 node= task=
 if [ "$action" = up ]; then
-  node=$(dk image inspect --format '{{.Id}}' "fairy-local/dsh-base:$2")
+  node=$(dk image inspect --format '{{.Id}}' "fairy-local/chat:$2")
   arch=$(dk version --format '{{.Server.Arch}}')
   case "$arch" in arm64|amd64) ;; *) echo "Unsupported executor architecture: $arch" >&2; exit 1 ;; esac
   # Use the canonical pinned task Dockerfile. Only the build may need network access.

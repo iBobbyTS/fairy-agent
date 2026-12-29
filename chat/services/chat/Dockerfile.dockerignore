@@ -3,8 +3,9 @@
 !package-lock.json
 !packages/contracts/package.json
 !packages/contracts/chat.ts
-!packages/dsh-runtime/package.json
-!packages/dsh-runtime/package-lock.json
+!packages/runtime/*.mjs
+!packages/runtime/adapters/*.mjs
+!packages/runtime/*.d.mts
 !packages/ui/package.json
 !packages/ui/colors.css
 !packages/ui/sidebar.css
@@ -29,8 +30,7 @@
 !services/chat/executor/broker-target.mjs
 !services/chat/executor/client.d.mts
 !services/chat/executor/client.mjs
-!services/chat/test/probe
-!services/chat/test/probe/**
+!services/chat/test/probe/observer.mjs
 **/.env*
 **/.npmrc
 **/.DS_Store

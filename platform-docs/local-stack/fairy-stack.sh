@@ -242,17 +242,15 @@ normalize_modes() {
 build_images() {
   local target name
   normalize_modes
-  for target in dsh-base chat sandbox documents; do
+  for target in chat sandbox documents; do
     case "$target" in
-      dsh-base) name=dsh-base ;;
       chat) name=chat ;;
       *) name="chat-$target" ;;
     esac
     build_image "fairy-local/$name:$chat_id" "$workspace/chat" -f "$workspace/chat/services/chat/Dockerfile" --target "$target"
   done
   build_image "fairy-local/ambient:$ambient_id-$chat_id" "$workspace/ambient" \
-    --build-arg "DSH_BASE_IMAGE=fairy-local/dsh-base:$chat_id" \
-    --build-context "chat-executor=$workspace/chat/services/chat/executor"
+    --build-context "chat=$workspace/chat"
   build_image "fairy-local/connector:$connector_id" "$workspace/connector"
   if [ "$dream_enabled" = yes ]; then
     build_image "fairy-memory:$memory_id" "$workspace/memory" -f "$workspace/memory/services/memory/Dockerfile"
