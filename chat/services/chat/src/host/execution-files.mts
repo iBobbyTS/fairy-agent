@@ -30,6 +30,11 @@ export function reference(file: PublishedFile) {
   return { resource_id: file.resourceId!, revision_id: file.id, title: file.name, version: file.version, bytes: file.bytes };
 }
 
+// Keep UI delivery order in fileIds; only host-published revisions can identify a resource for compaction.
+export function resourceByRevision(artifacts: readonly ReturnType<typeof reference>[]) {
+  return Object.fromEntries(artifacts.map(item => [item.revision_id, item.resource_id]));
+}
+
 export function outputDeclarations(items: (Output | string)[], { checks = false } = {}) {
   const fields = ['name', 'title', 'base_revision_id'];
   if (checks) fields.push('allow_empty', 'min_pages', 'max_pages');

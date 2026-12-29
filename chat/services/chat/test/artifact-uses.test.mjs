@@ -13,7 +13,7 @@ const upload = (seq, files) => event(seq, 'user/message', { id: 'message-' + seq
   content: [text('see attached'), ...files.map(id => ({ type: 'file', id }))] });
 const attached = (...artifacts) => [text('[Artifacts the user attached to this message]\n' + artifacts.map(item => JSON.stringify(item)).join('\n'))];
 const delivered = (seq, artifact) => [
-  event(seq, 'tool/call', { callId: 'call-' + seq, name: 'artifact_create_document', arguments: '{}' }),
+  event(seq, 'tool/call', { callId: 'call-' + seq, name: 'artifact_edit', arguments: '{}' }),
   event(seq + 1, 'tool/result', { meta: { kind: 'chat-artifact', artifact },
     message: { source: { callId: 'call-' + seq }, content: [] } }),
 ];
@@ -45,7 +45,8 @@ test('a file an answer delivers is shown with that answer and is no use of its o
   const exported = 'f9f9f9f9-f9f9-4f9f-8f9f-f9f9f9f9f9f9';
   const { rows } = transcript([start(0), upload(1, ['f1']),
     event(2, 'tool/call', { callId: 'call', name: 'run_python', arguments: '{}' }),
-    event(3, 'tool/result', { message: { source: { callId: 'call' }, content: [text('Chat deliverable: ' + exported)] } }),
+    event(3, 'tool/result', { meta: { kind: 'chat-python-deliveries', fileIds: [exported] },
+      message: { source: { callId: 'call' }, content: [text('Done')] } }),
     answer(4, 'here'), finish(5)], { 'message-1': ['f1'] });
   assert.equal(rows.filter(row => row.role === 'delivery').length, 1);
   assert.deepEqual([...lastUses(rows, () => 0).keys()], ['file:f1']);

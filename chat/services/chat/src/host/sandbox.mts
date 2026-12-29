@@ -1,11 +1,13 @@
-import { artifactItems, checkOutputs, outputDeclarations, outputItems, reference, type Output, type PublishedFile } from './execution-files.mjs';
+import { artifactItems, checkOutputs, outputDeclarations, outputItems, reference, resourceByRevision,
+  type Output, type PublishedFile } from './execution-files.mjs';
 import { request } from 'node:http';
 import { Readable } from 'node:stream';
-import { DELIVERY_PREFIX, fileIdPattern } from './files.mjs';
+import { fileIdPattern } from './files.mjs';
 import { displayTableFilename, isDisplayTables, maxDisplayTableBytes, type DisplayTable } from './display-table.mjs';
 import { defineTool } from '../../../../packages/runtime/tools.mjs';
 
 export const PYTHON_TOOL = 'run_python';
+export const PYTHON_DELIVERY = 'chat-python-deliveries';
 
 interface SandboxResult {
   ok: boolean;
@@ -84,8 +86,10 @@ export function pythonTool(socketPath: string, files?: {
       schema: { type: 'object', properties: { text: { type: 'string', required: true }, tableId: { type: 'string' }, artifacts: { type: 'array', items: artifactItems, required: true } },
         additionalProperties: false },
       render: (_args, result) => [{ type: 'text', text: result.artifacts.length ? result.text + '\n' + JSON.stringify({ artifacts: result.artifacts }) : result.text }],
-      presentationMeta: (_args, result) => ({ kind: 'chat-python-deliveries', fileIds: result.artifacts.map(item => item.revision_id),
-        ...(result.tableId && { tableId: result.tableId }) }),
+      presentationMeta: (_args, result) => ({
+        kind: PYTHON_DELIVERY, fileIds: result.artifacts.map(item => item.revision_id),
+        resourceByRevision: resourceByRevision(result.artifacts), ...(result.tableId && { tableId: result.tableId }),
+      }),
     },
     async execute({ code, inputs = [], outputs = [] }, { signal, agent }) {
       if (!code.trim() || code.includes('\0') || Buffer.byteLength(code) > 32 * 1024) {
@@ -98,8 +102,7 @@ export function pythonTool(socketPath: string, files?: {
       const transferred = ids.length && files && agent ? await files.input(agent.id, ids) : [];
       for (const [i, item] of inputs.entries()) transferred[i].name = item.alias;
       const result = await run(socketPath, { code, inputs: transferred, outputs: declared.map(item => item.name) }, signal);
-      const output = [result.stdout, result.stderr && 'stderr:\n' + result.stderr].filter(Boolean).join('\n')
-        .replaceAll(DELIVERY_PREFIX, 'Python output — ' + DELIVERY_PREFIX);
+      const output = [result.stdout, result.stderr && 'stderr:\n' + result.stderr].filter(Boolean).join('\n');
       if (!result.ok) throw new Error([result.reason, output].filter(Boolean).join('\n'));
       if ((result.files?.length ?? 0) !== declared.length) throw new Error('Missing declared output. No files published.');
       const pending = [];
@@ -166,8 +169,7 @@ export async function pythonStep(socketPath: string, options: {
     transferred.push({ name: item.name, data: file.data.toString('base64') });
   }
   const result = await run(socketPath, { code, inputs: transferred, outputs: declared.map(item => item.name) }, signal);
-  const output = [result.stdout, result.stderr && 'stderr:\n' + result.stderr].filter(Boolean).join('\n')
-    .replaceAll(DELIVERY_PREFIX, 'Python output — ' + DELIVERY_PREFIX);
+  const output = [result.stdout, result.stderr && 'stderr:\n' + result.stderr].filter(Boolean).join('\n');
   if (!result.ok) throw new Error([result.reason, output].filter(Boolean).join('\n'));
   const fileIds: string[] = [];
   declared.forEach(options.validateOutput);

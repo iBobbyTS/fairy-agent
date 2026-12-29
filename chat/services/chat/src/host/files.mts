@@ -37,7 +37,6 @@ export interface ChatFile {
   revisionId?: string;
 }
 
-export const DELIVERY_PREFIX = 'Chat deliverable: ';
 const ATTACHMENT_PREFIX = 'Chat attachment handles:\n';
 
 // The files of a message as the model receives them: one line per file with its ID, which artifact_read reads.
@@ -49,12 +48,6 @@ export function isAttachmentContext(text: string) {
   return text.startsWith(ATTACHMENT_PREFIX);
 }
 
-export function deliveryIds(text: string) {
-  return text.split('\n').flatMap(line => {
-    const id = line.slice(DELIVERY_PREFIX.length);
-    return line.startsWith(DELIVERY_PREFIX) && fileIdPattern.test(id) ? [id] : [];
-  });
-}
 
 export function createFiles(directory: string, store: AttachmentStore, catalog?: ReturnType<typeof createResourceCatalog>,
   onUpload?: (file: ChatFile) => void) {

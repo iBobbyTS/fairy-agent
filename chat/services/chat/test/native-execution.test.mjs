@@ -427,6 +427,9 @@ test('turn-scoped VMs retain work across calls, finish after delivery and recrea
     'first-session', 'second-call');
   assert.deepEqual(delivered.artifacts, [{ resource_id: originalGeneration, revision_id: delivered.fileIds[0],
     version: 2, title: '报告.txt', bytes: outcome.length }]);
+  assert.deepEqual(native.tool.output.presentationMeta({}, delivered), {
+    kind: NATIVE_DELIVERY, fileIds: delivered.fileIds, resourceByRevision: { [delivered.fileIds[0]]: originalGeneration },
+  });
   const [scope] = applied.scopes.keys();
   assert.equal(applied.scopes.get(scope).generation, originalGeneration);
   assert.equal(delivered.fileIds.length, 1);

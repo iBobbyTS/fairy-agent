@@ -1,4 +1,5 @@
-import { artifactItems, checkOutputs, outputDeclarations, outputItems, reference, type Output, type PublishedFile } from './execution-files.mjs';
+import { artifactItems, checkOutputs, outputDeclarations, outputItems, reference, resourceByRevision,
+  type Output, type PublishedFile } from './execution-files.mjs';
 import { addAbortListener } from 'node:events';
 import { defineTool } from '../../../../packages/runtime/tools.mjs';
 import {
@@ -243,7 +244,9 @@ export function createNativeExecution(options: {
         fileIds: { type: 'array', items: { type: 'string' }, required: true },
       }, additionalProperties: false },
       render: (_args, result) => [{ type: 'text', text: result.artifacts.length ? result.text + '\n' + JSON.stringify({ artifacts: result.artifacts }) : result.text }],
-      presentationMeta: (_args, result) => result.fileIds.length ? { kind: NATIVE_DELIVERY, fileIds: result.fileIds } : null,
+      presentationMeta: (_args, result) => result.fileIds.length ? {
+        kind: NATIVE_DELIVERY, fileIds: result.fileIds, resourceByRevision: resourceByRevision(result.artifacts),
+      } : null,
     },
     async execute(args, { agent, callId, signal }) {
       if (Object.keys(args).some(key => !['command', 'inputs', 'outputs', 'timeout_seconds', 'recreate'].includes(key))) {

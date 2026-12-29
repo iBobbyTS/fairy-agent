@@ -1,17 +1,17 @@
 import { frozenReferences, isReferenceContext } from './chat-references.mjs';
-import { frozenArtifacts, isArtifactContext, type ArtifactCard } from './attached-artifacts.mjs';
+import { frozenArtifacts, validDraftId, isArtifactContext, type ArtifactCard } from './attached-artifacts.mjs';
 import { chunkHasVisibleText, runFirstVisibleTime, type ToolCallId } from '../../../../packages/runtime/llm.mjs';
 import type { SessionEvent, SessionSeq } from '../../../../packages/runtime/session.mjs';
 import { historySources, type HistorySource } from './history-sources.mjs';
 import type { InteractionView } from './interactions.mjs';
-import { PYTHON_TOOL } from './sandbox.mjs';
+import { PYTHON_DELIVERY, PYTHON_TOOL } from './sandbox.mjs';
 import { PublishedAnswer } from './published-answer.mjs';
 import { checkAnswer, collectAnswerEvidence, type AnswerCheck } from './answer-checks.mjs';
 import { NATIVE_DELIVERY, NATIVE_TOOL } from './native-execution.mjs';
 import { AMBIENT_REQUEST, DELEGATION_NOTICE } from './delegations.mjs';
 import { ARTIFACT_SAVED, ARTIFACT_UNSAVED } from './artifact-edits.mjs';
 
-import { deliveryIds, fileIdPattern, isAttachmentContext } from './files.mjs';
+import { fileIdPattern, isAttachmentContext } from './files.mjs';
 
 export const QUESTION_TOOL = 'ask_user_question';
 export const SEARCH_TOOL = 'web_search';
@@ -270,8 +270,7 @@ function scheduleCard(meta: unknown): ScheduleCard | undefined {
     nextRunAt: typeof nextRunAt === 'string' && Number.isFinite(Date.parse(nextRunAt)) ? new Date(nextRunAt).toISOString() : null };
 }
 
-// artifact_edit_document is the earlier name of artifact_edit; both stay so that earlier answers keep their cards.
-const artifactTools = new Set(['artifact_create_document', 'artifact_edit_document', 'artifact_edit',
+const artifactTools = new Set(['artifact_edit',
   'connector_create_email_draft', 'connector_read_email_draft', 'connector_update_email_draft']);
 
 function artifactCard(meta: unknown): ArtifactCard | undefined {
@@ -283,7 +282,7 @@ function artifactCard(meta: unknown): ArtifactCard | undefined {
   if (kind === 'document' && typeof id === 'string' && typeof revisionId === 'string' &&
       fileIdPattern.test(id) && fileIdPattern.test(revisionId)) return { kind, id, revisionId, ...label };
   if (kind === 'email_draft' && typeof accountId === 'string' && /^[0-9a-f-]{36}$/i.test(accountId) &&
-      typeof draftId === 'string' && draftId.length > 0 && draftId.length <= 1024) return { kind, accountId, draftId, ...label };
+      validDraftId(draftId)) return { kind, accountId, draftId, ...label };
 }
 
 type Row = WorkRow | { id: number; role: 'delivery'; fileIds: string[] } | { id: number; role: 'tables'; tableId: string }
@@ -495,23 +494,16 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
       if (sourceTool && !data.message.isError && turnStart) {
         collectAnswerEvidence(evidence, sourceTool, data.meta, () => textOf(data.message));
       }
-      if (!data.message.isError && python.has(data.message.source.callId)) {
-        const meta = data.meta;
-        const structured = meta && typeof meta === 'object' && !Array.isArray(meta) && meta.kind === 'chat-python-deliveries';
-        const fileIds = structured ? (Array.isArray(meta.fileIds) ? meta.fileIds.filter((id): id is string =>
-          typeof id === 'string' && fileIdPattern.test(id)).slice(0, 6) : []) : deliveryIds(textOf(data.message));
-        if (fileIds.length) rows.push({ id: seq, role: 'delivery', fileIds });
-        if (meta && typeof meta === 'object' && !Array.isArray(meta) && (structured || meta.kind === 'chat-display-tables') &&
-            typeof meta.tableId === 'string' && fileIdPattern.test(meta.tableId)) {
-          rows.push({ id: seq, role: 'tables', tableId: meta.tableId });
-        }
-      }
-      if (!data.message.isError && native.has(data.message.source.callId)) {
-        const meta = data.meta;
-        if (meta && typeof meta === 'object' && !Array.isArray(meta) && meta.kind === NATIVE_DELIVERY &&
-            Array.isArray(meta.fileIds) && meta.fileIds.length <= 6) {
+      const meta = data.meta;
+      const callId = data.message.source.callId;
+      if (!data.message.isError && meta && typeof meta === 'object' && !Array.isArray(meta) &&
+          ((python.has(callId) && meta.kind === PYTHON_DELIVERY) || (native.has(callId) && meta.kind === NATIVE_DELIVERY))) {
+        if (Array.isArray(meta.fileIds) && meta.fileIds.length <= 6) {
           const fileIds = [...new Set(meta.fileIds.filter((id): id is string => typeof id === 'string' && fileIdPattern.test(id)))];
           if (fileIds.length) rows.push({ id: seq, role: 'delivery', fileIds });
+        }
+        if (meta.kind === PYTHON_DELIVERY && typeof meta.tableId === 'string' && fileIdPattern.test(meta.tableId)) {
+          rows.push({ id: seq, role: 'tables', tableId: meta.tableId });
         }
       }
     }

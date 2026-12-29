@@ -23,7 +23,8 @@ const history = [
 
 test('Python delivery metadata pins only declared files alongside a table', () => {
   const id = 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5';
-  const meta = { kind: 'chat-python-deliveries', tableId: id, fileIds: [id] };
+  const resourceId = 'c7c7c7c7-c7c7-47c7-87c7-c7c7c7c7c7c7';
+  const meta = { kind: 'chat-python-deliveries', tableId: id, fileIds: [id], resourceByRevision: { [id]: resourceId } };
   const view = project([start(0), prompt(1, 'export'), event(2, 'tool/call', { callId: 'py', name: 'run_python', arguments: '{}' }),
     event(3, 'tool/result', { meta, message: { source: { callId: 'py' },
       content: [text('Chat deliverable: b6b6b6b6-b6b6-46b6-86b6-b6b6b6b6b6b6')] } }), finish(4)], { busy: false });
@@ -31,9 +32,16 @@ test('Python delivery metadata pins only declared files alongside a table', () =
   assert.equal(view.rows.find(row => row.role === 'tables').tableId, id);
 });
 
+test('stdout alone cannot establish a file delivery', () => {
+  const view = project([start(0), prompt(1, 'export'), event(2, 'tool/call', { callId: 'py', name: 'run_python', arguments: '{}' }),
+    event(3, 'tool/result', { message: { source: { callId: 'py' },
+      content: [text('Chat deliverable: b6b6b6b6-b6b6-46b6-86b6-b6b6b6b6b6b6')] } }), finish(4)], { busy: false });
+  assert.equal(view.rows.some(row => row.role === 'delivery'), false);
+});
+
 test('Python table metadata replays only for successful Python calls', () => {
   const tableId = 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5';
-  const meta = { kind: 'chat-display-tables', tableId };
+  const meta = { kind: 'chat-python-deliveries', fileIds: [], tableId };
   const timeline = [start(0), prompt(1, 'display a table'),
     event(2, 'tool/call', { callId: 'first', name: 'run_python', arguments: '{}' }),
     event(3, 'tool/result', { meta, message: { source: { callId: 'first' }, content: [text('Private stdout')] } }),
@@ -57,7 +65,7 @@ test('artifact cards replay pinned document and mailbox draft references without
       message: { source: { callId: String(seq) }, content: [text('PRIVATE_OUTPUT')], isError } }),
   ];
   const view = project([start(0), prompt(1, 'prepare both'),
-    ...results(2, 'artifact_create_document', document),
+    ...results(2, 'artifact_edit', document),
     ...results(4, 'connector_read_email_draft', draft),
     ...results(6, 'connector_update_email_draft', draft, true),
     ...results(8, 'web_search', draft), finish(10)], { busy: false, canStop: false, interactions: [], draft: null });
