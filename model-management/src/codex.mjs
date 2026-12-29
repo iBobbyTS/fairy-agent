@@ -1,4 +1,17 @@
-import { isOpenAICodexReauthRequiredError, refreshOpenAICodexCredential } from 'dsh-codex';
+export class ReauthorizationRequired extends Error {}
+
+export function codexHeaders({ access, accountId }) {
+  return { Authorization: 'Bearer ' + access, 'ChatGPT-Account-Id': accountId };
+}
+
+async function usage(credential) {
+  const response = await fetch('https://chatgpt.com/backend-api/wham/usage', {
+    headers: codexHeaders(credential), redirect: 'error', signal: AbortSignal.timeout(10_000),
+  });
+  await response.body?.cancel();
+  if (response.status === 401) throw new ReauthorizationRequired();
+  if (!response.ok) throw new Error('Codex usage check failed.');
+}
 
 // Consumers only need access; keep refresh and identity tokens in the private store.
 export function externalCredential({ access, expires, accountId }) {
@@ -18,17 +31,17 @@ export const codexMonitorDefaults = {
 
 const retryDelay = (failures, base, max) => Math.min(max, base * 2 ** Math.min(Math.max(failures - 1, 0), 20));
 
-export function codexMonitor(service, options = {}) {
-  const config = typeof options === 'function' ? { refresh: options } : options;
+export function codexMonitor(account, options = {}) {
   const {
-    refresh = refreshOpenAICodexCredential,
+    refresh = account.refresh,
+    probe = usage,
     now = Date.now,
     refreshWindowMs = codexMonitorDefaults.refreshWindowMs,
     probeMs = codexMonitorDefaults.probeMs,
     authCheckMs = codexMonitorDefaults.authCheckMs,
     retryBaseMs = codexMonitorDefaults.retryBaseMs,
     retryMaxMs = codexMonitorDefaults.retryMaxMs,
-  } = config;
+  } = options;
   let rejectedAccess;
   let lastAccess;
   let nextProbe = 0;
@@ -46,29 +59,29 @@ export function codexMonitor(service, options = {}) {
     // CLI or another process, so it remains the worst-case wake bound for a local credential change.
     let nextCheckAt = startedAt + authCheckMs;
     try {
-      const { authenticated, expiresAt } = await service.authStatus();
-      if (!authenticated) {
+      let credential = await account.read();
+      if (!credential) {
         failures = 0;
         refreshFailures = 0;
         resetProbe();
         check.nextCheckAt = nextCheckAt;
         return;
       }
-      const expiry = expiresAt.getTime();
-      if (expiry - now() < refreshWindowMs) {
+      const expiry = credential.expires;
+      if (expiry - now() <= refreshWindowMs) {
         try {
-          await refresh(service.credentials);
+          await refresh(credential);
           refreshFailures = 0;
         } catch {
           console.error('Could not refresh Codex credentials.');
           refreshFailures++;
           nextCheckAt = Math.min(nextCheckAt, now() + retryDelay(refreshFailures, retryBaseMs, retryMaxMs));
         }
+        credential = await account.read();
       } else {
         refreshFailures = 0;
         nextCheckAt = Math.min(nextCheckAt, expiry - refreshWindowMs);
       }
-      const credential = await service.credentials.read('openai-codex');
       if (!credential || credential.expires <= now()) {
         failures = 0;
         resetProbe();
@@ -76,18 +89,16 @@ export function codexMonitor(service, options = {}) {
         return;
       }
       nextCheckAt = Math.min(nextCheckAt, credential.expires);
-      // authStatus reports local presence only. Match the fork's signed-in/reauth distinction:
-      // transport and quota failures are not evidence of revocation.
       const at = now();
       if (credential.access !== lastAccess || at >= nextProbe) {
         lastAccess = credential.access;
         try {
-          await service.usage();
+          await probe(credential);
           rejectedAccess = undefined;
           probeFailures = 0;
           nextProbe = at + probeMs;
         } catch (error) {
-          if (isOpenAICodexReauthRequiredError(error)) {
+          if (error instanceof ReauthorizationRequired) {
             rejectedAccess = credential.access;
             probeFailures = 0;
             nextProbe = at + probeMs;
@@ -101,7 +112,7 @@ export function codexMonitor(service, options = {}) {
       nextCheckAt = Math.min(nextCheckAt, nextProbe);
       check.nextCheckAt = nextCheckAt;
       failures = 0;
-      if (rejectedAccess !== credential.access) return externalCredential(credential);
+      if (credential.expires > now() && rejectedAccess !== credential.access) return externalCredential(credential);
     } catch {
       console.error('Could not read Codex credentials.');
       failures++;

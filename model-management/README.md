@@ -4,7 +4,7 @@ Fairy Model Management (MM) is the only service that stores deployment credentia
 
 ## Run and test
 
-Use Node `^24.22.3 || >=26.13.1`. Install the locked dependencies, including the compatible `dsh-codex` fork with external-refresh support. The tests start a real isolated DSH profile with synthetic keys and a fixture for upstream discovery. They do not need a live account.
+Use Node `^24.22.3 || >=26.13.1`. The Node service runs directly from `src/main.mjs`. The tests start an isolated Fairy service with synthetic keys and a fixture for upstream discovery. They do not need a live account.
 
 ```sh
 npm ci
@@ -20,16 +20,22 @@ Run `npm start` with private, writable directories. For local use, bind to `127.
 
 | Variable | Meaning |
 | --- | --- |
-| `DSH_HOME` | Required private directory, `/data` in Docker. Contains DSH credentials, `.openai-codex-auth.json`, `model-assignments.json` and `search-provider-state.json`. |
+| `FAIRY_HOME` | Required private directory, `/data` in Docker. Contains `.credentials.yaml`, `.openai-codex-auth.json`, `model-assignments.json` and `search-provider-state.json`. |
 | `MODEL_ADMIN_TOKEN` | Required Gateway bearer, 32–512 printable non-space ASCII characters. |
 | `MODEL_SERVICE_TOKEN` | Optional separate Chat/Ambient bearer with the same constraints. Without it global failure reporting returns 503. |
-| `OPENCODE_GO_API_KEY`, `DEEPSEEK_API_KEY` | Nonempty values overwrite the same-named DSH credential references on startup. |
+| `OPENCODE_GO_API_KEY`, `DEEPSEEK_API_KEY` | Nonempty values overwrite the same-named API key references on startup. |
 | `MODEL_DEFAULT_PROVIDER`, `MODEL_DEFAULT_MODEL` | Initial Chat provider and preferred upstream model. Defaults to OpenCode Go and `deepseek-v4.1-flash` (`deepseek-flash` for `deepseek-official`). Ambient starts empty. |
 | `MODEL_DEFAULT_MEMORY_MODEL` | Initial Memory catalogue ID. Unset defaults to `openai-codex:gpt-6.3-astra`. An explicitly empty value disables it. A qualified ID must match exactly; an unmatched ID selects nothing. For migration, a bare `DREAM_MODEL` can also resolve to a unique compatible completions model, never to a subscription. Saved choices, including empty, always win. |
 | `MODEL_SEED_MEMORY_FROM_CHAT` | `1` seeds a new configuration from the exact compatible initial Chat default instead of Codex, only when `MODEL_DEFAULT_MEMORY_MODEL` is unset. This does not populate legacy assignment files. |
 | `MODEL_CHAT_OUTPUT_DIR`, `MODEL_AMBIENT_OUTPUT_DIR`, `MODEL_MEMORY_OUTPUT_DIR` | Three distinct directories; defaults `/projections/chat`, `/projections/ambient`, `/projections/memory`. |
 | `MODEL_BIND`, `MODEL_PORT` | HTTP listener, defaults `0.0.0.0:8782`. |
 | `MODEL_CATALOG_RETRY_MS`, `MODEL_PANEL` | Initial publication/catalogue retry delay (30000 ms, doubled on further failures to at most five minutes) and optional panel path (default `web/dist/panel.js`). |
+
+## Private data and Codex CLI
+
+Reuse the existing private volume as `FAIRY_HOME`; do not run two managers against one volume. The service reads the version-1 `refs` map in `.credentials.yaml`, preserving unrelated records when rotating keys. Only nonblank environment values change the saved keys. Credential files must be regular, owner-only files (mode `0600`). Back up the volume before upgrades. Old profile directories are neither loaded nor removed.
+
+On a workstation with `FAIRY_HOME` set, use `node src/codex-cli.mjs login` to open the default browser (`open` on macOS, `xdg-open` on Linux) and complete the localhost:1455 callback. `status --json` checks the local credential lifetime only (0 signed in, 1 signed out, 2 read failure). `refresh` exchanges a rotating token under the same lock as automatic refresh. `import` reads a complete, unexpired version-1 private OAuth document from stdin; `logout` removes the local credential. These commands never print credentials or authorization URLs. Use the deployment helper below rather than sharing a refresh token between installations.
 
 ## HTTP contracts
 
@@ -60,7 +66,7 @@ Codex Search requires a signed-in, unexpired credential without a reauthorizatio
 
 Consumers choose the first available provider outside cooldown each turn. After a failed provider request they can switch on the next step, report the one-hour deadline, and merge local failures after an MM outage. Zero results are not failures. Expired marks are ignored on read/publication; consumers resume directly at expiry without probing. No available provider means no search or fetch tools.
 
-MM checks local OAuth status at startup and on in-process account changes, and schedules the next check from the earliest of the credential expiry, the 20-minute refresh window, the five-minute usage probe and a bounded failure retry. It refreshes below 20 minutes remaining, checks usage for reauthorization on a new access token and at most every five minutes otherwise, and republishes on changes. Refresh, read and probe failures back off from 15 seconds up to the normal cadence; transport failures never revoke a still-valid credential. The deployment login writes the credential file from another process, which has no in-process change notification, so a one-minute local authentication safety check remains to notice new logins and revocations as quickly as before. No consumer can refresh; if MM stops, the last published files remain usable until their credentials expire.
+MM checks local OAuth status at startup and when the private credential file changes, and schedules the next check from the earliest of the credential expiry, the 20-minute refresh window, the five-minute usage probe and a bounded failure retry. It refreshes below 20 minutes remaining, checks usage for reauthorization on a new access token and at most every five minutes otherwise, and republishes on changes. Refresh, read and probe failures back off from 15 seconds up to the normal cadence; transport failures never revoke a still-valid credential. A local check every minute catches changes missed by file notifications. No consumer can refresh; if MM stops, the last published files remain usable until their credentials expire.
 
 ## Read-only projections
 
@@ -72,13 +78,13 @@ Mount only the corresponding volume in each consumer, read-only. MM publishes vi
 | `fairy-models_ambient` | Same format for Ambient, with its own inference assignments. |
 | `fairy-models_memory` | Only `models.json`, atomically replaced. `model` is the upstream ID. An empty or unavailable assignment publishes `{revision:"",url:"",model:"",apiKey:""}`. |
 
-Chat and Ambient `models.json` contain `{revision,catalog:{defaultModel,models},providers,search}`. An empty catalogue has default `""`. Each provider record may contain `profile`, `credentialRef` and `apiKey`. The official DeepSeek key is always included when configured, even without an assigned DeepSeek model. Selected `openai-codex` has an empty record. The separate `codex-auth.json` is an external-refresh document `{version:1,credential:{type:"oauth",access,expires,accountId}}`, never a refresh or ID token. Both applications receive it for search and image generation even without assigned Codex models. Loss of authorization removes that file and Codex models.
+Chat and Ambient `models.json` contain `{revision,catalog:{defaultModel,models},providers,search}`. An empty catalogue has default `""`. Model entries include `contextWindow`, `inputModalities`, `efforts` and `defaultEffort`. Each provider record may contain `profile`, `credentialRef` and `apiKey`. The official DeepSeek key is always included when configured, even without an assigned DeepSeek model. Selected `openai-codex` has an empty record. The separate `codex-auth.json` is an external-refresh document `{version:1,credential:{type:"oauth",access,expires,accountId}}`, never a refresh or ID token. Both applications receive it for search and image generation even without assigned Codex models. Loss of authorization removes that file and Codex models.
 
 `search` is `{order,providers:{codex,deepseek},cooldownMs:3600000}`. Each search provider contains only `{available,unavailableUntil}`.
 
 For `openai-codex`, Memory receives `{revision,provider:"openai-codex",model,contextWindow,reasoningEffort,credential:{type:"oauth",access,expires,accountId}}`. Only the current, unexpired subscription is published. Token rotation changes the revision; sign-out or reauthorization clears the projection. There is no separate auth file, refresh token or API key. A missing subscription never selects a namesake from another provider.
 
-Otherwise Memory receives `{revision,url,modelId,model,contextWindow,apiKey,reasoningEffort?}` without OAuth credentials. The resolved pi-ai `openai-completions` route uses the configured `baseURL` or the model catalogue `baseUrl`, trimmed of trailing slashes, plus `/chat/completions`. For the configured OpenCode Go models this is `https://opencode.ai/inference/go/openai/v1/chat/completions`. DeepSeek Official uses its OpenAI-compatible `https://api.deepseek.com/v1/chat/completions`, not the DSH Anthropic route.
+Otherwise Memory receives `{revision,url,modelId,model,contextWindow,apiKey,reasoningEffort?}` without OAuth credentials. The resolved pi-ai `openai-completions` route uses the configured `baseURL` or the model catalogue `baseUrl`, trimmed of trailing slashes, plus `/chat/completions`. For the configured OpenCode Go models this is `https://opencode.ai/inference/go/openai/v1/chat/completions`. DeepSeek Official uses its OpenAI-compatible `https://api.deepseek.com/v1/chat/completions`, not the Anthropic Messages route.
 
 Memory uses 80% of `contextWindow` as the input budget. Publish this projection before upgrading Memory. The completions `modelId` is the catalogue identity, not the upstream name. An old projection without a window cannot be used offline.
 
@@ -86,6 +92,6 @@ An enumeration failure retains previously published selected models while other 
 
 ## Deployment
 
-Follow the [NAS instructions](deploy/README.md) to build and apply a verified Linux amd64 release. Run `deploy/release.sh codex-login SSH_HOST` on the operator machine. It skips an existing signed-in session; append `--force` to reauthorize. Complete browser OAuth locally (localhost:1455); the script validates the temporary login, transfers the document over SSH stdin to the running MM container, verifies `status --json` there, and removes the temporary DSH home. Do not redirect OAuth credentials or URLs into logs.
+Follow the [NAS instructions](deploy/README.md) to build and apply a verified Linux amd64 release. Run `deploy/release.sh codex-login SSH_HOST` on the operator machine. It skips an existing signed-in session; append `--force` to reauthorize. Complete browser OAuth locally (localhost:1455); the script validates the temporary login, transfers the document over SSH stdin to the running MM container, verifies `status --json` there, and removes the temporary private home. Do not redirect OAuth credentials or URLs into logs.
 
 Only the authenticated Gateway should expose settings. The private `fairy-models` network carries internal traffic; the default bridge provides API egress. Compose publishes no host port.

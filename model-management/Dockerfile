@@ -12,8 +12,7 @@ COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev --no-audit --no-fund \
     && install -d -m 0700 -o node -g node /data
 COPY src src
-COPY runtime runtime
 COPY --from=panel /app/web/dist/panel.js ./web/dist/panel.js
 USER node
-ENV DSH_HOME=/data DSH_TELEMETRY_DISABLED=1
-ENTRYPOINT ["/bin/sh", "/app/runtime/start.sh"]
+ENV FAIRY_HOME=/data
+ENTRYPOINT ["node", "/app/src/main.mjs"]

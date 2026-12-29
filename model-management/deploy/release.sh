@@ -71,7 +71,7 @@ PY
     fi
     status() {
       local result rc=0
-      result=$(target node /app/node_modules/dsh-codex/lib/bin.js status --json </dev/null) || rc=$?
+      result=$(target node /app/src/codex-cli.mjs status --json </dev/null) || rc=$?
       case "$rc:$result" in
         0:*'"signed-in"'*) echo 'Codex signed in.' ;;
         1:*'"signed-out"'*) return 1 ;;
@@ -85,37 +85,18 @@ PY
       [[ $rc == 1 ]] || exit "$rc"
     fi
     umask 077
-    tmp="$root/.agent-work/tmp/codex-login-$(date +%Y%m%d-%H%M)"
+    tmp="${FAIRY_LOGIN_TMP_ROOT:-$root/../.agent-work/tmp}/codex-login-$(date +%Y%m%d-%H%M)"
     mkdir -p "$tmp"
-    home=$(mktemp -d "$tmp/profile.XXXXXXXX")
+    home=$(mktemp -d "$tmp/home.XXXXXXXX")
     trap 'rm -rf -- "${home:?}"' EXIT
-    export DSH_HOME=$home
-    cli="$root/node_modules/dsh-codex/lib/bin.js"
+    export FAIRY_HOME=$home
+    cli="$root/src/codex-cli.mjs"
     echo 'Complete Codex sign-in in the browser on this computer.' >&2
-    # login opens the browser and also prints the OAuth URL. Do not capture it in deployment logs.
+    # Browser and OAuth diagnostics must never reach deployment logs.
     node "$cli" login >/dev/null 2>&1 || { echo 'Codex login failed.' >&2; exit 1; }
     node "$cli" status --json >/dev/null
-    # Keep credential bytes off the command line. Parse the entire transfer before taking the
-    # same file lock used by the running manager. The remote shell single-quotes this script.
-    import_script=$(cat <<'JS'
-try {
-  const { text } = await import("node:stream/consumers");
-  const { version, credential } = JSON.parse(await text(process.stdin));
-  if (version !== 1 || credential?.type !== "oauth" ||
-      ![credential.access, credential.refresh, credential.accountId].every(value => typeof value === "string" && value.trim()) ||
-      !Number.isFinite(credential.expires) || credential.expires <= Date.now()) {
-    throw new Error("Invalid Codex credential");
-  }
-  const { OpenAICodexCredentialStore } = await import("dsh-codex");
-  await new OpenAICodexCredentialStore().modify("openai-codex", async () => credential);
-} catch {
-  // Parsing errors can include the sensitive input.
-  console.error("Could not import Codex credentials.");
-  process.exitCode = 1;
-}
-JS
-    )
-    target node --input-type=module -e "$import_script" < "$home/.openai-codex-auth.json"
+    # Transfer the credential only through stdin. MM owns validation, locking and atomic replacement.
+    target node /app/src/codex-cli.mjs import < "$home/.openai-codex-auth.json"
     status
     ;;
   *) echo 'Usage: release.sh build BUNDLE | nas-apply SSH_HOST BUNDLE | codex-login SSH_HOST [--force] | codex-login-local [--force]' >&2; exit 64 ;;

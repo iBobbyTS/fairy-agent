@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { OpenAICodexReauthRequiredError } from 'dsh-codex';
-import { codexMonitor, codexMonitorDefaults } from '../src/codex.mjs';
+import { codexMonitor, codexMonitorDefaults, ReauthorizationRequired } from '../src/codex.mjs';
 import { modelServer } from '../src/http.mjs';
 
 const adminToken = 'fake-admin-' + 'a'.repeat(40);
@@ -41,11 +40,7 @@ function credentialService({ expires, access, usage }) {
   const credential = { type: 'oauth', access, refresh: 'private-refresh', accountId: 'account', expires };
   return {
     credential,
-    service: {
-      authStatus: async () => ({ authenticated: true, expiresAt: new Date(credential.expires) }),
-      credentials: { read: async () => credential },
-      usage: async () => usage(credential),
-    },
+    service: { read: async () => credential, probe: usage },
   };
 }
 
@@ -57,8 +52,8 @@ test('Codex monitor reports probe, refresh and expiry wake deadlines', async t =
   let probes = 0;
   let refreshed = 0;
   const { credential, service } = credentialService({ expires, access, usage: async () => { probes++; } });
-  service.authStatus = async () => ({ authenticated: true, expiresAt: new Date(credential.expires) });
   const check = codexMonitor(service, {
+    probe: service.probe,
     now: () => clock,
     refresh: async () => {
       refreshed++;
@@ -98,6 +93,7 @@ test('Codex monitor reports probe, refresh and expiry wake deadlines', async t =
     usage: async () => {} });
   let refreshCalls = 0;
   const refreshCheck = codexMonitor(refreshService.service, {
+    probe: refreshService.service.probe,
     now: () => refreshClock,
     refresh: async () => { refreshCalls++; refreshService.credential.expires = refreshClock + 3_600_000; },
     probeMs: 10_000_000,
@@ -113,6 +109,7 @@ test('Codex monitor reports probe, refresh and expiry wake deadlines', async t =
     usage: async () => {} });
   let dueRefresh = 0;
   const nearCheck = codexMonitor(near.service, {
+    probe: near.service.probe,
     now: () => nearClock,
     refresh: async () => { dueRefresh++; },
     probeMs: 10_000_000,
@@ -127,6 +124,7 @@ test('Codex monitor reports probe, refresh and expiry wake deadlines', async t =
   const expiring = credentialService({ expires: expiryClock + 30_000, access: 'expiring',
     usage: async () => {} });
   const expiryCheck = codexMonitor(expiring.service, {
+    probe: expiring.service.probe,
     now: () => expiryClock,
     refresh: async () => { throw new Error('temporarily unavailable'); },
     probeMs: 10_000_000,
@@ -148,6 +146,7 @@ test('Codex monitor backs off after refresh and probe failures without revoking 
     let refreshCalls = 0;
     let refreshFails = true;
     const check = codexMonitor(service, {
+      probe: service.probe,
       now: () => clock,
       refresh: async () => {
         refreshCalls++;
@@ -188,6 +187,7 @@ test('Codex monitor backs off after refresh and probe failures without revoking 
     const probeService = credentialService({ expires: probeClock + 5_000_000, access: 'probe-access',
       usage: async () => { probes++; if (usageError) throw usageError; } });
     const probeCheck = codexMonitor(probeService.service, {
+      probe: probeService.service.probe,
       now: () => probeClock,
       probeMs: 100_000,
       authCheckMs: 1_000_000,
@@ -202,15 +202,15 @@ test('Codex monitor backs off after refresh and probe failures without revoking 
     await probeCheck();
     assert.equal(probeCheck.nextCheckAt, probeClock + 2_000, 'probe failures back off');
     probeClock += 2_000;
-    usageError = new OpenAICodexReauthRequiredError();
+    usageError = new ReauthorizationRequired();
     assert.equal(await probeCheck(), undefined, 'a reauth rejection removes the credential');
     assert.equal(probeCheck.nextCheckAt, probeClock + 100_000,
       'a definitive rejection waits for the normal probe interval');
     // A transiently missing credential document must not clear a previous rejection of the same
     // access token; transport errors after it must not republish that rejected token.
-    probeService.service.credentials.read = async () => undefined;
+    probeService.service.read = async () => undefined;
     assert.equal(await probeCheck(), undefined);
-    probeService.service.credentials.read = async () => probeService.credential;
+    probeService.service.read = async () => probeService.credential;
     usageError = new Error('network unavailable');
     assert.equal(await probeCheck(), undefined, 'a rejected token stays revoked after a transport failure');
     assert.equal(probes, 4);
@@ -226,9 +226,7 @@ test('Codex monitor backs off after refresh and probe failures without revoking 
 test('a signed-out Codex credential keeps the one-minute local authentication safety check', async () => {
   let clock = 1_000_000;
   const check = codexMonitor({
-    authStatus: async () => ({ authenticated: false }),
-    credentials: { read: async () => undefined },
-    usage: async () => {},
+    read: async () => undefined,
   }, { now: () => clock });
   assert.equal(await check(), undefined);
   assert.equal(codexMonitorDefaults.authCheckMs, 60_000);
@@ -243,12 +241,9 @@ test('Codex monitor backs off with a bound when reading local credentials fails'
   let clock = 70_000_000;
   let readable = false;
   const check = codexMonitor({
-    authStatus: async () => {
+    read: async () => {
       if (!readable) throw new Error('credential document unreadable');
-      return { authenticated: false };
     },
-    credentials: { read: async () => undefined },
-    usage: async () => {},
   }, { now: () => clock, retryBaseMs: 1_000, retryMaxMs: 4_000 });
   assert.equal(await check(), undefined);
   assert.equal(check.nextCheckAt, clock + 1_000);

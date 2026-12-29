@@ -1,9 +1,0 @@
-{
-  "name": "@fairy/model-management-runtime",
-  "private": true,
-  "dsh": {
-    "profile": {
-      "bundles": ["@fairy/model-management-profile"]
-    }
-  }
-}

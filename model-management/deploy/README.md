@@ -12,7 +12,7 @@ The first NAS apply creates the private Docker network and the Chat, Ambient and
 
 In the root-only `/volume1/docker/fairy-model-management/.env`, set `OPENCODE_GO_API_KEY` and/or `DEEPSEEK_API_KEY` and a separate random `MODEL_SERVICE_TOKEN` shared with the Chat and Ambient runtimes. For a new Memory assignment, leave `MODEL_DEFAULT_MEMORY_MODEL` unset for Codex or set it explicitly for migration (see [initial settings](../README.md#run-and-test)). Reapply the release after changes. Empty keys preserve saved credentials.
 
-For Codex, install the same compatible `dsh-codex` dependency on the workstation and run:
+For Codex, install the locked Node dependencies with `npm ci` on the workstation. The helper uses `node src/codex-cli.mjs` on both ends. Run:
 
 ```sh
 FAIRY_NAS_SSH_CONFIG=/path/to/ssh-config deploy/release.sh codex-login fairy-nas

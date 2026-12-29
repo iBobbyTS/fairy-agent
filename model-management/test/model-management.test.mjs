@@ -8,12 +8,12 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { codexAccount } from '../src/credentials.mjs';
 import { openAssignments } from '../src/assignments.mjs';
 import { modelServer } from '../src/http.mjs';
 import { createModelProviders } from '../src/providers.mjs';
 import { projectionWriter } from '../src/projections.mjs';
-import { OpenAICodexCredentialStore, OpenAICodexReauthRequiredError } from 'dsh-codex';
-import { codexMonitor } from '../src/codex.mjs';
+import { codexMonitor, ReauthorizationRequired } from '../src/codex.mjs';
 import { openSearchState } from '../src/search.mjs';
 
 const app = fileURLToPath(new URL('..', import.meta.url));
@@ -29,25 +29,13 @@ const secrets = [...Object.values(keys), adminToken, serviceToken, replacement];
 const empty = { models: [], defaultModel: null };
 const selection = id => ({ models: [id], defaultModel: id });
 
-function providerContext(lists, failing) {
-  const settings = { writable: true, describe: () => [], mutate: async () => {} };
-  return {
-    on() {},
-    get(name) {
-      if (name === 'settings') return settings;
+function fixtureSources(lists, failing) {
+  return Object.fromEntries(Object.keys(lists).map(provider => [provider, {
+    models() {
+      if (failing.has(provider)) throw new Error('the catalogue is temporarily unavailable');
+      return lists[provider].map(id => ({ id, name: id.toUpperCase(), contextWindow: 32_768 }));
     },
-    llm: {
-      listProviders: () => Object.keys(lists).map(id => ({ id })),
-      listModels: async provider => {
-        if (failing.has(provider)) throw new Error('the catalogue is temporarily unavailable');
-        return lists[provider].map(id => ({ id }));
-      },
-      resolveModelInfo: async (provider, id) => ({ id, name: id.toUpperCase(), context: { contextWindow: 32_768 } }),
-      listConfigurableProviders: () => Object.keys(lists).map(provider => ({
-        provider, settingsNs: 'llm-' + provider, settingsPath: [],
-      })),
-    },
-  };
+  }]));
 }
 
 async function availablePort() {
@@ -60,35 +48,35 @@ async function availablePort() {
 }
 
 async function launch(env) {
-  const processDSH = spawn('sh', ['runtime/start.sh'], { cwd: app, env });
+  const child = spawn(process.execPath, ['src/main.mjs'], { cwd: app, env });
   let logs = '';
-  for (const stream of [processDSH.stderr, processDSH.stdout]) {
+  for (const stream of [child.stderr, child.stdout]) {
     stream.on('data', chunk => { logs += chunk.toString(); });
   }
-  const stopped = once(processDSH, 'exit');
+  const stopped = once(child, 'exit');
   return {
-    processDSH,
+    child,
     logs: () => logs,
     stop: async () => {
-      if (processDSH.exitCode === null) processDSH.kill('SIGTERM');
+      if (child.exitCode === null) child.kill('SIGTERM');
       await stopped;
     },
   };
 }
 
-test('native DSH manager authenticates writes, distributes scoped files, and restores state', async t => {
+test('native Fairy manager authenticates writes, distributes scoped files, and restores state', async t => {
   const root = await mkdtemp(join(tmpdir(), 'fairy-model-management-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const chat = join(root, 'chat');
   const ambient = join(root, 'ambient');
   const memory = join(root, 'memory');
-  const home = join(root, 'dsh');
+  const home = join(root, 'private');
   const panelPath = join(root, 'panel.js');
   await Promise.all([mkdir(chat), mkdir(ambient), mkdir(memory), mkdir(home),
     writeFile(panelPath, 'export function mountModelSettings() {}')]);
   const port = await availablePort();
   const env = {
-    ...process.env, DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1',
+    ...process.env, FAIRY_HOME: home,
     MODEL_BIND: '127.0.0.1', MODEL_PORT: String(port), MODEL_ADMIN_TOKEN: adminToken,
     MODEL_CHAT_OUTPUT_DIR: chat, MODEL_AMBIENT_OUTPUT_DIR: ambient, MODEL_PANEL: panelPath,
     MODEL_DEFAULT_PROVIDER: 'opencode-go', MODEL_DEFAULT_MODEL: 'deepseek-v4.1-flash',
@@ -111,7 +99,7 @@ test('native DSH manager authenticates writes, distributes scoped files, and res
 
   async function waitForLaunch() {
     for (let tries = 0; tries < 100; tries++) {
-      if (run.processDSH.exitCode !== null) break;
+      if (run.child.exitCode !== null) break;
       try {
         await request('/health', { token: null });
         await Promise.all([readFile(join(chat, 'models.json')), readFile(join(ambient, 'models.json'))]);
@@ -179,6 +167,9 @@ test('native DSH manager authenticates writes, distributes scoped files, and res
   const goModel = configured.catalog.find(entry => entry.id === go);
   assert.equal(goModel.memorySupported, true);
   assert.equal(goModel.contextWindow, 1_000_000);
+  assert.deepEqual(goModel.inputModalities, ['text', 'image']);
+  assert.equal(deepseek.id, 'deepseek-official:deepseek-flash');
+  assert.ok(deepseek.efforts.some(({ id, name }) => id === 'high' && name === 'High'));
   assert.equal(deepseek.contextWindow, 1_048_576);
   assert.equal(goModel.memoryDefaultEffort, 'high');
   assert.ok(goModel.efforts.some(({ id }) => id === 'low'));
@@ -251,8 +242,8 @@ test('search order and access edits preserve or revoke Memory through a catalogu
   await Promise.all(Object.values(directories).map(dir => mkdir(dir)));
   const path = join(root, 'model-assignments.json');
   const failing = new Set();
-  const ctx = providerContext({ alpha: ['one'], 'deepseek-official': ['two'] }, failing);
-  const providers = createModelProviders(ctx);
+  const sources = fixtureSources({ alpha: ['one'], 'deepseek-official': ['two'] }, failing);
+  const providers = createModelProviders({}, sources);
   const assignments = openAssignments(path, { provider: 'alpha' });
   const publish = projectionWriter({ providers, assignments, directories });
   let broken = false;
@@ -417,10 +408,9 @@ test('Codex rotates access on all assigned surfaces, never exports refresh, and 
   t.after(() => rm(root, { recursive: true, force: true }));
   const directories = { chat: join(root, 'chat'), ambient: join(root, 'ambient'), memory: join(root, 'memory') };
   await Promise.all(Object.values(directories).map(dir => mkdir(dir)));
-  const ctx = providerContext({ 'openai-codex': ['gpt-6.3-astra'] }, new Set());
-  ctx.llm.resolveModelInfo = async (_, id) => ({ id, name: id, context: { contextWindow: 192_000 },
-    reasoning: { efforts: [{ id: 'medium' }, { id: 'high' }] } });
-  const providers = createModelProviders(ctx);
+  const sources = fixtureSources({ 'openai-codex': ['gpt-6.3-astra'] }, new Set());
+  sources['openai-codex'].models = () => [{ id: 'gpt-6.3-astra', contextWindow: 192_000, levels: ['medium', 'high'] }];
+  const providers = createModelProviders({}, sources);
   const assignments = openAssignments(join(root, 'model-assignments.json'), { provider: 'openai-codex' });
   const publish = projectionWriter({ providers, assignments, directories });
   const state = openSearchState(join(root, 'search-provider-state.json'));
@@ -429,16 +419,16 @@ test('Codex rotates access on all assigned surfaces, never exports refresh, and 
   let authenticated = true;
   let probes = 0;
   let refreshed = 0;
-  const service = {
-    authStatus: async () => ({ authenticated, expiresAt: new Date(credential.expires) }),
-    credentials: { read: async () => credential },
-    async usage() { probes++; throw new Error('network unavailable'); },
-  };
-  const check = codexMonitor(service, async store => {
-    assert.equal(store, service.credentials);
-    refreshed++;
-    credential.expires = Date.now() + 3600_000;
-    credential.access = 'rotated-access';
+  const account = { read: async () => authenticated ? credential : undefined };
+  let probeError = new Error('network unavailable');
+  const check = codexMonitor(account, {
+    async probe() { probes++; throw probeError; },
+    async refresh(current) {
+      assert.equal(current, credential);
+      refreshed++;
+      credential.expires = Date.now() + 3600_000;
+      credential.access = 'rotated-access';
+    },
   });
   const sync = async () => {
     providers.updateCodex(await check());
@@ -477,12 +467,11 @@ test('Codex rotates access on all assigned surfaces, never exports refresh, and 
     const raw = await readFile(auth(dir), 'utf8');
     assert.deepEqual(JSON.parse(raw), { version: 1, credential: { type: 'oauth', access: credential.access,
       accountId: credential.accountId, expires: credential.expires } });
-    const external = new OpenAICodexCredentialStore(auth(dir), { credentialRefresh: 'external' });
-    assert.equal((await external.read('openai-codex')).access, credential.access);
+    assert.doesNotMatch(raw, /never-distribute|fake-id|not-distributed/);
   }
   await assert.rejects(stat(auth(directories.memory)), { code: 'ENOENT' });
   credential.access = 'revoked';
-  service.usage = async () => { throw new OpenAICodexReauthRequiredError(); };
+  probeError = new ReauthorizationRequired();
   const revoked = await sync();
   assert.deepEqual(revoked.catalog.models, []);
   assert.equal(revoked.search.providers.codex.available, false);
@@ -563,10 +552,13 @@ test('Memory follows the resolved window and never borrows it across identical c
   const profile = { api: 'openai-completions', baseURL: 'https://example.invalid/v1' };
   const assignments = openAssignments(join(root, 'assignments.json'), { piProfiles: { alpha: profile, beta: profile } });
   const failing = new Set();
-  const ctx = providerContext({ alpha: ['chat'], beta: ['chat'] }, failing);
+  const sources = fixtureSources({ alpha: ['chat'], beta: ['chat'] }, failing);
   const windows = { alpha: 8192, beta: 16_384 };
-  ctx.llm.resolveModelInfo = async (provider, id) => ({ id, name: id, context: { contextWindow: windows[provider] } });
-  const providers = createModelProviders(ctx);
+  for (const [provider, source] of Object.entries(sources)) {
+    source.models = () => failing.has(provider) ? Promise.reject(new Error('unavailable')) :
+      [{ id: 'chat', contextWindow: windows[provider] }];
+  }
+  const providers = createModelProviders({}, sources);
   const publish = projectionWriter({ providers, assignments, directories });
   const { entries } = await providers.current();
   const select = id => assignments.update(entries, { chat: selection('alpha:chat'), ambient: empty, memory: selection(id) });
@@ -598,11 +590,9 @@ test('Memory follows the resolved window and never borrows it across identical c
 test('a failed refresh logs no credential and drops an expired access token', async t => {
   const log = t.mock.method(console, 'error', () => {});
   const credential = { access: 'temporary-access', refresh: 'private-refresh', expires: Date.now() + 60_000, accountId: 'fake' };
-  const check = codexMonitor({
-    authStatus: async () => ({ authenticated: true, expiresAt: new Date(credential.expires) }),
-    credentials: { read: async () => credential },
-    async usage() { throw new Error('network unavailable'); },
-  }, async () => { throw new Error(credential.refresh); });
+  const check = codexMonitor({ read: async () => credential }, {
+    refresh: async () => { throw new Error(credential.refresh); }, probe: async () => {},
+  });
   assert.equal((await check()).credential.access, credential.access);
   credential.expires = Date.now() - 1;
   assert.equal(await check(), undefined);
@@ -618,7 +608,7 @@ test('an unavailable provider keeps its published models while another provider 
   await Promise.all([mkdir(chat), mkdir(ambient), mkdir(memory)]);
   const lists = { alpha: ['one', 'two'], beta: ['one'] };
   const failing = new Set();
-  const providers = createModelProviders(providerContext(lists, failing));
+  const providers = createModelProviders({}, fixtureSources(lists, failing));
   const assignments = openAssignments(join(root, 'assignments.json'), { provider: 'alpha', model: 'one' });
   const published = [];
   const publish = projectionWriter({ providers, assignments, directories: { chat, ambient, memory } });
@@ -727,8 +717,8 @@ test('the automatic Chat assignment survives an unavailable initial provider', a
   await Promise.all([mkdir(chat), mkdir(ambient), mkdir(memory)]);
   const failing = new Set();
   const lists = { alpha: ['one', 'two'], beta: ['one'] };
-  const ctx = providerContext(lists, failing);
-  const providers = createModelProviders(ctx);
+  const sources = fixtureSources(lists, failing);
+  const providers = createModelProviders({}, sources);
   const assignments = openAssignments(join(root, 'assignments.json'), { provider: 'alpha', model: 'one' });
   const publish = projectionWriter({ providers, assignments, directories: { chat, ambient, memory } });
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -751,11 +741,7 @@ test('the automatic Chat assignment survives an unavailable initial provider', a
 
   // Metadata resolution can fail even after the catalogue list succeeds.
   failing.clear();
-  const resolve = ctx.llm.resolveModelInfo;
-  ctx.llm.resolveModelInfo = async (provider, id) => {
-    if (provider === 'alpha' && id === 'two') throw Error('temporary metadata failure');
-    return resolve(provider, id);
-  };
+  sources.alpha.models = () => [{ id: 'one', contextWindow: 32_768 }, { id: 'two', get contextWindow() { throw new Error('temporary metadata failure'); } }];
   providers.invalidate();
   const partial = await providers.current();
   assert.ok(partial.unavailable.has('alpha'));
@@ -851,4 +837,43 @@ test('a selection that was saved but not published is published on its own and s
   assert.equal((await request('/health', { token: null })).status, 200);
   assert.equal((await request('/v1/settings')).body.applied, true);
   assert.deepEqual(await view(), { chat: ['b'], ambient: [] });
+});
+
+test('live native service notices private account imports and withdraws revoked Codex projections', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'fairy-accounts-'));
+  const [chat, ambient, memory, home] = ['chat', 'ambient', 'memory', 'home'].map(dir => join(root, dir));
+  await Promise.all([chat, ambient, memory, home].map(dir => mkdir(dir)));
+  const port = await availablePort();
+  const run = await launch({ FAIRY_HOME: home, MODEL_BIND: '127.0.0.1', MODEL_PORT: String(port),
+    MODEL_ADMIN_TOKEN: adminToken, MODEL_CHAT_OUTPUT_DIR: chat, MODEL_AMBIENT_OUTPUT_DIR: ambient,
+    MODEL_MEMORY_OUTPUT_DIR: memory, MODEL_DEFAULT_PROVIDER: 'openai-codex', NODE_OPTIONS: '--import=' + fixtures });
+  t.after(async () => { await run.stop(); await rm(root, { recursive: true }); });
+  const account = codexAccount(home);
+  const save = access => account.import({ version: 1, credential: { type: 'oauth', access, refresh: 'private-refresh',
+    accountId: 'fixture', expires: Date.now() + 3_600_000 } });
+  async function published(model) {
+    for (let i = 0; i < 150; i++) {
+      const raw = await readFile(join(memory, 'models.json'), 'utf8').catch(() => undefined);
+      if (raw && JSON.parse(raw).model === model) {
+        assert.doesNotMatch(raw, /private-refresh/);
+        return JSON.parse(raw);
+      }
+      await delay(20);
+    }
+    assert.fail('Expected Memory model ' + model + ': ' + run.logs());
+  }
+  await published('');
+  await save('fixture-access');
+  const active = await published('gpt-6.3-astra');
+  assert.equal(active.contextWindow, 872_000);
+  assert.equal(active.reasoningEffort, 'high');
+  assert.equal(active.credential.access, 'fixture-access');
+  const { catalog } = JSON.parse(await readFile(join(chat, 'models.json')));
+  assert.deepEqual(catalog.models.map(entry => entry.id), ['openai-codex:gpt-6.3-astra']);
+  assert.deepEqual(catalog.models[0].inputModalities, ['text', 'image']);
+  assert.equal(catalog.models[0].defaultEffort, 'medium');
+  await save('revoked');
+  await published('');
+  for (const dir of [chat, ambient]) await assert.rejects(stat(join(dir, 'codex-auth.json')), { code: 'ENOENT' });
+  assert.doesNotMatch(run.logs(), /private-refresh|fixture-access|revoked/);
 });
