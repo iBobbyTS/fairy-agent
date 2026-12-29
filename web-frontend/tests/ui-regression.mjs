@@ -21,6 +21,7 @@ const [colors, portalCss] = await Promise.all([
 
 const vite = await createViteServer({
   root: join(repo, 'apps/web'), configFile: false, appType: 'custom', cacheDir, plugins: [svelte()],
+  optimizeDeps: {entries: ['src/main.ts']},
   server: {middlewareMode: true, hmr: false, fs: {allow: [repo, cacheDir]}},
 });
 const props = {
@@ -94,15 +95,19 @@ function memoryFixture() {
     ],
     entries: new Map([
       ['chat:global', [
-        {id: 'm1', key: 'preference.replies', title: 'Prefers concise replies', timestamp: '2026-11-25T00:00:00Z',
+        {id: 'm1', key: 'preference.replies', topic: 'Communication', kind: 'core',
+          title: 'Prefers concise replies', timestamp: '2026-11-25T00:00:00Z',
           sources: [{threadId: 'thread-1', branchId: 'branch-1', messageId: 42, observedAt: 1760000000000},
             {threadId: 'thread-3', branchId: 'branch-3', messageId: 99}], muted: false},
-        {id: 'm2', key: 'project.launch', title: 'Launch is on Friday', timestamp: '2026-11-26T09:30:00Z', sources: [], muted: false},
-        {id: 'm3', key: 'preference.quiet', title: 'Avoids phone calls', timestamp: '2026-11-20T08:00:00Z',
+        {id: 'm2', key: 'project.launch', topic: 'Release', kind: 'decision',
+          title: 'Launch is on Friday', timestamp: '2026-11-26T09:30:00Z', sources: [], muted: false},
+        {id: 'm3', key: 'preference.quiet', topic: '', kind: 'state',
+          title: 'Avoids phone calls', timestamp: '2026-11-20T08:00:00Z',
           sources: [{threadId: 'thread-2', branchId: 'branch-2', messageId: 7}], muted: true},
       ]],
       ['chat:unit:research', [
-        {id: 'r1', key: 'research.topic', title: 'Research notes', timestamp: '2026-12-01T12:00:00Z', sources: [], muted: false},
+        {id: 'r1', key: 'research.topic', topic: 'Research', kind: 'open',
+          title: 'Research notes', timestamp: '2026-12-01T12:00:00Z', sources: [], muted: false},
       ]],
     ]),
     requests: [],
@@ -331,6 +336,7 @@ try {
     await researchRequest;
     await panel.getByText('Research notes', {exact: true}).waitFor();
     assert.equal(await spaceButton.innerText(), 'Chat group · Research');
+    assert.ok(await panel.getByText('Open item · Research', {exact: true}).isVisible());
 
     await spaceButton.click();
     listbox = page.getByRole('listbox', {name: 'Memory space', exact: true});
@@ -359,6 +365,7 @@ try {
     assert.equal(await rows.count(), 2);
 
     const m1 = rows.filter({hasText: 'Prefers concise replies'});
+    assert.ok(await m1.getByText('Core memory · Communication', {exact: true}).isVisible());
     await m1.locator('summary').click();
     const sourceLink = m1.getByRole('link', {name: 'Open source message 1', exact: true});
     await sourceLink.waitFor();
@@ -366,6 +373,7 @@ try {
     const secondSourceLink = m1.getByRole('link', {name: 'Open source message 2', exact: true});
     assert.equal(await secondSourceLink.getAttribute('href'), '#chat/thread-3/branch-3/99');
     const m2 = rows.filter({hasText: 'Launch is on Friday'});
+    assert.ok(await m2.getByText('Decision · Release', {exact: true}).isVisible());
     await m2.locator('summary').click();
     await m2.getByText('No linked chat messages.', {exact: true}).waitFor();
     assert.equal(await m2.getByText('Sources', {exact: true}).count(), 1);
@@ -382,6 +390,7 @@ try {
     assert.equal(await rows.count(), 3);
     assert.equal(await more.count(), 0);
     const m3 = rows.filter({hasText: 'Avoids phone calls'});
+    assert.ok(await m3.getByText('Current state', {exact: true}).isVisible());
     assert.equal(await m3.locator('.memory-badge').innerText(), 'No longer mentioned');
     assert.match(await m3.locator('.memory-muted-hint').innerText(), /Hidden from future replies/);
     assert.equal(await m3.getByRole('button', {name: 'Restore', exact: true}).count(), 1);
@@ -453,6 +462,7 @@ try {
     assert.deepEqual(memory.requests.at(-1).body, {space: 'chat:global', id: 'm1', action: 'save', text: 'New summary'});
 
     const editedRow = rows.filter({hasText: 'New summary'});
+    assert.ok(await editedRow.getByText('Core memory · Communication', {exact: true}).isVisible());
     const patchCount = memory.requests.filter(request => request.method === 'PATCH').length;
     await editedRow.getByRole('button', {name: 'Edit summary', exact: true}).click();
     await editor.waitFor();
@@ -561,6 +571,27 @@ try {
     assert.equal(await page.getByText('Loading memories…', {exact: true}).count(), 0);
     assert.deepEqual(memory.requests.map(request => request.method), ['GET']);
     await screenshot(page, 'memory-settings-empty.png');
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  }
+  {
+    const page = await openPage();
+    const memory = memoryFixture();
+    const [preference, fact] = memory.entries.get('chat:global');
+    memory.pageSize = 3;
+    memory.entries.set('chat:global', [{...preference, kind: 'preference'}, {...fact, kind: 'fact'},
+      {...fact, id: 'event', key: 'travel.question', title: 'Previous inquiry', kind: 'episode', topic: 'Travel'}]);
+    await page.route('**/api/chat/memory**', memory.handle);
+    await page.goto(origin + '/#settings/memory');
+    await page.getByText('Preference · Communication', {exact: true}).waitFor();
+    await page.getByText('Long-term fact · Release', {exact: true}).waitFor();
+    await page.getByText('Past discussion · Travel', {exact: true}).waitFor();
+    await page.evaluate(() => localStorage.setItem('fairy.language', 'zh-CN'));
+    await page.reload();
+    await page.getByText('偏好 · Communication', {exact: true}).waitFor();
+    await page.getByText('长期事实 · Release', {exact: true}).waitFor();
+    await page.getByText('历史情境 · Travel', {exact: true}).waitFor();
+    await screenshot(page, 'memory-kinds-zh.png');
     assert.deepEqual(page.errors, []);
     await page.close();
   }

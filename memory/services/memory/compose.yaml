@@ -14,10 +14,20 @@ services:
       DREAM_API_KEY: ${DREAM_API_KEY:-}
       DREAM_API_URL: ${DREAM_API_URL:-}
       DREAM_MODEL: ${DREAM_MODEL:-}
+      DREAM_REASONING_EFFORT: ${DREAM_REASONING_EFFORT:-}
+      DREAM_EMBEDDING_URL: ${DREAM_EMBEDDING_URL:-}
+      DREAM_EMBEDDING_MODEL: ${DREAM_EMBEDDING_MODEL:-qwen3.7-text-embedding}
+      DREAM_EMBEDDING_KEY: ${DREAM_EMBEDDING_KEY:-}
     ports:
       - "127.0.0.1:8782:8782"
     volumes:
       - memory-test-data:/data
+      - type: bind
+        source: /etc/localtime
+        target: /etc/localtime
+        read_only: true
+        bind:
+          create_host_path: false
 
 volumes:
   memory-test-data:

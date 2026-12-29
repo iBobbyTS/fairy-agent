@@ -2,5 +2,7 @@
 # The Portal dev server on the host reaches the admin API through this loopback port.
 services:
   model-management:
+    environment:
+      MODEL_SEED_MEMORY_FROM_CHAT: ${MODEL_SEED_MEMORY_FROM_CHAT:-0}
     ports:
       - "127.0.0.1:8783:8782"

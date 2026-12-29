@@ -78,7 +78,31 @@ try {
   assert.deepEqual(writes.at(-1), { retryPublish: true });
   await button('Remove deepseek from search order').click();
   await save(['codex']);
-  console.log('Panel passed: subset, clear, stale access conflict, re-add, keyboard reorder, retry, hidden IDs.');
+  const id = 'openai-codex:gpt-6.3-astra';
+  settings.catalog.push({ id, name: 'Astra', model: 'gpt-6.3-astra', provider: 'openai-codex',
+    memorySupported: true, memoryDefaultEffort: 'high', efforts: [{ id: 'low' }, { id: 'high' }] });
+  settings.assignments.memory = { models: [], defaultModel: null };
+  await page.reload();
+  const astra = page.getByRole('checkbox', { name: 'Use Astra in Memory' });
+  const effort = page.locator('#memory-effort');
+  const saveAccess = async expected => {
+    await button('Save model access').click();
+    await page.getByText('Model access saved.', { exact: true }).waitFor();
+    assert.deepEqual(writes.at(-1).assignments.memory, expected);
+  };
+  await astra.check();
+  await saveAccess({ ...selection(id), reasoningEffort: 'high' });
+  await effort.click();
+  assert.deepEqual(await page.getByRole('option').allTextContents().then(labels => labels.map(label => label.trim())), ['low', 'high']);
+  await page.getByRole('option', { name: 'low' }).click();
+  await saveAccess({ ...selection(id), reasoningEffort: 'low' });
+  await page.reload();
+  await page.getByRole('checkbox', { name: 'Use live in Memory' }).check();
+  await saveAccess({ models: [id, 'live'], defaultModel: id, reasoningEffort: 'low' });
+  await astra.uncheck();
+  await effort.waitFor({ state: 'detached' });
+  await saveAccess(selection('live'));
+  console.log('Panel passed: search order, conflict, retry, Codex, effort-only save, reload and model switch.');
 } finally {
   await browser.close();
 }

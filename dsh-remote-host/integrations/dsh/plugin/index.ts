@@ -16,9 +16,7 @@ const file = process.env.DSH_BRIDGE_REGISTRY || join(homedir(), '.dsh-cloudflare
 export function apply(ctx: RegistryContext & DelegationContext){
   const dir = dirname(file);
   installNotifications(ctx,join(dir,'notifications.json'),join(dir,'views.json'));
-  if (process.env.FAIRY_DREAM_URL && process.env.FAIRY_DREAM_TOKEN) {
-    ctx.inject?.(['systemPrompt'], scope => installDreams(scope, join(dir, 'dreams')));
-  }
+  ctx.inject?.(['systemPrompt'], scope => installDreams(scope, join(dir, 'dreams')));
   const key = randomBytes(32).toString('hex');
   let delegationKey: string | undefined;
   const setupDelegations = (scope: DelegationContext) => {

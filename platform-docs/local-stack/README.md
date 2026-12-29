@@ -82,10 +82,11 @@ platform-docs/local-stack/fairy-stack.sh features --planned --json # 用稳定 I
 首次运行默认生成 `<单仓根>/.fairy-stack/local.env`（权限 0600，不进 Git），已有文件缺少 `FAIRY_CHAT_CONNECTOR_TOKEN` 时补一个独立随机值供 Chat 与 Connector 共用。可用 `FAIRY_STACK_HOME` 指定本机状态目录的绝对路径。
 
 - `MODEL_ADMIN_TOKEN`、`FAIRY_INTEROP_TOKEN`、`MEMORY_SERVICE_TOKEN`、`MODEL_SERVICE_TOKEN`：自动生成的随机值。`MODEL_SERVICE_TOKEN` 供 Chat 和 Ambient 向 Model management 上报搜索供应商的冷却。
-- Dream 默认关闭。按[接口说明](../docs/dream-interface.md)在本机私有设置里填写各端独立的 `DREAM_CHAT_TOKEN`、`DREAM_AMBIENT_TOKEN`、`DREAM_CODE_TOKEN`（可只填启用端，不能与旧服务令牌复用）。Dream 的模型来自 Model management 发布给 Memory 的投影：在 Settings → Model 的 Memory 列选择模型，或用 `MODEL_DEFAULT_MEMORY_MODEL` 初始化；`DREAM_API_URL`、`DREAM_MODEL`、`DREAM_API_KEY` 只在没有投影的独立部署里生效。不自动读取桌面凭据，已存在的设置文件不会自动补值。
+- 新建本机设置时默认开启 [Dream](../docs/dream-interface.md)，分别生成 `DREAM_CHAT_TOKEN`、`DREAM_AMBIENT_TOKEN`、`DREAM_CODE_TOKEN`。Chat 和 Ambient 各自只收到本端令牌；Code 设备仍需单独配置，不会自动连接或读取桌面凭据。清空某端令牌即可停用该端，全部清空则关闭 Dream。已有设置文件不会自动补令牌或开启模型初始化。
+- 未保存指派时默认精确选择订阅 `openai-codex:gpt-6.3-astra`、优先 `high`。需先在 Model Management 完成 Codex 登录。已有指派（含关闭）优先；可在 Settings → Model 的 Memory 列更改模型和推理档位。原先显式 `MODEL_SEED_MEMORY_FROM_CHAT=1` 仍适用；独立部署无投影时才用 `DREAM_API_URL`、`DREAM_MODEL`、`DREAM_API_KEY`。
 - `CONNECTOR_ENCRYPTION_KEY`：自动生成。修改后 Connector 已加密的数据无法读取。
 - `MODEL_DEFAULT_PROVIDER`：Model management 首次启动时分配给 Chat 的模型来源，留空用服务默认值。之后在 Portal 的 Settings → Model 里调整。
-- `MODEL_DEFAULT_MEMORY_MODEL`：尚未保存 Memory 分配时用它初始化（例如 Dream 原先使用的模型）。之后在 Settings → Model 的 Memory 列调整。
+- `MODEL_DEFAULT_MEMORY_MODEL` 可指定完整目录 ID，优先于从 Chat 初始化；显式空值关闭初始化。开启 Dream 语义检索需在本机设置可信 `DREAM_EMBEDDING_URL`，可选 `DREAM_EMBEDDING_MODEL`（默认 `qwen3.7-text-embedding`）；本机渲染器仅配置该 URL 时向 Memory 提供开发组 Model Studio 密钥。启用后除当前合规提问外，还会发送日结时各空间的有效主题与正文，以及有较多前态时的 Chat 用户提问摘录。只有事实向量随记忆持久化；范围、更新与撤销见 [Memory 服务说明](../../memory/services/memory/README.md#current-state-and-relevance)。
 
 本机服务启动后执行 `platform-docs/local-stack/fairy-stack.sh codex-login`，按浏览器提示完成授权。Settings → Model 管理模型权限、默认模型和搜索顺序。生产和本机各自授权，刷新令牌只保存在各自的模型管理卷里。
 

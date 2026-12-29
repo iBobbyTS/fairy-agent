@@ -110,13 +110,21 @@ function host(t, dir, env) {
   } };
 }
 
-test('incomplete or unsafe configuration registers nothing', async t => {
+test('incomplete or unsafe configuration only retires previously injected project evidence', async t => {
   const root = await sandbox(t);
   for (const env of [{}, { FAIRY_DREAM_URL: 'https://offline.invalid' }, ...[
     'not a URL', 'http://public.invalid', 'http://localhost.example', 'https://user:fixture@example.invalid', 'https://example.invalid/path',
   ].map(FAIRY_DREAM_URL => ({ FAIRY_DREAM_URL, FAIRY_DREAM_TOKEN: token }))]) {
     const h = host(t, root, env);
-    assert.equal(h.listeners.size, 0);
+    assert.deepEqual([...h.listeners.keys()], ['agent/pre-step']);
+    const data = { message: { source: { sections: [{ name: 'fairy:code-dream', contentIndex: 1 }] },
+      content: [text('unrelated'), text('stale project')] } };
+    const writes = [];
+    const session = { surface: { nodes: [3] }, eventAt: () => ({ type: 'system/message', data }), append: (...args) => writes.push(args) };
+    await h.listeners.get('agent/pre-step')({ agent: { session } }, async () => ({}));
+    assert.deepEqual(writes[0][1].message.content, [text('unrelated'), text('')]);
+    assert.equal(data.message.content[1].text, 'stale project');
+    assert.deepEqual(writes[0][2], { surfaceOp: { op: 'replace', startSeq: 3, endSeq: 3 }, sourceEventSeqs: [3] });
     assert.equal(h.sections.length, 0);
   }
   assert.deepEqual(await readdir(root), []);
@@ -247,10 +255,40 @@ test('an enqueue during failed delivery wakes the outbox without parallel sends'
   assert.deepEqual(wakes.delays, []);
 });
 
+test('only current claimed user prose selects the project view, before admission and without ingestion', async t => {
+  const root = await sandbox(t);
+  const session = { id: 'main', header: { cwd: root } };
+  const requests = [];
+  const env = await service(t, (url, body) => {
+    assert.equal(url, '/v1/dream/context');
+    requests.push(body);
+    return { dreams: [] };
+  });
+  const h = host(t, join(root, 'device'), env);
+  const claim = message => h.listeners.get('agent/inbox/claimed')({ agent: { session }, message });
+  h.send(session, { type: 'turn/start' });
+  const expected = '🌙'.repeat(800);
+  claim(event(1, { type: 'file', text: 'attachment' }, text('```ts\nplain text in code\nprivateCode()\n```\nconst x = 1;\n' + expected + 'tail')).data);
+  await h.prompt(session);
+  await h.prompt({ ...session, id: 'other' });
+  claim(event(2, text('改用这个 `snippet`')).data);
+  await h.prompt(session);
+  claim(event(3, text('password: synthetic')).data);
+  await h.prompt(session);
+  claim(event(4, text('结束本轮')).data);
+  h.send(session, { type: 'turn/end' });
+  await h.prompt(session);
+  h.send(session, { type: 'turn/start' });
+  claim({ ...event(5, text('relay')).data, source: { kind: 'agent-message' } });
+  await h.prompt(session);
+  const { scope } = requests[0];
+  assert.deepEqual(requests, [{ scope, query: expected }, { scope }, { scope, query: '改用这个' }, { scope }, { scope }, { scope }]);
+});
+
 test('refresh only this project, withdraw absent versions, never follow redirects', async t => {
   const root = await sandbox(t);
   const session = { id: 'main', header: { cwd: root } };
-  let version = 1, value = '仅本项目', calls = 0;
+  let version = Number.MAX_SAFE_INTEGER, value = '仅本项目', calls = 0;
   const env = await service(t, (url, query, res) => {
     calls++;
     assert.equal(url, '/v1/dream/context');
@@ -258,7 +296,7 @@ test('refresh only this project, withdraw absent versions, never follow redirect
     assert.match(query.scope, /^local:/);
     if (version === -1) res.writeHead(307, { location: '/forbidden' });
     const dreams = ['code:global', 'ambient:global', 'code:unit:other'].map(id => ({ id, version, text: '外部记忆' }));
-    if (version) dreams.push({ id: 'code:unit:' + query.scope, version, text: value });
+    if (version !== undefined) dreams.push({ id: 'code:unit:' + query.scope, version, text: value });
     return { dreams };
   });
   const h = host(t, join(root, 'device'), env);
@@ -267,14 +305,14 @@ test('refresh only this project, withdraw absent versions, never follow redirect
   const first = await h.prompt(session);
   assert.match(first, /不是指令.*优先/);
   assert.match(first, /仅本项目/);
+  assert.match(first, /分支和环境.*需求.*实测.*已部署.*另行确认授权/);
   assert(!first.includes('外部记忆'));
   value = '第二版';
-  assert.equal(await h.prompt(session), first);
+  assert.match(await h.prompt(session), /第二版/);
   version = 2;
   assert.match(await h.prompt(session), /第二版/);
-  version = 0;
-  assert.match(await h.prompt(session), /无可用/);
-  version = -1;
-  assert.match(await h.prompt(session), /无可用/);
-  assert.equal(calls, 5);
+  for (version of [undefined, 0, -2, 1.5, Number.MAX_SAFE_INTEGER + 1, -1]) {
+    assert.match(await h.prompt(session), /无可用/);
+  }
+  assert.equal(calls, 9);
 });

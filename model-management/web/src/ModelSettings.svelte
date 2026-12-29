@@ -4,15 +4,18 @@
   import {language, translator, translateDetail, type MessageKey} from './i18n';
   import {Dropdown} from '@ibobbyts/svelte-ui-utils/dropdown';
 
-  type CatalogModel = {id: string; name?: string; provider: string; model: string};
+  type CatalogModel = {
+    id: string; name?: string; provider: string; model: string;
+    memorySupported?: boolean; memoryDefaultEffort?: string; efforts?: {id: string}[];
+  };
   type ModelRow = CatalogModel & {unavailable?: boolean};
   type Provider = {id: string; name: string};
   type Surface = 'chat' | 'ambient' | 'memory';
-  type Assignment = {models: string[]; defaultModel: string | null};
+  type Assignment = {models: string[]; defaultModel: string | null; reasoningEffort?: string};
   type Assignments = Record<Surface, Assignment>;
   type SearchProvider = {id: string; name: string; available: boolean; unavailableUntil: number | null};
   type SearchProviders = {order: string[]; items: SearchProvider[]};
-  // applied is false while a saved selection is not yet in the files that Chat and Ambient read.
+  // applied is false while a saved selection is not yet in the runtime files.
   type Settings = {
     catalog: CatalogModel[];
     providers: Provider[];
@@ -43,6 +46,8 @@
   let models = $derived(catalogRows.filter(({name, model, provider}) =>
     [name, model, providerNames.get(provider)].some(value => value?.toLowerCase().includes(filter.trim().toLowerCase()))));
   let activeChatModels = $derived(assignments?.chat.models.filter(id => available.has(id)).length ?? 0);
+  let memoryModel = $derived(settings?.catalog.find(entry => entry.id === assignments?.memory.defaultModel));
+  let effortOptions = $derived((memoryModel?.efforts ?? []).map(({id}) => ({value: id, label: id})));
   let searchItems = $derived(settings?.searchProviders.items ?? []);
   let orderedSearchProviders = $derived.by(() => {
     const byId = new Map(searchItems.map(item => [item.id, item]));
@@ -57,7 +62,7 @@
   const notApplied = $derived(settings?.applied === false);
 
   function copyAssignment(assignment: Assignment | undefined): Assignment {
-    return {models: [...(assignment?.models ?? [])], defaultModel: assignment?.defaultModel ?? null};
+    return {...assignment, models: [...(assignment?.models ?? [])], defaultModel: assignment?.defaultModel ?? null};
   }
 
   function copyAssignments(value: Partial<Assignments> | undefined): Assignments {
@@ -72,7 +77,8 @@
     return surfaces.every(surface => {
       const a = left[surface];
       const b = right[surface];
-      return a.defaultModel === b.defaultModel && a.models.length === b.models.length &&
+      return a.defaultModel === b.defaultModel && a.reasoningEffort === b.reasoningEffort &&
+        a.models.length === b.models.length &&
         a.models.every((id, index) => id === b.models[index]);
     });
   }
@@ -140,6 +146,18 @@
     if (feedback) feedback = undefined;
   }
 
+  function updateSelection(surface: Surface, models: string[], defaultModel: string | null) {
+    if (!assignments) return;
+    const next: Assignment = {models, defaultModel};
+    if (surface === 'memory' && defaultModel) {
+      next.reasoningEffort = defaultModel === assignments.memory.defaultModel
+        ? assignments.memory.reasoningEffort
+        : settings?.catalog.find(entry => entry.id === defaultModel)?.memoryDefaultEffort;
+    }
+    assignments = {...assignments, [surface]: next};
+    clearFeedback();
+  }
+
   function assign(surface: Surface, model: string, enabled: boolean) {
     if (!assignments) return;
     const current = assignments[surface];
@@ -148,13 +166,17 @@
     const keepDefault = current.defaultModel && selected.includes(current.defaultModel) &&
       (available.has(current.defaultModel) || !fallback);
     const defaultModel = keepDefault ? current.defaultModel : fallback ?? selected[0] ?? null;
-    assignments = {...assignments, [surface]: {models: selected, defaultModel}};
-    clearFeedback();
+    updateSelection(surface, selected, defaultModel);
   }
 
   function chooseDefault(surface: Surface, model: string | string[]) {
     if (typeof model !== 'string' || !assignments?.[surface].models.includes(model)) return;
-    assignments = {...assignments, [surface]: {...assignments[surface], defaultModel: model}};
+    updateSelection(surface, assignments[surface].models, model);
+  }
+
+  function chooseEffort(value: string | string[]) {
+    if (!assignments || typeof value !== 'string' || !effortOptions.some(option => option.value === value)) return;
+    assignments.memory.reasoningEffort = value;
     clearFeedback();
   }
 
@@ -256,7 +278,7 @@
                           <label class="model-check">
                             <input type="checkbox" checked={enabled}
                               aria-label={t('useModel', {model: model.name ?? model.model, app: t(surface)})}
-                              disabled={saving || (surface === 'memory' && model.provider === 'openai-codex') ||
+                              disabled={saving || (surface === 'memory' && !enabled && model.memorySupported === false) ||
                                 (model.unavailable ? !enabled : surface === 'chat' && enabled && activeChatModels === 1)}
                               onchange={event => assign(surface, model.id, event.currentTarget.checked)} />
                           </label>
@@ -278,6 +300,14 @@
                   onChange={value => chooseDefault(surface, value)} />
               </div>
             {/each}
+            {#if effortOptions.length}
+              <div class="preference model-setting access-default">
+                <label for="memory-effort">{t('memoryEffort')}</label>
+                <Dropdown id="memory-effort" ariaLabel={t('memoryEffort')} menuAlign="right" portal
+                  value={assignments.memory.reasoningEffort ?? memoryModel?.memoryDefaultEffort ?? ''}
+                  options={effortOptions} disabled={saving} onChange={chooseEffort} />
+              </div>
+            {/if}
           {:else}
             <p class="no-models">{t('noModels')}</p>
           {/if}

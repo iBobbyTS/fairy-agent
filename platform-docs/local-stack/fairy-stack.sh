@@ -64,6 +64,9 @@ ensure_local_env() {
   if [ ! -f "$state/local.env" ]; then
     log "Creating $state/local.env"
     (umask 077
+    dream_chat=$(openssl rand -hex 32)
+    dream_ambient=$(openssl rand -hex 32)
+    dream_code=$(openssl rand -hex 32)
     cat >"$state/local.env" <<EOF
 # Private settings of this machine's Fairy stack. Edit freely; this file is never committed.
 MODEL_ADMIN_TOKEN=$(openssl rand -hex 32)
@@ -72,15 +75,18 @@ MEMORY_SERVICE_TOKEN=$(openssl rand -hex 32)
 # Model management, Chat and Ambient share this token to report search provider cooldowns.
 MODEL_SERVICE_TOKEN=$(openssl rand -hex 32)
 # Provider keys and OAuth clients come from the workspace .env.
-# MODEL_DEFAULT_MEMORY_MODEL seeds the Memory assignment when none is saved yet (for example deepseek-v4.1-flash).
-# MODEL_DEFAULT_MEMORY_MODEL=
-# Optional Dream service: set separate client tokens. Model Management supplies the model projection.
+# Model Management defaults to openai-codex:gpt-6.3-astra (high) after sign-in.
+# MODEL_DEFAULT_MEMORY_MODEL=   # empty disables initial assignment
+# Optional: trusted HTTPS embedding endpoint, only for Dream retrieval.
+# DREAM_EMBEDDING_URL=
+# DREAM_EMBEDDING_MODEL=qwen3.7-text-embedding
+# Model Management supplies the model projection. Never share tokens across roles.
 DREAM_API_URL=
 DREAM_MODEL=
 DREAM_API_KEY=
-DREAM_CHAT_TOKEN=
-DREAM_AMBIENT_TOKEN=
-DREAM_CODE_TOKEN=
+DREAM_CHAT_TOKEN=$dream_chat
+DREAM_AMBIENT_TOKEN=$dream_ambient
+DREAM_CODE_TOKEN=$dream_code
 CONNECTOR_ENCRYPTION_KEY=$(openssl rand -base64 32)
 # MODEL_DEFAULT_PROVIDER selects the models assigned to Chat when Model management first starts.
 # MODEL_DEFAULT_PROVIDER=deepseek-official
@@ -170,7 +176,9 @@ with_local_settings() (
   while IFS= read -r key; do
     if [ -n "$key" ]; then unset "$key"; fi
   done <<< "$managed_switches"
-  unset OPENCODE_GO_API_KEY DEEPSEEK_API_KEY CHAT_PROJECT_EMBEDDING_KEY \
+  unset DREAM_EMBEDDING_KEY DREAM_EMBEDDING_URL DREAM_EMBEDDING_MODEL DREAM_REASONING_EFFORT \
+    MODEL_SEED_MEMORY_FROM_CHAT MODEL_DEFAULT_PROVIDER MODEL_DEFAULT_MODEL MODEL_DEFAULT_MEMORY_MODEL \
+    OPENCODE_GO_API_KEY DEEPSEEK_API_KEY CHAT_PROJECT_EMBEDDING_KEY \
     CHAT_PROJECT_EMBEDDING_URL CHAT_PROJECT_EMBEDDING_MODEL FAIRY_DREAM_URL DREAM_CHAT_TOKEN \
     DREAM_AMBIENT_TOKEN DREAM_CODE_TOKEN FAIRY_CODE_URL FAIRY_CODE_TOKEN \
     FAIRY_CODE_ACCESS_CLIENT_ID FAIRY_CODE_ACCESS_CLIENT_SECRET \

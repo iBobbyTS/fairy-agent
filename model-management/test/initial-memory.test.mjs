@@ -1,0 +1,80 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { assignmentRevision, openAssignments } from '../src/assignments.mjs';
+
+const initial = { provider: 'opencode-go', model: 'deepseek-v4.1-flash', seedMemoryFromChat: true };
+const other = { id: 'deepseek-official:same', provider: 'deepseek-official', model: initial.model };
+const go = { id: initial.model, provider: initial.provider, model: initial.model };
+const first = { id: 'deepseek-official:first', provider: other.provider, model: 'first' };
+const catalog = [first, other, go];
+const empty = { models: [], defaultModel: null };
+const selection = id => ({ models: [id], defaultModel: id });
+
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'fairy-initial-memory-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return join(root, 'model-assignments.json');
+}
+
+test('local opt-in uses only the compatible Chat default including its provider', async t => {
+  const path = await fixture(t);
+  const current = (overrides, entries = catalog) => openAssignments(path, { ...initial, ...overrides }).current(entries);
+  assert.deepEqual(current({}).memory, selection(go.id));
+  assert.deepEqual(current({ provider: other.provider }).memory, selection(other.id));
+  const fallback = current({ provider: other.provider, model: 'missing' });
+  assert.equal(fallback.chat.defaultModel, first.id);
+  assert.deepEqual(fallback.memory, selection(first.id));
+  assert.deepEqual(current({}, [other]).memory, empty);
+  assert.deepEqual(current({}, []).memory, empty);
+  assert.deepEqual(current({ seedMemoryFromChat: false }).memory, empty);
+  assert.deepEqual(current({ memoryModel: first.model }).memory, selection(first.id));
+  assert.deepEqual(current({ memoryModel: 'missing' }).memory, empty);
+  const codex = { ...go, provider: 'openai-codex', id: 'openai-codex:same' };
+  assert.deepEqual(current({ provider: codex.provider }, [codex, ...catalog]).memory, selection(codex.id));
+  const unsupported = { ...go, id: 'unsupported', model: 'unsupported' };
+  assert.deepEqual(current({ model: unsupported.model }, [...catalog, unsupported]).memory, empty);
+});
+
+test('local seeding never upgrades legacy assignments or replaces saved Memory choices', async t => {
+  const path = await fixture(t);
+  const saved = { chat: selection(go.id), ambient: empty };
+  for (const memory of [undefined, empty, selection(other.id)]) {
+    await writeFile(path, JSON.stringify({ ...saved, memory }));
+    assert.deepEqual(openAssignments(path, initial).current(catalog), { ...saved, memory: memory ?? empty });
+  }
+});
+
+test('Dream defaults to the exact subscription, preserves overrides and validates efforts against its default model', async t => {
+  const path = await fixture(t);
+  const model = 'gpt-6.3-astra';
+  const id = 'openai-codex:' + model;
+  const astra = { id, model, provider: 'openai-codex', defaultEffort: 'medium',
+    efforts: ['low', 'medium', 'high', 'xhigh'].map(id => ({ id })) };
+  const namesake = { id: 'deepseek-official:' + model, model, provider: other.provider, efforts: [{ id: 'max' }] };
+  const entries = [namesake, go, astra];
+  const settings = overrides => openAssignments(path, { provider: go.provider, ...overrides });
+  const defaults = settings().current(entries);
+  assert.deepEqual(defaults.memory, { ...selection(id), reasoningEffort: 'high' });
+  assert.deepEqual(settings().current([namesake, go]).memory, empty);
+  assert.deepEqual(settings({ memoryModel: id }).current([namesake, go]).memory, empty);
+  assert.deepEqual(settings({ memoryModel: '', seedMemoryFromChat: true }).current(entries).memory, empty);
+  assert.deepEqual(settings({ memoryModel: namesake.id }).current(entries).memory,
+    { ...selection(namesake.id), reasoningEffort: 'max' });
+  assert.deepEqual(settings({ memoryModel: id, seedMemoryFromChat: true }).current(entries), defaults);
+  const store = settings();
+  const memory = { models: [id, namesake.id], defaultModel: id, reasoningEffort: 'xhigh' };
+  for (const reasoningEffort of ['max', 'default', '', null, 1, ['high']]) {
+    assert.throws(() => store.update(entries, { ...defaults, memory: { ...memory, reasoningEffort } }), /supported reasoning/);
+  }
+  assert.throws(() => store.update(entries, { ...defaults, memory: { ...empty, reasoningEffort: 'high' } }), /supported reasoning/);
+  store.update(entries, { ...defaults, memory });
+  const before = assignmentRevision(store.current(entries));
+  assert.deepEqual(settings({ memoryModel: namesake.id }).current([go, namesake]).memory, memory);
+  store.update(entries, { ...defaults, memory: { ...memory, reasoningEffort: 'low' } });
+  assert.throws(() => store.update(entries, defaults, undefined, before), /access changed/);
+  store.update(entries, { ...defaults, memory: empty });
+  assert.deepEqual(settings().current(entries).memory, empty);
+});

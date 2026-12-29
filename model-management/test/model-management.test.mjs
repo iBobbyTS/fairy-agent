@@ -167,7 +167,8 @@ test('native DSH manager authenticates writes, distributes scoped files, and res
   for (const dir of [chat, ambient, memory]) await assert.rejects(stat(join(dir, 'codex-auth.json')), { code: 'ENOENT' });
 
   const go = seededChat.catalog.defaultModel;
-  const assignments = { chat: selection(deepseek.id), ambient: selection(go), memory: selection(go) };
+  const assignments = { chat: selection(deepseek.id), ambient: selection(go),
+    memory: { ...selection(go), reasoningEffort: 'low' } };
   const order = ['deepseek', 'codex'];
   const patch = (assignments, order, status = 200) => request('/v1/settings', { method: 'PATCH', status,
     body: { assignments, searchProviders: { order } } });
@@ -175,17 +176,22 @@ test('native DSH manager authenticates writes, distributes scoped files, and res
   assert.match((await patch({ ...assignments, memory: selection('fake') }, order, 400)).output, /Choose an available model for Memory/);
   await patch({ ...assignments, memory: { models: [go], defaultModel: null } }, order, 400);
   await patch({ ...assignments, chat: empty }, order, 400);
+  const goModel = configured.catalog.find(entry => entry.id === go);
+  assert.equal(goModel.memorySupported, true);
+  assert.equal(goModel.memoryDefaultEffort, 'high');
+  assert.ok(goModel.efforts.some(({ id }) => id === 'low'));
+  await patch({ ...assignments, memory: { ...selection(go), reasoningEffort: 'xhigh' } }, order, 400);
   await patch({ ...assignments, memory: selection(deepseek.id) }, ['deepseek']);
   const first = await projection(memory);
   assert.deepEqual(first, { revision: first.revision, url: 'https://api.deepseek.com/v1/chat/completions',
-    model: deepseek.model, apiKey: keys.DEEPSEEK_API_KEY });
+    model: deepseek.model, apiKey: keys.DEEPSEEK_API_KEY, reasoningEffort: 'high' });
   const saved = JSON.parse((await patch(assignments, [...order, 'deepseek'])).output);
   assert.deepEqual(saved.assignments, assignments);
   assert.deepEqual(saved.searchProviders.order, order);
   const finalMemory = await projection(memory);
   assert.notEqual(finalMemory.revision, first.revision);
   assert.deepEqual(finalMemory, { revision: finalMemory.revision, url: 'https://opencode.ai/inference/go/openai/v1/chat/completions',
-    model: go, apiKey: keys.OPENCODE_GO_API_KEY });
+    model: go, apiKey: keys.OPENCODE_GO_API_KEY, reasoningEffort: 'low' });
 
   const mark = (token, until, status = 200, provider = 'deepseek') => request('/v1/search-providers/unavailable', {
     token, status, method: 'POST', body: { provider, until },
@@ -370,9 +376,9 @@ test('legacy assignments migrate a matching Memory model once and reject unsuppo
   assert.equal(assignments.memoryUrl(catalog[3]), 'https://example.invalid/v1/chat/completions');
   assert.deepEqual(openAssignments(path, { memoryModel: 'missing' }).current(catalog).memory, empty);
   assert.deepEqual(openAssignments(path, {}).current(catalog).memory, empty);
-  for (const id of ['codex', 'other']) {
-    assert.throws(() => assignments.update(catalog, { ...legacy, memory: selection(id) }), /Choose an available model for Memory/);
-  }
+  assert.throws(() => assignments.update(catalog, { ...legacy, memory: selection('other') }), /Choose an available model for Memory/);
+  assignments.update(catalog, { ...legacy, memory: selection('codex') });
+  assert.deepEqual(assignments.current(catalog).memory, selection('codex'));
   assignments.update(catalog, { ...legacy, memory: empty }, { order: ['deepseek'] });
   const saved = openAssignments(path, { memoryModel: 'deepseek-v4.1-flash' });
   assert.deepEqual(saved.current(catalog), { ...legacy, memory: empty });
@@ -393,12 +399,14 @@ test('expired marks drop out on read and cannot displace a newer deadline', asyn
   assert.equal(read(), until);
 });
 
-test('Codex refresh rotates external credentials on both surfaces, never exports refresh, and revokes on reauth', async t => {
+test('Codex rotates access on all assigned surfaces, never exports refresh, and revokes on reauth', async t => {
   const root = await mkdtemp(join(tmpdir(), 'fairy-codex-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const directories = { chat: join(root, 'chat'), ambient: join(root, 'ambient'), memory: join(root, 'memory') };
   await Promise.all(Object.values(directories).map(dir => mkdir(dir)));
-  const providers = createModelProviders(providerContext({ 'openai-codex': ['test-model'] }, new Set()));
+  const ctx = providerContext({ 'openai-codex': ['gpt-6.3-astra'] }, new Set());
+  ctx.llm.resolveModelInfo = async (_, id) => ({ id, name: id, reasoning: { efforts: [{ id: 'medium' }, { id: 'high' }] } });
+  const providers = createModelProviders(ctx);
   const assignments = openAssignments(join(root, 'model-assignments.json'), { provider: 'openai-codex' });
   const publish = projectionWriter({ providers, assignments, directories });
   const state = openSearchState(join(root, 'search-provider-state.json'));
@@ -428,9 +436,14 @@ test('Codex refresh rotates external credentials on both surfaces, never exports
   const first = await sync();
   assert.equal(first.search.providers.codex.available, true);
   assert.deepEqual(first.providers, { 'openai-codex': {} });
-  assert.equal(first.catalog.defaultModel, 'openai-codex:test-model');
+  assert.equal(first.catalog.defaultModel, 'openai-codex:gpt-6.3-astra');
   // A pre-upgrade projection with unchanged contents must still acquire the new mode.
   const memoryPath = join(directories.memory, 'models.json');
+  const memory = async () => JSON.parse(await readFile(memoryPath, 'utf8'));
+  const initial = await memory();
+  assert.deepEqual(initial, { revision: initial.revision, provider: 'openai-codex', model: 'gpt-6.3-astra',
+    reasoningEffort: 'high', credential: { type: 'oauth', access: credential.access, expires: credential.expires,
+      accountId: credential.accountId } });
   await chmod(memoryPath, 0o600);
   assert.deepEqual(await sync(), first);
   assert.equal((await stat(memoryPath)).mode & 0o777, 0o640);
@@ -439,6 +452,9 @@ test('Codex refresh rotates external credentials on both surfaces, never exports
   credential.expires = Date.now() + 19 * 60_000;
   const rotated = await sync();
   assert.notEqual(first.revision, rotated.revision);
+  const next = await memory();
+  assert.notEqual(initial.revision, next.revision);
+  assert.equal(next.credential.access, credential.access);
   assert.equal(refreshed, 1);
   assert.equal(JSON.stringify(rotated).includes(credential.access), false);
   const auth = dir => join(dir, 'codex-auth.json');
@@ -456,9 +472,58 @@ test('Codex refresh rotates external credentials on both surfaces, never exports
   const revoked = await sync();
   assert.deepEqual(revoked.catalog.models, []);
   assert.equal(revoked.search.providers.codex.available, false);
+  assert.deepEqual(await memory(), { revision: '', url: '', model: '', apiKey: '' });
   for (const dir of [directories.chat, directories.ambient]) await assert.rejects(stat(auth(dir)), { code: 'ENOENT' });
   authenticated = false;
   assert.deepEqual(await sync(), revoked);
+});
+
+test('Memory never reuses a stale subscription or mixes credentials when namesake providers switch', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'fairy-memory-credential-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const directories = { chat: join(root, 'chat'), ambient: join(root, 'ambient'), memory: join(root, 'memory') };
+  await Promise.all(Object.values(directories).map(dir => mkdir(dir)));
+  const model = 'gpt-6.3-astra';
+  const subscription = { id: 'openai-codex:' + model, provider: 'openai-codex', model, efforts: [{ id: 'high' }, { id: 'low' }] };
+  const other = { id: 'deepseek-official:' + model, provider: 'deepseek-official', model };
+  const catalog = [other, subscription];
+  const assignments = openAssignments(join(root, 'assignments.json'), {});
+  const select = memory => assignments.update(catalog, { chat: selection(other.id), ambient: empty, memory });
+  const providers = { project: async () => ({ [other.provider]: { apiKey: keys.DEEPSEEK_API_KEY } }) };
+  const publish = projectionWriter({ providers, assignments, directories });
+  const read = async () => JSON.parse(await readFile(join(directories.memory, 'models.json'), 'utf8'));
+  const credential = { type: 'oauth', access: 'temporary', expires: Date.now() + 60_000, accountId: 'account' };
+  const codex = { version: 1, credential };
+  const cleared = { revision: '', url: '', model: '', apiKey: '' };
+  const memory = { models: [subscription.id, other.id], defaultModel: subscription.id };
+  select(memory);
+  await publish(catalog, { codex });
+  const initial = await read();
+  assert.deepEqual(initial, { revision: initial.revision, provider: subscription.provider, model, reasoningEffort: 'high', credential });
+  select({ ...memory, reasoningEffort: 'low' });
+  await publish(catalog, { codex });
+  const changed = await read();
+  assert.notEqual(changed.revision, initial.revision);
+  assert.equal(changed.reasoningEffort, 'low');
+  const unavailable = new Set([subscription.provider]);
+  await publish([other], { unavailable, codex: { credential: { ...credential, access: 'rotated' } } });
+  assert.equal((await read()).credential.access, 'rotated');
+  await publish([other], { unavailable });
+  assert.deepEqual(await read(), cleared);
+  for (const override of [{ expires: Date.now() - 1 }, { accountId: '' }, { access: '' }, { type: 'apikey' }]) {
+    await publish(catalog, { codex: { credential: { ...credential, ...override } } });
+    assert.deepEqual(await read(), cleared);
+  }
+  await publish([other], { codex });
+  assert.deepEqual(await read(), cleared);
+  select(selection(other.id));
+  await publish(catalog, { codex });
+  const api = await read();
+  assert.deepEqual(api, { revision: api.revision, url: 'https://api.deepseek.com/v1/chat/completions',
+    model, apiKey: keys.DEEPSEEK_API_KEY });
+  select(empty);
+  await publish(catalog, { codex });
+  assert.deepEqual(await read(), cleared);
 });
 
 test('a failed refresh logs no credential and drops an expired access token', async t => {

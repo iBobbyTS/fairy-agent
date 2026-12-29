@@ -22,7 +22,8 @@ test('memory management preserves pagination and deletion, edits only by ID, and
   const updates = [], requests = [], retracted = [];
   const space = 'chat:unit:one';
   const source = { threadId: 'thread', branchId: 'branch', messageId: 1, observedAt: 400 };
-  const item = { id: 'fact', key: '颜色', title: 'Indigo', muted: true, timestamp: new Date(400).toISOString(), sources: [source] };
+  const item = { id: 'fact', key: '颜色', title: 'Indigo', topic: '配色', kind: 'decision', muted: true,
+    timestamp: new Date(400).toISOString(), sources: [source] };
   const store = { collections: [{ id: 'one', name: 'Project One' }],
     get: id => id === source.threadId ? { branches: [{ id: 'branch' }] } : undefined };
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -60,6 +61,10 @@ test('memory management preserves pagination and deletion, edits only by ID, and
   assert.deepEqual((await request('GET', api)).data, { enabled: true, spaces: [{ id: space, label: 'Project One' }] });
   assert.deepEqual((await request('GET', api + '?space=' + space + '&page=2&q=blue')).data, { items: [item], next: 3 });
   assert.deepEqual(requests.at(-1), { space, query: 'blue', page: 2 });
+  for (const kind of ['fact', 'preference', 'episode']) {
+    item.kind = kind;
+    assert.deepEqual((await request('GET', api + '?space=' + space)).data, { items: [item], next: 3 });
+  }
   assert.equal((await request('GET', api + '?space=unknown')).status, 404);
   assert.equal((await request('PATCH', api, { space, id: 'fact', action: 'forget' })).status, 400);
   assert.equal((await request('PATCH', api, { space, id: 'fact', action: 'save', text: '   ' })).status, 400);

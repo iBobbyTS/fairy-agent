@@ -5,6 +5,13 @@ import { HttpError } from './http-error.mjs';
 import { defaultOrder, searchOrder } from './search.mjs';
 
 export const surfaces = ['chat', 'ambient', 'memory'];
+const defaultMemoryModel = 'openai-codex:gpt-6.3-astra';
+
+export function memoryDefaultEffort(entry) {
+  const efforts = entry.efforts ?? [];
+  if (efforts.some(({ id }) => id === 'high')) return 'high';
+  return entry.defaultEffort ?? efforts[0]?.id;
+}
 
 function completionsUrl({ provider, model }, profiles) {
   if (provider === 'openai-codex') return;
@@ -36,6 +43,13 @@ function parseAssignments(input, fallbackMemory) {
   const ambient = assignment(input.ambient);
   const memory = input.memory === undefined ? fallbackMemory : assignment(input.memory);
   if (input.memory !== undefined && !memory) throw new HttpError(400, 'Choose an available model for Memory.');
+  const effort = input.memory?.reasoningEffort;
+  if (effort !== undefined) {
+    if (!memory.defaultModel || typeof effort !== 'string' || !effort) {
+      throw new HttpError(400, 'Choose a supported reasoning effort for Memory.');
+    }
+    memory.reasoningEffort = effort;
+  }
   if (chat && ambient) return { chat, ambient, memory };
 }
 
@@ -46,6 +60,7 @@ export function assignmentRevision(assignments) {
 
 export function openAssignments(path, initial) {
   const memoryUrl = entry => completionsUrl(entry, initial.piProfiles);
+  const supportsMemory = entry => entry.provider === 'openai-codex' || Boolean(memoryUrl(entry));
   let stored;
   let order = defaultOrder;
   try {
@@ -57,16 +72,33 @@ export function openAssignments(path, initial) {
     if (error.code !== 'ENOENT') throw error;
   }
 
+  function initialMemory(catalog, preferred) {
+    if (initial.memoryModel === undefined && initial.seedMemoryFromChat) {
+      return preferred && supportsMemory(preferred) ? preferred : undefined;
+    }
+    const id = initial.memoryModel ?? defaultMemoryModel;
+    if (!id) return;
+    const exact = catalog.find(entry => entry.id === id);
+    if (exact) return supportsMemory(exact) ? exact : undefined;
+    // Legacy DREAM_MODEL values named a completions model, never a subscription.
+    if (id.includes(':')) return;
+    const matches = catalog.filter(entry => entry.model === id && memoryUrl(entry));
+    if (matches.length === 1) return matches[0];
+  }
+
   function current(catalog) {
     if (stored?.memory) return stored;
-    const match = catalog.find(entry => initial.memoryModel && entry.model === initial.memoryModel && memoryUrl(entry));
+    const chat = stored ? [] : catalog.filter(entry => entry.provider === initial.provider);
+    const preferred = chat.find(entry => entry.model === initial.model) ?? chat[0];
+    const match = initialMemory(catalog, preferred);
     const memory = { models: match ? [match.id] : [], defaultModel: match?.id ?? null };
+    const effort = match && memoryDefaultEffort(match);
+    if (effort) memory.reasoningEffort = effort;
     if (stored) return { ...stored, memory };
-    const chat = catalog.filter(entry => entry.provider === initial.provider);
     return {
       chat: {
         models: chat.map(entry => entry.id),
-        defaultModel: chat.find(entry => entry.model === initial.model)?.id ?? chat[0]?.id ?? null,
+        defaultModel: preferred?.id ?? null,
       },
       ambient: { models: [], defaultModel: null },
       memory,
@@ -89,9 +121,13 @@ export function openAssignments(path, initial) {
     const next = parseAssignments(input, previous.memory);
     if (!next) throw new HttpError(400, 'Choose a default for each app that has models.');
     const nextOrder = searchProviders === undefined ? order : searchOrder(searchProviders?.order);
-    const memory = new Set(catalog.filter(memoryUrl).map(entry => entry.id));
+    const memory = new Map(catalog.filter(supportsMemory).map(entry => [entry.id, entry]));
     if (next.memory.models.some(id => !memory.has(id))) {
       throw new HttpError(400, 'Choose an available model for Memory.');
+    }
+    const { defaultModel, reasoningEffort } = next.memory;
+    if (reasoningEffort && !memory.get(defaultModel)?.efforts?.some(({ id }) => id === reasoningEffort)) {
+      throw new HttpError(400, 'Choose a supported reasoning effort for Memory.');
     }
     const available = new Set(catalog.map(entry => entry.id));
     for (const surface of surfaces) {
@@ -108,6 +144,7 @@ export function openAssignments(path, initial) {
   return {
     current,
     memoryUrl,
+    supportsMemory,
     update,
     order: () => order,
     updateOrder({ entries, unavailable }, value) {

@@ -7,6 +7,8 @@
 !services/memory/memory.py
 !services/memory/dream_api.py
 !services/memory/dreams.py
+!services/memory/dream_rank.py
+!services/memory/dream_embedding.py
 !services/memory/ui
 !services/memory/ui/**
 **/.env*

@@ -1,7 +1,7 @@
 import { digest } from './dream-project.js';
 import type { Session } from './host-types.js';
 
-type Message = {
+export type Message = {
   role?: string; source?: { kind?: string };
   content?: { type: string; text?: string }[];
 };
@@ -28,12 +28,18 @@ const contact = /\b[\w.+-]{1,128}@[\w.-]+|(?:\d[ ().+-]*){10,}/g;
 function prose(text: string, token: string) {
   if (!text || text.length > 100_000 || text.includes(token) || sensitive.some(pattern => pattern.test(text))) return '';
   const plain = text
-    .replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`/g, ' ')
+    .replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*(?:`|(?=\n)|$)/g, ' ')
     .replace(location, ' ').replace(contact, ' ')
     .split('\n').map(line => line.trim())
     .filter(line => line && !code.test(line.replace(/\{[a-z_][a-z0-9_]*\}/gi, '')))
     .join('\n');
-  return plain.slice(0, 12000).replace(/[\uD800-\uDBFF]$/, '');
+  return plain.slice(0, 12000).replace(/[\uD800-\uDFFF]/gu, '');
+}
+
+export function visibleProse(message: Message | undefined, user: boolean, token: string) {
+  if (message?.role !== (user ? 'user' : 'assistant') || message.source?.kind !== (user ? 'user' : 'model')) return '';
+  if (!Array.isArray(message.content) || message.content.some(block => block.type === 'tool-call')) return '';
+  return prose(message.content.map(block => block.type === 'text' ? block.text : '').join(''), token);
 }
 
 export function input(session: Session, event: LiveEvent, token: string) {
@@ -41,11 +47,9 @@ export function input(session: Session, event: LiveEvent, token: string) {
   const user = event.type === 'user/message';
   if (!user && (event.type !== 'assistant/message' || event.data?.interrupted)) return;
   const message = user ? event.data : event.data?.message;
-  if (message?.role !== (user ? 'user' : 'assistant') || message.source?.kind !== (user ? 'user' : 'model')) return;
-  if (!Array.isArray(message.content) || message.content.some(block => block.type === 'tool-call')) return;
   const finish = event.data?.stream?.at(-1)?.chunk;
   if (finish?.type === 'finish' && finish.reason?.kind !== 'stop') return;
-  const text = prose(message.content.map(block => block.type === 'text' ? block.text : '').join(''), token);
+  const text = visibleProse(message, user, token);
   if (!text) return;
   return { threadId: session.id, messageId: event.seq, at: event.time, user: user ? text : '', assistant: user ? '' : text };
 }

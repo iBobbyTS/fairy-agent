@@ -74,17 +74,24 @@ def render_local(state, project, assignments, templates, *, output_dir=None):
     allowed = set()
     for template in templates:
         allowed.update(re.findall(r"\$\{([A-Z][A-Z0-9_]*)", Path(template).read_text()))
+        if project == "model-management" and re.search(r"(?m)^ +MODEL_DEFAULT_MEMORY_MODEL:\s*$", Path(template).read_text()):
+            allowed.add("MODEL_DEFAULT_MEMORY_MODEL")
     values = {k: v for k, v in settings.items() if k in allowed}
     if project == "ambient":
         values.pop("DEEPSEEK_API_KEY", None)
     source = ROOT / ".env"
     if source.exists() or source.is_symlink():
         values.update(project_values(read_env(source), project, "develop"))
+        if project == "memory" and values.get("DREAM_EMBEDDING_URL"):
+            values["DREAM_EMBEDDING_KEY"] = project_values(read_env(source), "chat", "develop")["CHAT_PROJECT_EMBEDDING_KEY"]
     for item in assignments:
         name, value = item.split("=", 1)
         if name not in allowed:
             raise ValueError(f"Unknown Compose variable {name}")
         values[name] = value
+    # An explicit local migration target, including an empty one, overrides fresh-install seeding.
+    if project == "model-management" and "MODEL_DEFAULT_MEMORY_MODEL" in values:
+        values.pop("MODEL_SEED_MEMORY_FROM_CHAT", None)
     apply_switches(project, values, allowed)
     target = (output_dir or state / "env") / (project + ".env")
     with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, delete=False) as stream:

@@ -1,7 +1,9 @@
 import json
+import os
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from datetime import datetime
@@ -24,11 +26,18 @@ def select(system, payload):
         if key not in items or items[key]["text"] != text:
             items[key] = {"key": key, "text": text, "refs": []}
         items[key]["refs"].append(row["ref"])
-    return {"items": list(items.values())}
+    result = {"items": list(items.values())}
+    if ":unit:" in payload["space"]:
+        used = {ref for item in items.values() for ref in item["refs"]}
+        result["ignored"] = [r["ref"] for r in payload["changes"] if r["ref"] not in used]
+    return result
 
 
 class DreamStoreTest(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(time.tzset)
+        self.enterContext(patch.dict(os.environ, TZ="UTC0"))
+        time.tzset()
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.path = Path(folder.name) / "dream.sqlite"
@@ -62,6 +71,52 @@ class DreamStoreTest(unittest.TestCase):
 
     def spaces_called(self):
         return [c.args[1]["space"] for c in self.model.call_args_list]
+
+    def test_legacy_utc_cutoff_migrates_once_before_western_midnight(self):
+        os.environ["TZ"] = "EST5"
+        self.ingest("first=alpha", at=DAY - 1)
+        self.ingest("late=beta", at=DAY + 1)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("PRAGMA user_version=0")
+            db.execute("UPDATE spaces SET day=1")  # Old UTC cutoff at DAY.
+        midnight = DAY + 5 * 3_600_000
+        for _ in range(2):
+            self.store = DreamStore(self.path, self.model)
+            self.assertEqual(self.store.next_due_ms(), midnight)
+            self.assertEqual(self.store.run_due(midnight - 1), 0)
+            self.model.assert_not_called()
+        self.assertEqual(self.store.run_due(midnight), 0)
+        self.assertEqual(self.spaces_called(), ["chat:unit:a", "chat:global"])
+        self.ingest("tomorrow=gamma", at=DAY + 2)
+        self.store = DreamStore(self.path, self.model)
+        self.assertEqual(self.store.next_due_ms(), midnight + DAY)
+
+    def test_local_day_length_and_late_rollups_follow_dst(self):
+        os.environ["TZ"] = "EST5EDT,M3.2.0,M11.1.0"
+        for start, hours in (("2026-03-08T05:00:00Z", 23), ("2026-11-01T04:00:00Z", 25)):
+            with self.subTest(start=start):
+                midnight = int(datetime.fromisoformat(start).timestamp()) * 1000
+                following = midnight + hours * 3_600_000
+                self.ingest(f"report={hours}", at=midnight - 1)
+                self.ingest(f"open={hours}", at=midnight)
+                self.assertEqual(self.store.next_due_ms(), midnight)
+                self.assertEqual(self.store.run_due(midnight), 0)
+                self.assertEqual(self.store.next_due_ms(), following)
+                self.ingest(f"late={hours}", at=midnight - 2)
+                self.update("save", key="manual", text=f"changed {hours}")
+                self.model.reset_mock()
+                self.assertEqual(self.store.run_due(following - 1), 0)
+                self.model.assert_not_called()
+                self.assertEqual(self.store.run_due(following), 0)
+                self.assertEqual(self.spaces_called(), ["chat:unit:a", "chat:global"])
+                self.assertEqual([r["at"] for r in self.model.call_args_list[0].args[1]["changes"]],
+                                 [midnight - 2, midnight])
+                self.assertIsNone(self.store.next_due_ms())
+
+    def test_far_future_pending_timestamp_cannot_break_deadline_calculation(self):
+        os.environ["TZ"] = "CST-8"
+        self.ingest("future=later", at=253402300799998)
+        self.assertGreater(self.store.next_due_ms(), 253402300799998)
 
     def test_utc_day_retry_and_restart_receipts(self):
         self.ingest("first=alpha", "code", at=DAY - 1)
@@ -124,7 +179,7 @@ class DreamStoreTest(unittest.TestCase):
         self.assertEqual(other["text"], "remote")
         self.assertEqual(own["text"], "local")
         self.assertEqual(self.model.call_args.args[1]["changes"],
-                         [{"ref": "1", "key": "peer", "text": "remote", "at": 2}])
+                         [{"ref": "1", "key": "peer", "text": "remote", "at": 2, "topic": "", "kind": "state"}])
         remote = self.search("remote", "ambient", "x")[0]
         self.assertEqual((remote["space"], remote["sources"]), ("ambient:other:x", []))
         self.ingest("own=revised", "ambient", "x")
@@ -536,7 +591,7 @@ class DreamStoreTest(unittest.TestCase):
         def append_once(system, payload):
             self.ingest("extra=three", "code")
             self.model.side_effect = RuntimeError()
-            return {"items": []}
+            return {"items": [], "ignored": [row["ref"] for row in payload["changes"]]}
 
         self.model.side_effect = append_once
         self.assertEqual(self.store.run_due(DAY), 1)
@@ -625,12 +680,18 @@ class DreamStoreTest(unittest.TestCase):
         self.assertEqual(len(initial), 1)
         self.assertEqual(self.update("save", key="tone", text="warm", threadId="s", branchId="b", messageId=1),
                          initial)
-        both = self.search("warm")[0]["sources"]
-        self.assertEqual(len(both), 2)
-        self.assertEqual(self.update("mute", key="tone"), both)
-        self.assertEqual(self.update("unmute", key="tone"), both)
+        current = self.search("warm")[0]["sources"]
+        self.assertEqual([r["threadId"] for r in current], ["s"])
+        with self.store._db() as db:
+            self.assertEqual([tuple(r) for r in db.execute("SELECT thread,active FROM sources ORDER BY at")],
+                             [("t", 0), ("s", 1)])
+        self.assertEqual(self.update("mute", key="tone"), current)
+        self.assertEqual(self.update("unmute", key="tone"), current)
         self.chat("detach", threadId="s")
-        self.assertEqual(self.update("forget", key="tone"), initial)
+        self.assertEqual(self.search("warm")[0]["sources"], [])
+        self.assertEqual(self.update("forget", key="tone"), [])
+        with self.store._db() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 0)
 
     def test_published_correction_survives_empty_model_selection(self):
         self.ingest("paper=blue")

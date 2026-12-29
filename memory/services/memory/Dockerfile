@@ -16,7 +16,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MEMORY_DB_PATH=/data/memory.sqlite3
 
 RUN install -d -m 0700 -o 10001 -g 10001 /data
-COPY services/memory/memory.py services/memory/dream_api.py services/memory/dreams.py ./
+COPY services/memory/memory.py services/memory/dream_api.py services/memory/dreams.py services/memory/dream_rank.py services/memory/dream_embedding.py ./
 COPY --from=ui /build/services/memory/ui/dist/ ./ui/dist/
 
 USER 10001:10001

@@ -2,6 +2,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from contextlib import closing, redirect_stderr
 from http.client import HTTPConnection
@@ -42,6 +43,26 @@ class DreamBoundaryTest(unittest.TestCase):
             result = http.getresponse()
             return result.status, json.load(result)
 
+    def test_summary_is_chat_only_and_never_accepts_a_route_or_arbitrary_prompt(self):
+        data = {"assistant": "A. B."}
+        for role in ("ambient", "code"):
+            self.assertEqual(self.send("summary", role, data)[0], 403)
+        self.assertEqual(self.send("summary", "chat", data | {"model": "other"})[0], 400)
+        self.engine.generate.assert_not_called()
+        self.engine.generate.return_value = {"sentences": ["A."]}
+        self.assertEqual(self.send("summary", "chat", data), (200, {"sentences": ["A."]}))
+        self.assertEqual(self.engine.generate.call_args.args[1], {"space": "chat:summary", "answer": "A. B."})
+        self.engine.generate.return_value = {"sentences": ["Made up."]}
+        self.assertEqual(self.send("summary", "chat", data)[0], 503)
+        self.engine.request.assert_not_called()
+
+    def test_extractive_summary_can_exceed_target_but_not_hard_limit(self):
+        for size, expected in ((320, 200), (321, 503)):
+            text = "甲" * (size - 1) + "。"
+            self.engine.generate.return_value = {"sentences": [text]}
+            self.assertEqual(self.send("summary", "chat", {"assistant": text})[0], expected)
+            self.assertIn("220", self.engine.generate.call_args.args[0])
+
     def test_no_role_elevation(self):
         for invalid in ("legacy" * 5, "unknown"):
             self.assertEqual(self.send("spaces", invalid, {})[0], 401)
@@ -79,9 +100,17 @@ class DreamBoundaryTest(unittest.TestCase):
 
 class DreamScheduleTest(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(time.tzset)
+        self.enterContext(patch.dict(os.environ, TZ="UTC0"))
+        time.tzset()
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.model = Mock(return_value={"items": []})
+        def ignore_changes(system, payload):
+            if ":unit:" not in payload["space"]:
+                return {"select": []}
+            return {"items": [], "ignored": [row["ref"] for row in payload["changes"]]}
+
+        self.model = Mock(side_effect=ignore_changes)
         self.store = DreamStore(Path(folder.name) / "dreams", self.model)
         self.clock = self.enterContext(patch("dream_api.time"))
         self.clock.time.return_value = DAY / 1000
@@ -91,15 +120,15 @@ class DreamScheduleTest(unittest.TestCase):
         self.store.request("chat", "ingest", dict(scope=scope, user="sample", assistant="",
                                                   threadId="t", eventId=event, at=at))
 
-    def start(self, *, advance=False):
+    def start(self, *, tick=None):
         # Observe actual worker waits without sleeping for a day or polling for results.
         wait = self.store.schedule_changed.wait
 
         def observe(timeout):
             self.worker = current_thread()
             self.waits.put(timeout)
-            if advance and timeout:
-                self.clock.time.return_value += timeout
+            if tick and timeout:
+                tick(timeout)
                 return False
             return wait(timeout)
 
@@ -119,26 +148,58 @@ class DreamScheduleTest(unittest.TestCase):
         self.start()
         self.assertIsNone(self.waits.get(timeout=5))
         self.ingest("today", DAY)
-        self.assertEqual(self.waits.get(timeout=5), DAY / 1000)
+        self.assertEqual(self.waits.get(timeout=5), 1)
         self.store.run_due.assert_not_called()
         self.assertEqual(self.store.run_due(DAY, force=True), 0)
         self.assertIsNone(self.waits.get(timeout=5))
         self.model.assert_called_once()
         self.ingest("late", 1)
-        self.assertEqual(self.waits.get(timeout=5), DAY / 1000)
+        self.assertEqual(self.waits.get(timeout=5), 1)
         self.store.request("chat", "move", dict(threadId="t", scope="b"))
         self.assertIsNone(self.waits.get(timeout=5))
         self.assertEqual(self.model.call_args.args[1]["space"], "chat:unit:b")
 
-    def test_restart_runs_overdue_then_waits_until_utc_boundary(self):
-        self.ingest("yesterday", DAY - 1)
-        self.ingest("today", DAY)
+    def test_restart_runs_overdue_then_wakes_exactly_at_local_midnight(self):
+        os.environ["TZ"] = "CST-8"
+        midnight = DAY - 8 * 3_600_000
+        self.ingest("yesterday", midnight - 1)
+        self.ingest("today", midnight)
         self.store = DreamStore(self.store.path, self.model)
-        self.start(advance=True)
-        self.assertEqual(self.waits.get(timeout=5), DAY / 1000)
+        self.clock.time.return_value = (midnight + DAY - 250) / 1000
+
+        def advance(seconds):
+            self.clock.time.return_value += seconds
+
+        self.start(tick=advance)
+        self.assertEqual(self.waits.get(timeout=5), 0.25)
         self.assertIsNone(self.waits.get(timeout=5))
         self.assertEqual([[r["at"] for r in c.args[1]["changes"]]
-                          for c in self.model.call_args_list], [[DAY - 1], [DAY]])
+                          for c in self.model.call_args_list], [[midnight - 1], [midnight]])
+
+    def test_clock_jumps_past_midnight_without_writes_or_polling_sqlite(self):
+        self.ingest("today", DAY)
+        self.store.next_due_ms = Mock(wraps=self.store.next_due_ms)
+        times = iter([DAY / 1000 + 1, DAY / 1000 + 0.5, 3 * DAY / 1000])
+
+        def jump(seconds):
+            self.clock.time.return_value = next(times)
+
+        self.start(tick=jump)
+        self.assertEqual([self.waits.get(timeout=5) for _ in range(4)], [1, 1, 1, None])
+        self.model.assert_called_once()
+        self.assertEqual(self.store.next_due_ms.call_count, 2)  # First read and post-pass.
+
+    def test_zone_change_while_waiting_rechecks_closed_inputs(self):
+        self.ingest("closed in new zone", DAY)
+        self.clock.time.return_value = DAY / 1000 + 17 * 3600
+
+        def change_zone(seconds):
+            os.environ["TZ"] = "CST-8"
+
+        self.start(tick=change_zone)
+        self.assertEqual(self.waits.get(timeout=5), 1)
+        self.assertIsNone(self.waits.get(timeout=5))
+        self.model.assert_called_once()
 
     def test_commit_between_read_and_wait_is_not_lost(self):
         original = self.store.next_due_ms
@@ -158,13 +219,15 @@ class DreamScheduleTest(unittest.TestCase):
         self.assertEqual(self.model.call_args.args[1]["space"], "chat:global")
         self.store.request("chat", "update", dict(space="chat:unit:a", action="save",
                                                   key="brand", text="green"))
-        self.assertEqual(self.waits.get(timeout=5), DAY / 1000)
+        self.assertEqual(self.waits.get(timeout=5), 1)
 
     def test_incomplete_pass_backs_off_despite_concurrent_ingest_then_retries(self):
         self.ingest("before", 1)
 
+        accept = self.model.side_effect
+
         def fail_once(system, payload):
-            self.model.side_effect = None
+            self.model.side_effect = accept
             self.ingest("during", 2)
             raise RuntimeError("private failure")
 
@@ -236,6 +299,79 @@ class DreamProjectionTest(unittest.TestCase):
             result = api.store.generate("system", {"space": "chat:unit:a"})
         self.assertEqual(result, {"items": []})
         return opener.open.call_args.args[0]
+
+    def test_no_output_cap_or_implicit_replay(self):
+        generate = DreamModel("https://api.deepseek.com/v1/chat/completions", "deepseek-flash", "test")
+        cut = DreamResponse({"items": []})
+        cut.body = json.dumps({"choices": [{"finish_reason": "length"}]}).encode()
+        with patch("dream_api.build_opener") as factory:
+            op = factory.return_value.open
+            op.side_effect = [cut, TimeoutError(), DreamResponse({"items": []})]
+            with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+                generate("system", {"space": "chat:global"})
+            op.assert_called_once()
+            with self.assertRaises(TimeoutError):
+                generate("system", {"space": "chat:global"})
+            self.assertEqual(op.call_count, 2)
+            compatible = DreamModel("https://example.org/chat/completions", "deepseek-flash", "test")
+            compatible("system", {"space": "chat:global"})
+            sent = [json.loads(c.args[0].data) for c in op.call_args_list]
+            self.assertTrue(all("max_tokens" not in body for body in sent))
+            self.assertEqual(sent[0]["reasoning_effort"], "high")
+            self.assertEqual(sent[0]["thinking"], {"type": "enabled"})
+            self.assertEqual(sent[-1]["thinking"], {"type": "disabled"})
+
+    def test_codex_failure_accounting_distinguishes_unconfirmed_stream_and_incomplete_usage(self):
+        from dream_api import CodexDreamModel
+        model = CodexDreamModel("gpt-6.3-astra", "high", dict(type="oauth", access="test", accountId="test", expires=2**48))
+        event = dict(type="response.incomplete", response=dict(usage=dict(total_tokens=301),
+                                                               error="private diagnostics", output=["partial"]))
+        with patch("dream_api.build_opener") as factory:
+            send = factory.return_value.open
+            send.side_effect = [io.BytesIO(b"data: "+json.dumps(event).encode()+b"\n"),io.BytesIO(b"")]
+            for status, usage in (("response.incomplete", {"total_tokens":301}), ("stream_ended", None)):
+                with self.assertRaisesRegex(RuntimeError, "Incomplete Dream generation"):
+                    model("input", {})
+                self.assertEqual(model.receipt, dict(status=status, usage=usage))
+            self.assertEqual(send.call_count, 2)
+
+    def test_subscription_uses_only_selected_model_and_final_message(self):
+        config = dict(revision="v1", provider="openai-codex", model="gpt-6.3-astra", reasoningEffort="high",
+                      credential=dict(type="oauth", access="test", accountId="account", expires=2**48))
+        api = self.configured(MEMORY_MODEL_PROJECTION=str(self.projection))
+        def stream(status):
+            reply = dict(status=status, output=[{"type": "reasoning"}, dict(type="message", role="assistant",
+                         content=[dict(type="output_text", text=json.dumps({"items": []}))])])
+            return io.BytesIO(b"data: " + json.dumps(dict(type="response.completed", response=reply)).encode()+b"\n")
+        with patch("dream_api.build_opener") as factory:
+            op = factory.return_value.open
+            item = dict(type="message", role="assistant", content=[dict(type="output_text", text='{"items":[]}')])
+            events = [dict(type="response.output_item.done", item=item),
+                      dict(type="response.done", response=dict(status="completed", output=[]))]
+            split = io.BytesIO(b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events))
+            op.side_effect = [stream("completed"), split, stream("incomplete"), io.BytesIO(b"data: {}\n")]
+            self.projection.write_text(json.dumps(config))
+            self.assertEqual(api.store.generate("system", {"space": "x"}), {"items": []})
+            req = op.call_args.args[0]
+            self.assertEqual(req.full_url, "https://chatgpt.com/backend-api/codex/responses")
+            self.assertEqual(req.get_header("Chatgpt-account-id"), "account")
+            body = json.loads(req.data)
+            self.assertFalse(body["store"])
+            self.assertTrue(body["stream"])
+            self.assertEqual(body["reasoning"], {"effort": "high"})
+            self.assertEqual(body["model"], "gpt-6.3-astra")
+            self.assertNotIn("max_output_tokens", body)
+            self.assertEqual(api.store.generate("system", {"space": "x"}), {"items": []})
+            self.projection.write_text(json.dumps(config | dict(model="other", reasoningEffort="low")))
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+                    api.store.generate("system", {"space": "x"})
+            self.assertEqual(json.loads(op.call_args.args[0].data)["reasoning"], {"effort": "low"})
+            config["credential"]["expires"] = 1
+            self.projection.write_text(json.dumps(config))
+            with self.assertRaises(ModelUnavailable), redirect_stderr(io.StringIO()):
+                api.store.generate("system", {"space": "x"})
+            self.assertEqual(op.call_count, 4)
 
     def assert_projected(self, request, url, model, key):
         self.assertEqual(request.full_url, url)

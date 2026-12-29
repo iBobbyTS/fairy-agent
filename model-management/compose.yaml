@@ -11,7 +11,8 @@ services:
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       MODEL_DEFAULT_PROVIDER: ${MODEL_DEFAULT_PROVIDER:-opencode-go}
       MODEL_DEFAULT_MODEL: ${MODEL_DEFAULT_MODEL:-}
-      MODEL_DEFAULT_MEMORY_MODEL: ${MODEL_DEFAULT_MEMORY_MODEL:-}
+      MODEL_DEFAULT_MEMORY_MODEL:
+      MODEL_SEED_MEMORY_FROM_CHAT:
     volumes:
       - data:/data
       - chat-configuration:/projections/chat

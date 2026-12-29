@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createChatSearch } from '../dist/host/chat-search.mjs';
+import { createChatSearch, historyRequest } from '../dist/host/chat-search.mjs';
 import { ThreadStore } from '../dist/host/store.mjs';
 
 const id = n => `a5a5a5a5-a5a5-45a5-85a5-${String(n).padStart(12, '0')}`;
@@ -37,6 +37,35 @@ function setup(threads, collections = []) {
 }
 
 const day = n => new Date(Date.UTC(2026, 0, n)).toISOString().slice(0, 10);
+
+test('ordinary recall requests use local sources, never a silent fallback for personalization', () => {
+  for (const question of ['请核对我的原话', '上次聊过哪些方案？', 'What did we discuss?', '在当前项目搜索聊天记录']) {
+    assert.equal(historyRequest(question), 'local', question);
+  }
+  for (const question of ['根据我以前的偏好选什么主题色？', '按偏好填写收件标签', '不要搜索聊天记录',
+    '请忘记我以前说过的代号', '写一个示例：`请搜索聊天记录`', 'Explain “search my chats”']) {
+    assert.equal(historyRequest(question), 'none', question);
+  }
+  assert.equal(historyRequest('请在所有会话中搜索部署记录'), 'search');
+  assert.equal(historyRequest('Search my chats for a previous message'), 'search');
+});
+
+test('unfiled recall follows a visible bounded source, including when a caller switches to a chat ID', async t => {
+  const { search, directory } = setup([
+    thread(1, [[10, 1, 'user', '我给离线试验取名薄雾'], [11, 2, 'user', 'later revision']]),
+    thread(2, [[20, 1, 'user', '离线试验在其他空间']], { collectionId: project }),
+  ]);
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const references = [{ id: 'H-ref', threadId: id(1), branchId: id(1001), messageId: 10, through: 10 }];
+  const result = await search.search({ query: '离线试验', references, project_id: 'none' }, signal());
+  assert.equal(result.hits.length, 1);
+  const ref = result.hits[0].id;
+  const quoted = await search.readExcerpt({ ref }, signal(), key => result.refs.find(item => item.id === key));
+  assert.match(quoted.hit.excerpt, /我给离线试验取名薄雾/);
+  assert.equal(quoted.sources[0].id, ref);
+  assert.equal((await search.readExcerpt({ chat_id: id(1), references }, signal())).hit.excerpt, quoted.hit.excerpt);
+  await assert.rejects(search.readExcerpt({ chat_id: id(1), references, message_id: 11 }, signal()), { status: 404 });
+});
 
 test('search finds literal text in messages and titles, and cites each hit with a stable source id', async () => {
   const { search, directory } = setup([
@@ -274,6 +303,20 @@ test('read_chat_excerpt reads around a hit or a known chat, and paginates', asyn
     await assert.rejects(search.readExcerpt({}, signal()), { status: 400 });
   } finally {
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('excerpt reads reject a replaced session, branch switch, move or edit while loading', async t => {
+  for (const change of ['session', 'branch', 'move', 'edit']) {
+    const { store, search, directory } = setup([thread(1, [[10, 1, 'user', 'old evidence']])]);
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const read = search.readExcerpt({ chat_id: id(1) }, signal());
+    const chat = store.get(id(1));
+    if (change === 'session') store.save({ ...chat, branches: [{ ...chat.branches[0], sessionId: 'replacement' }] });
+    if (change === 'branch') store.save({ ...chat, branches: [...chat.branches, { id: id(2001), sessionId: 'other' }], visitedBranches: [id(2001)] });
+    if (change === 'move') store.save({ ...chat, membership: { collectionId: project, source: 'manual' } });
+    if (change === 'edit') search.markSessionDirty('session-1');
+    await assert.rejects(read, { status: 404 }, change);
   }
 });
 

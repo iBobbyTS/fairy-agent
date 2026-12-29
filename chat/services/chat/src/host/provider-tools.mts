@@ -5,6 +5,7 @@ import { credentialRef, credentialRefConfigured } from '@deepseek-ai/dsh-credent
 import { isJsonSchemaRecord, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import { NATIVE_DELIVERY } from './native-execution.mjs';
+import { registerToolClosure } from './tool-closure.mjs';
 import { searchTools, type searchProviders, type SearchPolicy, type SearchProvider } from './search-providers.mjs';
 
 export function withToolDescription(tool: ToolDefinition): ToolDefinition {
@@ -50,6 +51,8 @@ export function isDeepSeekChat(agent?: Agent) {
 }
 
 const conversationGuidance = [
+  'Look up only what is missing or needs verification. Stop when the evidence suffices. If a tool is unavailable or its budget is exhausted, do not retry it; answer from available evidence and state material limits. Invoke tools only through structured calls, never by printing tool syntax as the answer.',
+  'When the user asks what they previously said or chose, check the original chat if available and the summary is missing or ambiguous. Search a short distinctive term, not the full question. A past request is not an unfinished task. Do not use history to undo a correction or recover a forgotten fact.',
   'On follow-ups, apply the latest correction to the specific item and keep compatible constraints. Do not invent motives or hidden causes.',
   'If asked about applications or trade-offs, focus on when and why to choose each option. Do not force a widget or repeat definitions the user already knows.',
   'Lead with the answer. For decisions, include the condition or practical check that could change it. Do not omit necessary comparisons to fit one screen.',
@@ -111,6 +114,8 @@ export function registerProviderTools(ctx: Context, cooldowns: ReturnType<typeof
   deliver: DeliverImage, projected?: () => SearchPolicy | undefined) {
   const registry = new AgentToolRegistry();
   const turns = new WeakMap<Agent, { expiry: number; standalone?: SearchPolicy }>();
+
+  registerToolClosure(ctx, agent => isDeepSeekChat(agent) ? turns.get(agent) : undefined);
 
   function policy(agent: Agent, expiry: number) {
     const turn = turns.get(agent);

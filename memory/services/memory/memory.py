@@ -187,7 +187,10 @@ class MemoryHandler(BaseHTTPRequestHandler):
         data = self.read_json(None)
         try:
             dream_api.validate(operation, data)
-            result = api.store.request(role, operation, data)
+            if operation == "summary":
+                result = api.summarize(data["assistant"])
+            else:
+                result = api.store.request(role, operation, data)
         except ValueError:
             raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid Dream request") from None
         except KeyError:

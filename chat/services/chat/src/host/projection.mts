@@ -139,6 +139,11 @@ export function branchPoints(events: readonly SessionEvent[]) {
       continue;
     }
     if ((type === 'user/message' && data.source.kind === 'compact-checkpoint') || prunedReplacement(events, event)) continue;
+    if (type === 'user/message' && data.source.kind === 'runtime-context' && typeof surfaceOp === 'object' &&
+        surfaceOp.startSeq === surfaceOp.endSeq) {
+      const old = events[surfaceOp.startSeq];
+      if (old?.type === 'user/message' && old.data.source.kind === 'runtime-context') continue;
+    }
     if (typeof surfaceOp === 'object' &&
           (type !== 'system/message' || surfaceOp.startSeq !== surfaceOp.endSeq ||
            events[surfaceOp.startSeq]?.type !== 'system/message')) return null;

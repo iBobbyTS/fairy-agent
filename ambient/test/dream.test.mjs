@@ -12,7 +12,7 @@ import Tools from '@deepseek-ai/dsh-tools';
 import * as native from '@deepseek-ai/dsh-tool-registry-native';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { createDreamClient, dreamContext, searchDreams } from '../src/dream.mjs';
+import { createDreamClient, createDreamOutbox, dreamContext, searchDreams } from '../src/dream.mjs';
 import { createDshDriver } from '../src/dsh.mjs';
 
 test('Dream wire requests use their own credential and never redirect or widen the Assistant scope', async t => {
@@ -41,22 +41,47 @@ test('Dream wire requests use their own credential and never redirect or widen t
   assert.equal(createDreamClient(env), undefined);
   assert.equal(createDreamClient({ FAIRY_DREAM_TOKEN: 'synthetic' }), undefined);
   const client = createDreamClient({ ...env, FAIRY_DREAM_TOKEN: 'synthetic' });
-  const dreams = await dreamContext(client, 'a');
+  const dreams = await dreamContext(client, 'a', undefined, 'direct message');
+  const leaked = '🌙'.repeat(798) + 'synthetic';
+  await dreamContext(client, 'a', undefined, leaked);
+  const queued = [];
+  const outbox = createDreamOutbox({ client, store: { put: (...args) => queued.push(args) }, now: Date.now, logger: console });
+  outbox.record({ assistantId: 'a', id: 'run' }, leaked, 'synthetic');
+  await outbox.stop();
+  assert.deepEqual(queued, []);
   assert.deepEqual(dreams.map(item => item.text), ['global', 'code', 'ours', 'other']);
   assert.equal(dreams[0].unexpected, undefined);
   assert.deepEqual(await searchDreams(client, 'a', { query: ' test ', space: 'b', scope: 'b' }), { items: [
     { space: 'ambient:other:a', id: '1', key: 'item', text: 'permitted', sources: [] },
   ] });
   assert.ok((await searchDreams(client, 'a', { query: 'x'.repeat(301) })).error);
-  assert.ok((await searchDreams(client, 'a', { query: 'password: synthetic' })).error);
+  assert.ok((await searchDreams(client, 'a', { query: 'password: hidden' })).error);
+  assert.ok((await searchDreams(client, 'a', { query: 'lookup synthetic' })).error);
   await assert.rejects(client('ingest', { scope: 'a' }));
-  assert.deepEqual(requests.map(r => r.path), ['/v1/dream/context', '/v1/dream/search', '/v1/dream/ingest']);
-  assert.deepEqual(requests.map(r => r.body), [{ scope: 'a' }, { scope: 'a', query: 'test' }, { scope: 'a' }]);
+  assert.deepEqual(requests.map(r => r.path), ['/v1/dream/context', '/v1/dream/context', '/v1/dream/search', '/v1/dream/ingest']);
+  assert.deepEqual(requests.map(r => r.body), [{ scope: 'a', query: 'direct message' }, { scope: 'a' },
+    { scope: 'a', query: 'test' }, { scope: 'a' }]);
   assert.ok(requests.every(r => r.method === 'POST' && r.authorized && r.json === 'application/json'));
 });
 
+test('context sends only filtered prose, bounds Unicode by code point, and rejects invalid view hashes', async () => {
+  const requests = [];
+  const client = async (operation, body) => {
+    assert.equal(operation, 'context');
+    requests.push(body);
+    const versions = [-2, 0, 0.5, Number.MAX_SAFE_INTEGER + 1];
+    const ids = ['chat:global', 'code:global', 'ambient:other:a', 'ambient:unit:a'];
+    return { dreams: ids.map((id, i) => ({ id, version: versions[i], text: 'invalid' })) };
+  };
+  const text = '🌙'.repeat(800);
+  const dirty = 'password: hidden\n```ts\nsecretCode()\n```\nconst x = 1;\n<think>private</think>\n';
+  assert.deepEqual(await dreamContext(client, 'a', undefined, dirty + text + 'excess'), []);
+  await dreamContext(client, 'a', undefined, dirty + 'Bearer synthetic');
+  assert.deepEqual(requests, [{ scope: 'a', query: text }, { scope: 'a' }]);
+});
+
 // Exercise the real loop, request assembly and durable projection in memory. No profile, history or network.
-test('DSH admits only changed Dreams, invalidates missing ones and restores all active Dreams on compaction', async t => {
+test('DSH requests retain only current Dream bodies across selection, withdrawal and compaction', async t => {
   const ctx = new Context();
   const calls = [];
   const settings = { AMBIENT_MODEL_PROVIDER: 'test', AMBIENT_MODEL: 'test-model', AMBIENT_MODEL_PROJECTION: '', AMBIENT_EXEC_ENABLED: '' };
@@ -79,11 +104,13 @@ test('DSH admits only changed Dreams, invalidates missing ones and restores all 
   for (const plugin of [SessionData, SessionStore, SessionProjections, Agents, Tools, native, AgentLoop]) await ctx.plugin(plugin);
   for (const name of ['web_search', 'web_fetch', 'other_tool']) ctx.tools.register({ name, description: name, parameters: {},
     output: { schema: { type: 'string' }, render: () => [] }, execute: async () => '' });
+  ctx.systemPrompt.context({ name: 'ambient-test-extra', order: 1, required: true, interpolate: false,
+    text: 'Do not remove this unrelated context.' });
   const driver = createDshDriver(ctx);
   t.after(async () => { await driver.close(); await ctx.fiber.dispose(); });
   const global = { id: 'chat:global', version: 1, text: 'literal {{value}}' };
-  const local = { id: 'ambient:unit:a', version: 1, text: 'old' };
-  const changed = { ...local, version: 2, text: 'new' };
+  const local = { id: 'ambient:unit:a', version: Number.MAX_SAFE_INTEGER, text: 'retired-only' };
+  const changed = { ...local, version: 2, text: 'replacement-only' };
   async function run(dreams, id = 'a', kind = 'message') {
     await driver.run({ assistant: { id, name: id }, run: { kind }, instruction: 'Use current directions.',
       availableSources: [], signal: new AbortController().signal, dreams });
@@ -95,34 +122,45 @@ test('DSH admits only changed Dreams, invalidates missing ones and restores all 
   for (const name of ['other_tool', 'connector_send_email']) assert.ok(!offered().includes(name), name);
   assert.equal(ctx.tools.get('message', ctx.agents.get('ambient-a')), undefined, 'idle agents have no Ambient tools');
   assert.equal(first.length, 1);
-  assert.match(first[0], /literal {{value}}.*old/);
+  assert.match(first[0], /literal {{value}}.*retired-only/);
   const system = calls[0].messages[0].content[0].text;
   assert.match(system, /Current rules.*explicit requests and corrections always take priority over Dreams/);
-  assert.match(system, /chat:global > code:global > ambient:unit:.* > ambient:other:/);
-  assert.doesNotMatch(system, /literal {{value}}/);
-  assert.deepEqual(await run([global, { ...local, text: 'same version' }]), first);
-  const next = await run([global, changed]);
-  assert.equal(next.length, 2);
-  assert.equal(next[0], first[0]); // The model can still resolve the unchanged version from the first snapshot.
-  assert.match(next[1], /chat:global/);
-  assert.match(next[1], /new/);
-  assert.doesNotMatch(next[1], /literal|old/);
-  assert.deepEqual(await run([global, changed]), next);
-  const removed = await run([global]);
-  assert.equal(removed.length, 3);
-  assert.match(removed[2], /chat:global/);
-  assert.doesNotMatch(removed[2], /ambient:unit:a|literal/);
-
-  // Replace only the older span: the latest incremental snapshot survives but no longer has its base.
+  assert.doesNotMatch(system, /chat:global >|literal {{value}}/);
+  assert.match(system, /project, branch and environment.*requirements.*tests and deployments/);
+  assert.match(system, /automatic action.*independent authorization/);
+  const visible = () => JSON.stringify(calls.at(-1).messages);
   const session = ctx.agents.get('ambient-a').session;
-  const base = session.surface.nodes.find(seq => session.eventAt(seq).data.source?.kind === 'runtime-context');
+  const original = session.surface.nodes.find(seq => session.eventAt(seq).data.source?.kind === 'runtime-context');
+  assert.deepEqual(await run([global, local]), first);
+  await run([global, { ...local, text: 'same version' }]);
+  assert.match(visible(), /same version/);
+  assert.doesNotMatch(visible(), /retired-only/);
+  const next = await run([global, changed]);
+  assert.match(next.at(-1), /literal {{value}}.*replacement-only/);
+  assert.doesNotMatch(visible(), /same version|retired-only/);
+  assert.deepEqual(await run([global, changed]), next);
+  await run([global, local]);
+  assert.match(visible(), /retired-only/);
+  assert.doesNotMatch(visible(), /replacement-only/);
+  await run([global]);
+  assert.doesNotMatch(visible(), /retired-only|replacement-only|ambient:unit:a/);
+  assert.match(visible(), /literal {{value}}/);
+  assert.match(session.eventAt(original).data.content[0].text, /retired-only/);
+
+  const base = session.surface.nodes.findLast(seq => session.eventAt(seq).data.source?.kind === 'runtime-context');
+  const priorSnapshot = session.eventAt(base).data.source.sections.find(s => s.name === 'fairy-ambient-dreams').text;
   session.append('user/message', createUserMessage({ source: { kind: 'compact-checkpoint', compactionId: 'synthetic' },
-    content: [{ type: 'text', text: 'Summary.' }] }), { surfaceOp: { op: 'replace', startSeq: base, endSeq: base }, sourceEventSeqs: [base] });
+    content: [{ type: 'text', text: `Summary.\n${priorSnapshot}\nKeep this part.` }] }),
+    { surfaceOp: { op: 'replace', startSeq: base, endSeq: base }, sourceEventSeqs: [base] });
   const restored = await run([global]);
-  assert.equal(restored.length, 3);
   assert.match(restored.at(-1), /literal {{value}}/);
   assert.deepEqual(await run([global]), restored);
-  assert.match((await run([])).at(-1), /Earlier runtime-context snapshots no longer apply/);
+  await run([]);
+  assert.doesNotMatch(visible(), /literal {{value}}|retired-only|replacement-only/);
+  assert.match(visible(), /Summary[.].*Keep this part[.]/);
+  assert.match(visible(), /Do not remove this unrelated context[.]/);
+  assert.match(session.eventAt(original).data.content[0].text, /retired-only/);
+  assert.match(visible(), /Use current directions[.]/);
   const resumed = await run([global]);
   assert.match(resumed.at(-1), /literal {{value}}/);
   assert.equal((await run([global], 'b')).length, 1);

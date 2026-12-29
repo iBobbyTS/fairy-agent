@@ -10,7 +10,7 @@ FAIRY_NAS_SSH_CONFIG=/path/to/ssh-config \
 
 The first NAS apply creates the private Docker network and the Chat, Ambient and Memory configuration volumes. It generates the admin token on a new installation. Later releases reuse the management data volume and its admin token.
 
-In the root-only `/volume1/docker/fairy-model-management/.env`, set `OPENCODE_GO_API_KEY` and/or `DEEPSEEK_API_KEY` and a separate random `MODEL_SERVICE_TOKEN` shared with the Chat and Ambient runtimes. Set `MODEL_DEFAULT_MEMORY_MODEL` to the previous Memory `DREAM_MODEL` until assignments are first saved. Reapply the release after changes. Empty keys preserve saved credentials.
+In the root-only `/volume1/docker/fairy-model-management/.env`, set `OPENCODE_GO_API_KEY` and/or `DEEPSEEK_API_KEY` and a separate random `MODEL_SERVICE_TOKEN` shared with the Chat and Ambient runtimes. For a new Memory assignment, leave `MODEL_DEFAULT_MEMORY_MODEL` unset for Codex or set it explicitly for migration (see [initial settings](../README.md#run-and-test)). Reapply the release after changes. Empty keys preserve saved credentials.
 
 For Codex, install the same compatible `dsh-codex` dependency on the workstation and run:
 
@@ -24,7 +24,7 @@ Complete browser sign-in on the workstation (localhost:1455). The action skips a
 
 For first-time Web setup, create a VPC service on the existing NAS Tunnel targeting `model-management:8782`. Set the Worker's `MODEL_ADMIN_TOKEN` secret using the value stored in the root-owned `/volume1/docker/fairy-model-management/.env` file. Pipe it directly to Wrangler's standard input. The Worker binding is `NAS_MODELS`. No host port is published.
 
-Chat, Ambient and Memory mount only their own external volume (`fairy-models_chat`, `fairy-models_ambient` or `fairy-models_memory`) read-only. MM writes their private projections automatically. Use the Model panel for assignments and search order only.
+Chat, Ambient and Memory mount only their own external volume (`fairy-models_chat`, `fairy-models_ambient` or `fairy-models_memory`) read-only. MM writes their private projections automatically. Use the Model panel for assignments, Dream reasoning effort and search order.
 
 To roll back the management UI and service, reapply the previous verified release bundle. Its data volume and published files are retained. The Chat release has its own rollback.
 

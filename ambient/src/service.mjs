@@ -664,7 +664,8 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       const [personalization, dreams] = await Promise.all([
         Promise.resolve().then(() => peers.chat('/internal/v1/personalization', undefined, control.signal))
           .then(value => typeof value?.prompt === 'string' ? value.prompt.slice(0, 8000) : undefined).catch(() => undefined),
-        dreamContext(dream, owner.id, control.signal),
+        // Query only direct user prose, not scheduled messages, delegations, events or subagent work.
+        dreamContext(dream, owner.id, control.signal, conversation && !run.source ? instruction : undefined),
       ]);
       // Avoid re-ingesting verbatim copies of injected evidence or attachment previews in an answer.
       const excludeAttachments = files => {

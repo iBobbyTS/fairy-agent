@@ -10,6 +10,12 @@ services:
       - "127.0.0.1:8782:8782"
     volumes:
       - memory-data:/data
+      - type: bind
+        source: /etc/localtime
+        target: /etc/localtime
+        read_only: true
+        bind:
+          create_host_path: false
 
 volumes:
   memory-data:

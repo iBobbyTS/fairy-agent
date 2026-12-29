@@ -1251,9 +1251,9 @@ test('each Assistant wake reads its own Dreams; search_memory uses that scope wh
   }
   assert.deepEqual(chat, ['/internal/v1/personalization', '/internal/v1/chats/search',
     '/internal/v1/personalization', '/internal/v1/chats/search']);
-  assert.deepEqual(requests.filter(([op]) => op !== 'ingest'), Array(2).fill([
-    ['context', { scope: owner.id }], ['search', { scope: owner.id, query: 'date' }],
-  ]).flat());
+  assert.deepEqual(requests.filter(([op]) => op !== 'ingest'), ['Find a date', 'Another date'].flatMap(query => [
+    ['context', { scope: owner.id, query }], ['search', { scope: owner.id, query: 'date' }],
+  ]));
   assert.deepEqual(found.map(r => r.items[0].text), ['May', 'May']);
   assert.deepEqual(requests.filter(([op]) => op === 'ingest').map(([, body]) => [body.user, body.assistant]),
     [['Find a date', 'Visible answer.'], ['Another date', 'Visible answer.']]);
@@ -1261,6 +1261,7 @@ test('each Assistant wake reads its own Dreams; search_memory uses that scope wh
 
 test('Dream ingestion keeps only user text and the final visible answer including steering, never a private draft', async t => {
   const inputs = [];
+  const contexts = [];
   const gate = Promise.withResolvers();
   const f = fixture({ async run(turn) {
     turn.attachSteer(() => true);
@@ -1273,7 +1274,10 @@ test('Dream ingestion keeps only user text and the final visible answer includin
     if (args?.action === 'read') return { kind: 'document', id: args.id, revisionId: 'rev1', markdown: 'attachment preview' };
     return { prompt: 'personalization' };
   } }, [], undefined, { async dream(op, body) {
-    if (op === 'context') return { dreams: [{ id: 'chat:global', version: 1, text: 'injected memory' }] };
+    if (op === 'context') {
+      contexts.push(body);
+      return { dreams: [{ id: 'chat:global', version: 1, text: 'injected memory' }] };
+    }
     inputs.push(body);
     return { ok: true };
   } });
@@ -1287,6 +1291,7 @@ test('Dream ingestion keeps only user text and the final visible answer includin
   gate.resolve();
   await setImmediate();
   const [run] = f.store.all('run');
+  assert.deepEqual(contexts, [{ scope: id, query: 'Summarize.' }]);
   assert.deepEqual(inputs, [
     { scope: id, eventId: extra.id, threadId: run.id, at: timeStart, user: 'Briefly.', assistant: '' },
     { scope: id, eventId: run.id, threadId: run.id, at: timeStart, user: 'Summarize.', assistant: 'Finished safely.' },
@@ -1303,7 +1308,7 @@ test('scheduled and connector executions use the executor scope, trusted task an
   } }, [{ cursor: 1, id: 'event', sourceId: 'outlook-main:mail', occurredAt: '2026-12-02T09:01Z',
     data: { body: 'untrusted event' } }], undefined, undefined, undefined, { async dream(op, body) {
     if (op === 'context') {
-      reads.push(body.scope);
+      reads.push(body);
       return { dreams: [{ id: 'ambient:unit:' + body.scope, version: 1, text: body.scope },
         { id: 'ambient:unit:unrelated', version: 1, text: 'wrong' }] };
     }
@@ -1321,7 +1326,7 @@ test('scheduled and connector executions use the executor scope, trusted task an
   await setImmediate();
   await f.service.syncEvents();
   await setImmediate();
-  assert.deepEqual(reads.sort(), [owner.id, other.id].sort());
+  assert.deepEqual(new Set(reads), new Set([{ scope: owner.id }, { scope: other.id }]));
   assert.deepEqual(turns.sort(), [[owner.id, [owner.id]], [other.id, [other.id]]].sort());
   assert.deepEqual(ingested.map(body => [body.scope, body.user, body.assistant]).sort(), [
     [owner.id, 'Review mail', 'connector result'], [other.id, 'Daily report', 'schedule result'],

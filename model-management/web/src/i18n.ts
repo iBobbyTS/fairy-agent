@@ -9,7 +9,8 @@ const messages = {
   ambient: {en: 'Ambient', 'zh-CN': '助理'},
   memory: {en: 'Memory', 'zh-CN': '记忆'},
   access: {en: 'Model access', 'zh-CN': '模型使用权限'},
-  accessHint: {en: 'Choose which models Chat, Ambient, and Memory can use. Ambient will use these settings when its runtime is connected.', 'zh-CN': '选择聊天、助理和记忆可使用的模型。助理的运行环境连接后会应用这些设置。'},
+  accessHint: {en: 'Choose models for Chat, Ambient and Memory. Dream and chat summaries use the Memory default.', 'zh-CN': '选择聊天、助理和记忆可使用的模型。Dream 和聊天摘要使用记忆的默认模型。'},
+  memoryEffort: {en: 'Dream reasoning effort', 'zh-CN': 'Dream 推理强度'},
   findModel: {en: 'Find a model', 'zh-CN': '查找模型'},
   availableModels: {en: 'Available models', 'zh-CN': '可用模型'},
   available: {en: 'Available', 'zh-CN': '可用'},
@@ -44,7 +45,7 @@ const messages = {
   loading: {en: 'Loading model settings…', 'zh-CN': '正在加载模型设置…'},
   accessSaved: {en: 'Model access saved.', 'zh-CN': '已保存模型权限。'},
   accessFailed: {en: 'Could not save model access.', 'zh-CN': '无法保存模型权限。'},
-  notApplied: {en: 'The saved model access is not in effect for Chat and Ambient yet. The service keeps trying to publish it.', 'zh-CN': '已保存的模型权限尚未生效到聊天和助理。服务会继续尝试发布。'},
+  notApplied: {en: 'The saved model access is not in effect yet. The service keeps trying to publish it.', 'zh-CN': '已保存的模型权限尚未生效。服务会继续尝试发布。'},
 } as const;
 
 const detailTranslations: Readonly<Record<string, string>> = {
@@ -54,6 +55,7 @@ const detailTranslations: Readonly<Record<string, string>> = {
   'Select models from the configured providers.': '请从已配置的供应商中选择模型。',
   'Keep at least one available model assigned to Chat.': '请为聊天保留至少一个可用模型。',
   'Choose an available model for Memory.': '请为记忆选择一个可用模型。',
+  'Choose a supported reasoning effort for Memory.': '请选择记忆所用模型支持的推理强度。',
   'Keep known search providers in the order.': '请保留已知搜索供应商的顺序。',
 };
 

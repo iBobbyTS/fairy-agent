@@ -3,9 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { dreamClient, dreamSection, dreamSnapshot, recentSection, updateMemory } from '../dist/host/dream-client.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { dreamClient, dreamSection, dreamSnapshot, dreamTurn, recentSection, updateMemory } from '../dist/host/dream-client.mjs';
 import { dreamJournal } from '../dist/host/dream-journal.mjs';
-import { captureTurn, memoryChange, memoryText } from '../dist/host/memory-turn.mjs';
+import { captureTurn, memoryChange, memoryQuery, memoryText } from '../dist/host/memory-turn.mjs';
 import { STEER_SOURCE, CONTINUE_SOURCE } from '../dist/host/projection.mjs';
 import { classifyFirstMessage, firstTurnOrganizer } from '../dist/host/classification.mjs';
 import { ThreadStore, chatScope } from '../dist/host/store.mjs';
@@ -82,11 +83,17 @@ test('effective Dream versions are independent across assemblies, recent changes
   const ids = ['code:global', 'ambient:global', 'chat:global', 'chat:unit:one'];
   const values = [...ids, 'chat:unit:two', 'chat:unit:unfiled'].reverse().map(id => ({ id, version: 1, text: 'Evidence ' + id }));
   const decode = text => JSON.parse(text.slice(text.indexOf('{')));
+  assert.equal(dreamSnapshot(session, 'one', [{ id: 'chat:global', version: 1, text: '验证码为 12345' }], ''), '');
+  const legacy = { id: 'chat:global', version: 2,
+    text: '职业背景\n验证码为 12345\n财务计划\n-----BEGIN PRIVATE KEY-----\nunsafe\n-----END PRIVATE KEY-----' };
+  assert.equal(decode(dreamSnapshot(session, 'one', [legacy], '')).updates[0].text, '职业背景\n财务计划');
   const first = dreamSnapshot(session, 'one', values, '');
   assert.deepEqual(decode(first).updates.map(row => row.id), ids);
   assert.equal(dreamSnapshot(session, 'one', values, ''), first); // a dry assembly cannot consume an update
   snapshot(first);
   assert.equal(dreamSnapshot(session, 'one', values, ''), first);
+  const collision = { ...values.at(-1), text: 'Different body, same view identifier' };
+  assert.deepEqual(decode(dreamSnapshot(session, 'one', [collision, ...values], '')).updates, [collision]);
   const update = { id: 'chat:global', version: 2, text: 'Correction' };
   const next = [update, ...values.filter(row => row.id !== update.id)];
   const second = dreamSnapshot(session, 'one', next, '');
@@ -101,14 +108,18 @@ test('effective Dream versions are independent across assemblies, recent changes
   assert.deepEqual(unfiled.active.map(row => row.id), ids.slice(0, 3));
   assert.deepEqual(unfiled.updates, []);
   assert.equal(dreamSnapshot(session, 'one', [], ''), '');
+  // The surviving delta alone cannot prove that the older bodies are still visible.
+  session.surface.nodes.splice(0, 2);
+  assert.deepEqual(decode(dreamSnapshot(session, 'one', next, 'follow-up')).updates.map(row => row.id), ids);
   commit({ kind: 'compact-checkpoint' });
   assert.deepEqual(decode(dreamSnapshot(session, 'one', next, '')).updates.map(row => row.id), ids);
 });
 
 test('capture accepts real and steering messages and only the final answer; automated runs do not impersonate people', () => {
-  const recent = [], delivered = [];
+  const recent = [], delivered = [], summaries = [];
   const journal = { user: input => recent.push(input.user), ingest: input => delivered.push(input) };
-  const turn = (scheduled = false) => captureTurn(journal, 'thread', 'branch', 'prompt', scheduled);
+  const turn = (scheduled = false) => captureTurn(journal, 'thread', 'branch', 'prompt', scheduled,
+    input => summaries.push([input.eventId, input.assistant]));
   const text = text => ({ type: 'text', text });
   const user = (value, kind = 'user', id = 'prompt') => ({ type: 'user/message', seq: 4, time: 500,
     data: { id, source: { kind }, content: [text(value), text('Chat attachment handles:\nprivate'),
@@ -136,6 +147,12 @@ test('capture accepts real and steering messages and only the final answer; auto
   const continuation = turn();
   continuation(user('private', CONTINUE_SOURCE)); continuation(reply(text('private'))); continuation(end('aborted'));
   assert.doesNotMatch(JSON.stringify(delivered), /private/);
+  for (const [question, answer, outcome] of [['safe', 'draft', 'aborted'], ['safe', 'truncated', 'max-tokens'],
+    ['safe', 'password: secret', 'completed'], ['token=example', 'sensitive', 'completed']]) {
+    const excluded = turn();
+    excluded(user(question)); excluded(reply(text(answer))); excluded(end(outcome));
+  }
+  assert.deepEqual(summaries, [['steer', 'done']]);
   for (const input of ['token=example', 'Bearer sample', 'const x = 1;', '```private', '<think>private</think>',
     'int main() { return 0; }', '`readFile(input)`', 'https://user:example@example.invalid']) {
     assert.equal(memoryText(input), '');
@@ -143,6 +160,29 @@ test('capture accepts real and steering messages and only the final answer; auto
   assert.equal(memoryText('请输出 {日期}'), '请输出 {日期}');
   assert.equal(memoryText('用 `C++` 和 `Meson`'), '用 `C++` 和 `Meson`');
   assert.equal(memoryText('x'.repeat(13000)).length, 12000);
+});
+
+test('personal background remains eligible without retaining credential values or an unlabelled echo', () => {
+  for (const prose of ['我有慢性胃病，医生建议少食多餐。', '我每月收入 15,000 元。', '我在医院担任财务主管。',
+    '我用密码管理器，想评估 token 预算。', 'I work on task-management software.',
+    'A token is a unit of text.', '我负责项目密钥管理。', '项目是否共享密钥\nBeta（新项目）计划明年启动。']) {
+    assert.equal(memoryText(prose), prose);
+    assert.equal(memoryQuery(prose), prose);
+    assert.equal(memoryChange('one', { action: 'save', key: '背景', text: prose }).text, prose);
+  }
+  for (const secret of ['验证码 123456', '口令为本次测试', '助记词：word word word', 'private_key=sample',
+    'token is sample-123', 'recovery phrase is word word', 'passphrase: hello', 'access_key: abc', '私钥是样例', 'otp=12345', '密钥\nexample-key!', '密码：\n跨行口令']) {
+    const input = '介绍个人背景。'.repeat(160) + secret;
+    assert.equal(memoryText(input), '');
+    assert.equal(memoryQuery(input), undefined);
+    assert.equal(memoryChange('one', { action: 'save', key: '背景', text: secret }), undefined);
+  }
+  const journal = { user: assert.fail, ingest: assert.fail };
+  const capture = captureTurn(journal, 'thread', 'branch', 'message', false, assert.fail);
+  capture({ type: 'user/message', seq: 1, time: 2, data: { id: 'message', source: { kind: 'user' },
+    content: [{ type: 'text', text: '验证码是 987654' }] } });
+  capture({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '987654' }] } } });
+  capture({ type: 'turn/end', data: { reason: { kind: 'completed' } } });
 });
 
 test('agent changes are scoped, allow non-ASCII keys, and cannot send fabricated management targets or credentials', () => {
@@ -161,6 +201,51 @@ const event = (threadId, messageId, user, at = messageId) => ({ threadId, branch
   eventId: threadId + '/' + messageId, messageId, at, user, assistant: 'not recent' });
 const parseRecent = text => JSON.parse(text.split('\n')[1]);
 
+test('recent answer excerpts migrate locally, keep both ends of long requests and never resurrect withdrawn data', async t => {
+  const { create, store, path } = fixture(t);
+  create('current'); create('chat');
+  const legacy = new DatabaseSync(path);
+  legacy.exec(`CREATE TABLE recent (thread TEXT, branch TEXT, message INTEGER, at INTEGER, text TEXT,
+    PRIMARY KEY(thread, branch, message)); INSERT INTO recent VALUES ('chat','chat-main',1,1,'before migration')`);
+  legacy.close();
+  const sent = [];
+  const journal = dreamJournal(path, store, { async deliver(item) { sent.push(item); } }, () => 500);
+  t.after(() => journal.close());
+  const current = store.get('current');
+  const messages = () => parseRecent(journal.recent(current)).chat.messages;
+  const question = '开头' + 'x'.repeat(14000) + '改为只看末尾';
+  const input = event('chat', 2, question);
+  const capture = captureTurn(journal, input.threadId, input.branchId, input.eventId, false, target => {
+    assert.equal(target.assistant, '正式回答。具体限定。');
+    assert.equal(journal.canSummarize(target), true);
+    journal.summary(target, '具体限定。');
+  });
+  capture({ type: 'user/message', seq: 2, time: 2, data: { id: input.eventId, source: { kind: 'user' },
+    content: [{ type: 'text', text: question }] } });
+  capture({ type: 'assistant/message', data: { message: { content: [
+    { type: 'reasoning', text: 'private' }, { type: 'text', text: '正式回答。具体限定。' }] } } });
+  capture({ type: 'turn/end', data: { reason: { kind: 'completed' } } });
+  await journal.flush();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].data.user.length, 12000);
+  assert.equal(sent[0].data.assistant, '正式回答。具体限定。');
+  assert.equal(Object.hasOwn(sent[0].data, 'answerSummary'), false);
+  assert.equal(journal.recent(store.get('chat')), '');
+  const [old, latest] = messages();
+  assert.equal(old.text, 'before migration');
+  assert.equal(Object.hasOwn(old, 'answerSummary'), false);
+  assert.equal(latest.text.length, 800);
+  assert.match(latest.text, /^开头x+…x+改为只看末尾$/);
+  assert.equal(latest.answerSummary, '具体限定。');
+  journal.retract([input]);
+  assert.equal(journal.canSummarize(input), false);
+  journal.summary(input, 'late result');
+  assert.deepEqual(messages().map(m => m.text), ['before migration']);
+  journal.changed('chat');
+  journal.summary(event('chat', 1, 'before migration'), 'late result');
+  assert.equal(journal.recent(current), '');
+});
+
 test('local recent requests follow live membership, branch prefixes and archival independently of Dream', async t => {
   const { create, path, store } = fixture(t);
   const group = store.createCollection('group', 'Writing', '');
@@ -172,7 +257,15 @@ test('local recent requests follow live membership, branch prefixes and archival
   journal.user(event('current', 1, 'excluded'));
   journal.user(event('chat', 1, 'starting point'));
   journal.user(event('chat', 2, 'abandoned suffix'));
+  journal.summary(event('chat', 2, 'abandoned suffix'), 'abandoned answer');
+  journal.summary(event('chat', 1, 'starting point'), 'safe conclusion');
   journal.user(event('other', 3, 'unrelated group'));
+  // Branch ids are local evidence, never sufficient to grant access without their thread.
+  const other = store.get('other');
+  store.save({ ...other, branches: [...other.branches, { id: 'chat-main' }] });
+  const sameId = { ...event('other', 1, 'unrelated request'), branchId: 'chat-main' };
+  journal.user(sameId);
+  journal.summary(sameId, 'unrelated answer');
   journal.user({ ...event('chat', 4, 'follow-up'), branchId: 'edited' });
   const chat = store.get('chat');
   store.save({ ...chat, branches: [...chat.branches, { id: 'edited', parentId: 'chat-main', throughVersion: 2 }], visitedBranches: ['edited'] });
@@ -182,6 +275,7 @@ test('local recent requests follow live membership, branch prefixes and archival
   const recent = journal.recent(current);
   assert.deepEqual(parseRecent(recent).chat.messages.map(m => m.text), ['starting point', 'follow-up']);
   assert.equal(parseRecent(recent).chat.title, 'Topic chat');
+  assert.equal(parseRecent(recent).chat.messages[0].answerSummary, 'safe conclusion');
   assert.doesNotMatch(recent, /abandoned|excluded|unrelated|not recent/);
   store.updateThread('chat', { archived: true });
   assert.equal(journal.recent(current), '');
@@ -213,6 +307,27 @@ test('recent requests keep same-day corrections until the bounded UTC window rol
   assert.deepEqual(read(), ['other 7', 'other 8', 'other 9', 'other 10', 'other 11', 'not yet visible']);
 });
 
+test('a recent match retains later corrections, not other threads or assistant-only hits', async t => {
+  const { create, store } = fixture(t);
+  const journal = dreamJournal(':memory:', store, undefined, () => 100);
+  t.after(() => journal.close());
+  for (const id of ['current', 'hall', 'gallery', 'quoted']) create(id);
+  journal.user(event('hall', 1, '星河礼堂预订在周五'));
+  journal.user(event('hall', 2, '更正，定在周六上午。'));
+  journal.user(event('gallery', 3, '还要办画展的入场手续'));
+  const other = event('quoted', 4, '天色如何？');
+  journal.user(other);
+  journal.summary(other, '星河礼堂');
+  const recent = query => journal.recent(store.get('current'), query);
+  const hits = parseRecent(recent('星河礼堂预订时间？'));
+  assert.deepEqual(Object.keys(hits), ['hall']);
+  assert.deepEqual(hits.hall.messages.map(m => m.message), [1, 2]);
+  assert.equal(recent('海边沙滩的水温？'), '');
+  assert.match(recent('我最近在做什么？'), /入场手续/);
+  journal.retract([event('hall', 1, '')]);
+  assert.equal(recent('星河礼堂预订时间？'), '');
+});
+
 test('the recent limit counts chats, not messages, and preserves the contiguous last requests', async t => {
   const { create, store } = fixture(t);
   const journal = dreamJournal(':memory:', store, undefined, () => 86400_999);
@@ -224,6 +339,50 @@ test('the recent limit counts chats, not messages, and preserves the contiguous 
   assert.equal(Object.keys(recent).length, 40);
   assert.ok(!recent.item1 && recent.item2);
   assert.deepEqual(recent.item41.messages.map(m => m.message), [94, 95, 96, 97, 98, 99]);
+});
+
+test('recent packing prices the serialized text and keeps only whole newest messages with their summaries', async t => {
+  const measure = (user, summary = '') => {
+    const { create, store } = fixture(t);
+    create('current'); create('notes'); create('older');
+    const journal = dreamJournal(':memory:', store, undefined, () => 20);
+    t.after(() => journal.close());
+    journal.user(event('older', 1, '补充一条'));
+    for (let i = 2; i <= 11; i++) {
+      const item = event('notes', i, user);
+      journal.user(item);
+      if (summary) journal.summary(item, summary);
+    }
+    const { notes, older } = parseRecent(journal.recent(store.get('current')));
+    const messages = notes.messages;
+    assert.deepEqual(messages.map(m => m.message), Array.from({ length: messages.length }, (_, i) => 12 - messages.length + i));
+    assert.ok(messages.every(m => m.text === user && (m.answerSummary ?? '') === summary));
+    return { size: messages.length, older: older?.messages[0].text };
+  };
+  assert.equal(measure('word '.repeat(160)).size, 10);
+  assert.equal(measure('汉'.repeat(800)).size, 5);
+  assert.equal(measure('x'.repeat(800)).size, 5);
+  assert.equal(measure('1234'.repeat(200)).size, 10);
+  // A fourth escaped record would exceed the hard limit; another chat can still fit.
+  assert.deepEqual(measure('"'.repeat(60) + '汉'.repeat(740), '答'.repeat(320)), { size: 3, older: '补充一条' });
+});
+
+test('focus runs before packing, and old credentials cannot leak via recent requests or summaries', async t => {
+  const { create, store } = fixture(t);
+  for (const id of ['current', 'hit', 'noise', 'more', 'latest']) create(id);
+  const journal = dreamJournal(':memory:', store, undefined, () => 100);
+  t.after(() => journal.close());
+  journal.user(event('hit', 1, '沿海骑行计划'));
+  journal.user(event('hit', 2, '验证码为 123456'));
+  const update = event('hit', 3, '改在周末。');
+  journal.user(update);
+  journal.summary(update, '验证码为 654321');
+  for (const id of ['noise', 'more', 'latest']) {
+    for (let i = 10; i < 20; i++) journal.user(event(id, i, '云'.repeat(800)));
+  }
+  const recent = journal.recent(store.get('current'), '沿海骑行计划');
+  assert.deepEqual(parseRecent(recent).hit.messages.map(m => m.text), ['沿海骑行计划', '改在周末。']);
+  assert.doesNotMatch(recent, /验证码|云|answerSummary":/);
 });
 
 test('confirmed changes retract previous sources and the live tool message, not other evidence or source chats', async t => {
@@ -294,6 +453,48 @@ test('ordered, durable ingest retries, move, merge, removal, and deletion discar
   assert.doesNotMatch(JSON.stringify(calls), /must not send/);
 });
 
+test('context only transmits bounded user prose and refreshes after steering, moves or withdrawal', async t => {
+  const client = dreamClient('https://dream.invalid', 'fixture');
+  const signal = AbortSignal.timeout(5000);
+  const calls = [];
+  const pending = Promise.withResolvers();
+  let version = 2;
+  t.mock.method(globalThis, 'fetch', async (_url, { body }) => {
+    const { scope } = JSON.parse(body);
+    calls.push(JSON.parse(body));
+    if (scope === 'pending') await pending.promise;
+    return Response.json({ dreams: [{ id: 'chat:global', text: 'approved', version }] });
+  });
+  const message = (text, kind = 'user') => ({ source: { kind }, content: [{ type: 'text', text }] });
+  const prose = '🌷'.repeat(799) + '终';
+  const turn = dreamTurn(client, message(prose + '点'));
+  await turn.refresh('one', signal);
+  await turn.refresh('one', signal, [message('synthetic', 'runtime-context')]);
+  assert.deepEqual(calls, [{ scope: 'one', query: prose }]);
+  assert.equal(turn.current('other'), undefined);
+  await turn.refresh('one', signal, [message('earlier', STEER_SOURCE),
+    message('改为蓝色。\n```js\nprivate\n```', STEER_SOURCE)]);
+  assert.deepEqual(calls.at(-1), { scope: 'one', query: '改为蓝色。' });
+  const stale = turn.refresh('pending', signal);
+  turn.invalidate();
+  pending.resolve();
+  await stale;
+  assert.equal(turn.current('pending'), undefined);
+  await turn.refresh('two', signal);
+  assert.deepEqual(calls.at(-1), { scope: 'two', query: '改为蓝色。' });
+  await turn.refresh('two', signal, [message('token=hidden', STEER_SOURCE)]);
+  assert.deepEqual(calls.at(-1), { scope: 'two' });
+  for (const input of [undefined, message('continue', CONTINUE_SOURCE), message('not human', 'fairy-ambient-request'),
+    message('Chat attachment handles:\nprivate'), message('const password = 1;'), message('print(1)'),
+    message('`run(task)`'), message(prose + ' token=private')]) {
+    await dreamTurn(client, input).refresh('one', signal);
+    assert.deepEqual(calls.at(-1), { scope: 'one' });
+  }
+  for (version of [0, -1, 1.1, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(client.context('one', signal), { status: 503 });
+  }
+});
+
 test('Dream transport uses only configured server credentials, does not follow redirects or accept error acknowledgments', async t => {
   const base = 'https://dream.invalid';
   assert.equal(dreamClient(base, ''), undefined);
@@ -315,4 +516,11 @@ test('Dream transport uses only configured server credentials, does not follow r
   assert.doesNotMatch(options.body, /fixture|role/);
   result = { items: ['chat:unit:one', 'chat:unit:two', 'code:global'].map(space => ({ id: 'item', key: 'topic', space, text: 'fact', sources: [] })) };
   assert.deepEqual((await client.search('one', 'query', signal)).map(item => item.space), ['chat:unit:one', 'code:global']);
+  const basis = '用户消息摘要·来源于2025-03-08 UTC';
+  result.items[0] = { ...result.items[0], basis, sources: [{ threadId: 'private' }], quotes: ['raw'] };
+  result.items.push({ ...result.items[0], text: '验证码为 12345' });
+  const matches = await client.search('one', 'query', signal);
+  assert.equal(matches.length, 2);
+  const [evidence] = matches;
+  assert.deepEqual(evidence, { id: 'item', space: 'chat:unit:one', key: 'topic', text: 'fact', basis });
 });

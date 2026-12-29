@@ -158,7 +158,18 @@ test('a new final reply invalidates the visible session and becomes searchable w
 });
 
 test('configuring project embeddings alone sends neither chat history nor private artifacts', async t => {
-  const { request, outbound } = await host(t, { history: false, files: false });
+  const { request, outbound, tools } = await host(t, { history: false, files: false });
+  for (const name of ['search_chats', 'search_chat_history']) {
+    const { properties } = tools.get(name).parameters;
+    assert.match(properties.search_type.description, /semantic is disabled/);
+    assert.match(properties.after.description, /Inclusive .*UTC/);
+    assert.match(properties.before.description, /Exclusive .*UTC/);
+  }
+  assert.ok(tools.has('read_chat_excerpt') && tools.has('chat_list_project'));
+  const history = await request('/internal/v1/chats/search', { query: visible, after: '1970-01-01', before: '1970-01-02' });
+  assert.equal(history.status, 200);
+  assert.equal(history.data.search_type, 'exact_text');
+  assert.equal(history.data.hits[0].excerpt, visible);
   assert.equal((await request('/api/chat/threads?q=Hosting&limit=10')).data.items.length, 1);
   assert.equal((await request('/api/chat/artifacts?q=Cost')).data.items.length, 1);
   assert.equal((await request('/internal/v1/chats/search', { query: concept, search_type: 'semantic' })).status, 503);

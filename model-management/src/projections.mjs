@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { open, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { surfaces } from './assignments.mjs';
+import { memoryDefaultEffort, surfaces } from './assignments.mjs';
 import { idFor } from './providers.mjs';
 
 async function readProjection(path) {
@@ -39,21 +39,37 @@ export function projectionWriter({ providers, assignments, directories }) {
     throw new Error('Each runtime needs a separate projection directory.');
   }
 
-  async function memoryConfiguration(catalog, missing, previous) {
-    const { defaultModel } = assignments.current(catalog).memory;
+  const emptyMemory = JSON.stringify({ revision: '', url: '', model: '', apiKey: '' }) + '\n';
+
+  async function memoryConfiguration(catalog, missing, previous, codex) {
+    const { defaultModel, reasoningEffort: selected } = assignments.current(catalog).memory;
     let entry = catalog.find(item => item.id === defaultModel);
     if (!entry && previous?.model) {
       for (const provider of missing) {
+        if ((provider === 'openai-codex') !== (previous.provider === 'openai-codex')) continue;
         if (idFor(provider, previous.model) === defaultModel) {
-          entry = { provider, model: previous.model };
+          entry = { provider, model: previous.model, defaultEffort: previous.reasoningEffort };
         }
       }
     }
-    const url = entry && assignments.memoryUrl(entry);
-    if (!url) return JSON.stringify({ revision: '', url: '', model: '', apiKey: '' }) + '\n';
+    if (!entry) return emptyMemory;
+    if (selected && entry.efforts && !entry.efforts.some(({ id }) => id === selected)) return emptyMemory;
+    const reasoningEffort = selected ?? memoryDefaultEffort(entry);
+    if (entry.provider === 'openai-codex') {
+      // Never copy a previous token or pass the private OAuth document through.
+      const { type, access, expires, accountId } = codex?.credential ?? {};
+      if (type !== 'oauth' || typeof access !== 'string' || !access.trim() ||
+          typeof accountId !== 'string' || !accountId.trim() || !Number.isFinite(expires) || expires <= Date.now()) {
+        return emptyMemory;
+      }
+      return versioned({ provider: entry.provider, model: entry.model, reasoningEffort: reasoningEffort ?? 'high',
+        credential: { type, access, expires, accountId } });
+    }
+    const url = assignments.memoryUrl(entry);
+    if (!url) return emptyMemory;
     const profiles = await providers.project(new Set([entry.provider]));
     const apiKey = profiles[entry.provider]?.apiKey ?? '';
-    return versioned({ url, model: entry.model, apiKey });
+    return versioned({ url, model: entry.model, apiKey, reasoningEffort });
   }
 
   return async function publish(catalog, { unavailable = new Set(), codex, deepseek, search } = {}) {
@@ -66,7 +82,7 @@ export function projectionWriter({ providers, assignments, directories }) {
         const path = join(directory, 'models.json');
         const previous = await readProjection(path);
         if (surface === 'memory') {
-          const value = await memoryConfiguration(catalog, missing, previous?.content);
+          const value = await memoryConfiguration(catalog, missing, previous?.content, codex);
           await stage(staged, directory, path, value, previous, 0o640);
           continue;
         }

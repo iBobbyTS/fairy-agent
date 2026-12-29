@@ -21,7 +21,15 @@ export default class ChatCompaction extends BasicCompaction {
     const { provider, model } = agent.model.current() ?? header ?? agent.options;
     if (!provider || !model) throw new Error('No summary model is available.');
     const assembler = new BlockAssembler();
-    const messages: Message[] = [...input.messages, createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: instructions }] })];
+    // Runtime snapshots are assembled again at admission. A prose checkpoint must not turn
+    // a withdrawn Dream or a query-dependent view into a stable conversation fact.
+    const history = input.messages.filter(message => {
+      if (message.role !== 'user') return true;
+      // The agent loop adds this source at runtime, outside the host's message type map.
+      const source: { kind: string } = message.source;
+      return source.kind !== 'runtime-context';
+    });
+    const messages: Message[] = [...history, createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: instructions }] })];
     for await (const chunk of this.ctx.llm.stream({
       provider, model, messages, tools: input.tools && [...input.tools], toolHistory: agent.session.toolHistory(),
       sessionId: agent.session.id, purpose: 'compaction', signal,

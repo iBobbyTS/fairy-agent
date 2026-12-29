@@ -11,7 +11,15 @@
   let {apiBase}: {apiBase: string} = $props();
 
   type Source = {threadId: string; branchId: string; messageId: number; observedAt?: number};
-  type Entry = {id: string; key: string; title: string; timestamp: string; sources: Source[]; muted: boolean};
+  const kindLabels = {
+    core: 'memoryKindCore', fact: 'memoryKindFact', preference: 'memoryKindPreference',
+    state: 'memoryKindState', decision: 'memoryKindDecision', open: 'memoryKindOpen',
+    episode: 'memoryKindEpisode',
+  } as const;
+  type Entry = {
+    id: string; key: string; title: string; timestamp: string; sources: Source[]; muted: boolean;
+    topic?: string; kind?: keyof typeof kindLabels;
+  };
   type Space = {id: string; label: string};
   type Page = {items: Entry[]; next: number | null};
   type MemoryAction = 'save' | 'mute' | 'unmute';
@@ -275,7 +283,11 @@
       {#if items.length}
         <SettingsSection surface>
           {#each items as entry (entry.id)}
+            {@const kind = entry.kind && kindLabels[entry.kind]}
             <SettingsRow stacked>
+              {#if kind || entry.topic}
+                <span class="setting-hint">{[kind && t(kind), entry.topic].filter(Boolean).join(' · ')}</span>
+              {/if}
               {#if editing === entry.id}
                 <div class="memory-edit">
                   <label for={`memory-edit-${entry.id}`}>{t('memorySummary')}</label>

@@ -19,6 +19,7 @@ export async function apply(ctx) {
   const providers = createModelProviders(ctx);
   const assignments = openAssignments(join(process.env.DSH_HOME, 'model-assignments.json'), {
     provider, model, memoryModel: process.env.MODEL_DEFAULT_MEMORY_MODEL,
+    seedMemoryFromChat: process.env.MODEL_SEED_MEMORY_FROM_CHAT === '1',
     piProfiles: ctx.settings.describe().find(item => item.ns === 'llm-pi-ai')?.value?.providers,
   });
   const searchState = openSearchState(join(process.env.DSH_HOME, 'search-provider-state.json'));

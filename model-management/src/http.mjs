@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { assignmentRevision, record } from './assignments.mjs';
+import { assignmentRevision, memoryDefaultEffort, record } from './assignments.mjs';
 import { HttpError } from './http-error.mjs';
 import { searchSettings } from './search.mjs';
 
@@ -174,7 +174,10 @@ export function modelServer({ providers, assignments, searchState, publish, chec
     const selection = assignments.current(snapshot.entries);
     const search = searchState.current(assignments.order(), snapshot);
     // applied is false while the saved settings are not what the files hold.
-    return { catalog: snapshot.entries, providers: listed, assignments: selection, assignmentRevision: assignmentRevision(selection),
+    const catalog = snapshot.entries.map(entry => ({
+      ...entry, memorySupported: assignments.supportsMemory(entry), memoryDefaultEffort: memoryDefaultEffort(entry),
+    }));
+    return { catalog, providers: listed, assignments: selection, assignmentRevision: assignmentRevision(selection),
       searchProviders: searchSettings(search), applied: published && settled };
   }
 
