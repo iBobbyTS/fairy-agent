@@ -7,6 +7,12 @@ import type { DreamClient, DreamEvent } from './dream-client.mjs';
 import type { DreamJournal } from './dream-journal.mjs';
 import { answerSummaryLimit as limit, isAnswerSummary, isSafeAnswer } from './memory-turn.mjs';
 
+declare module '../../../../packages/runtime/session.mjs' {
+  interface SessionEventMap {
+    'chat/answer-summary': { answerId: string; text: string };
+  }
+}
+
 export { isAnswerSummary };
 
 const memoryLimit = 65_536;

@@ -29,7 +29,7 @@
   import { artifactEditRequest } from './artifact-request';
   import { artifactKey } from './artifact-links';
 
-  let { header, path, apiBase, catalog, onThread, onTitle, onFork, branches, branchId, preferred, versionAnchor, onVersion, requestedMessage, onFiles,
+  let { header, path, apiBase, catalog, onThread, onMetadata, onFork, branches, branchId, preferred, versionAnchor, onVersion, requestedMessage, onFiles,
     firstMessage, firstChoice, onFirstMessage, onMemoryPreferences, notice }: {
     header: Snippet;
     path: string;
@@ -37,7 +37,7 @@
     apiBase: string;
     catalog: ModelCatalog | null;
     onThread: (thread: Thread) => void;
-    onTitle: (title: string) => void;
+    onMetadata: (title: string, collectionId: string | null) => void;
     onFork: (result: ForkResult) => void;
     branches: Branch[];
     branchId: string;
@@ -300,7 +300,7 @@
           onFirstMessage?.();
         }
       }
-      if (typeof view.title === 'string') onTitle(view.title);
+      if (typeof view.title === 'string') onMetadata(view.title, view.collectionId);
       connected = true;
     };
     stream.onerror = () => connected = false;

@@ -73,12 +73,16 @@ test('manual removal wins over late classification, and simultaneous suggestions
   const store = new ThreadStore(index(t));
   for (const id of ['one', 'two', 'three', 'four']) store.save(pending(id));
   const project = store.createCollection('project', 'Kitchen renovation', '');
-  store.organize('one', { title: 'Cabinet layout', group: { id: project.id } });
+  store.finishNaming('one', 'Cabinet layout');
+  store.file('one', { id: project.id });
   store.assign('two', null);
   store.updateThread('two', { title: 'Manual title' });
-  store.organize('two', { title: 'Generated title', group: { name: 'Ignore', description: 'Not applied' } });
-  store.organize('three', { title: 'Weekly lunches', group: { name: 'Meal planning', description: 'Food preparation' } });
-  store.organize('four', { title: 'Dinner menu', group: { name: 'Meal Planning', description: 'Meal ideas' } });
+  store.finishNaming('two', 'Generated title');
+  store.file('two', { name: 'Ignore', description: 'Not applied' });
+  store.finishNaming('three', 'Weekly lunches');
+  store.file('three', { name: 'Meal planning', description: 'Food preparation' });
+  store.finishNaming('four', 'Dinner menu');
+  store.file('four', { name: 'Meal Planning', description: 'Meal ideas' });
   assert.equal(store.get('one').membership.collectionId, project.id);
   assert.deepEqual(store.get('two').membership, { collectionId: null, source: 'manual' });
   assert.equal(store.get('three').membership.collectionId, store.get('four').membership.collectionId);
@@ -110,8 +114,8 @@ test('projects and groups share a persistent order without changing chat members
 test('classifier keeps the fixed prefix and complete uniform group catalog ahead of the first message', async () => {
   const route = { provider: 'test', model: 'selected-model', sessionId: 'session-auto' };
   const collections = [
-    { id: '1', kind: 'project', name: 'Build', description: 'Release work' },
-    { id: '2', kind: 'group', name: 'Cooking', description: '' },
+    { id: 'project-id', kind: 'project', name: 'Build', description: 'Release work' },
+    { id: 'group-id', kind: 'group', name: 'Cooking', description: '' },
   ];
   const prefixes = new Set();
   async function classify(response, firstMessage = 'Chat prompt', reason = 'stop') {
@@ -123,7 +127,7 @@ test('classifier keeps the fixed prefix and complete uniform group catalog ahead
       assert.equal(options.tools, undefined);
       const input = options.messages[0].content[0].text;
       assert.deepEqual(JSON.parse(input), {
-        groups: collections.map(({ kind, ...item }) => item),
+        groups: collections.map(({ name, description }) => ({ name, description })),
         firstMessage,
       });
       prefixes.add(options.system + input.slice(0, input.lastIndexOf('"firstMessage":')));
@@ -131,15 +135,76 @@ test('classifier keeps the fixed prefix and complete uniform group catalog ahead
       yield { type: 'finish', reason: { kind: reason } };
     }, route, collections, firstMessage);
   }
-  const existing = { title: 'Release notes', group: { id: '1' } };
+  const existing = { title: 'Release notes', group: { name: 'Build' } };
   const created = { title: 'Trip itinerary', group: { name: 'Travel', description: 'Trip planning' } };
-  assert.deepEqual(await classify(JSON.stringify(existing)), existing);
-  assert.deepEqual(await classify(JSON.stringify(created), 'Plan a trip'), created);
+  assert.deepEqual(await classify(JSON.stringify(existing)), { title: existing.title, group: { id: 'project-id' } });
+  assert.deepEqual(await classify('{"title":"Lunch","group":{"name":"Cooking"}}'), { title: 'Lunch', group: { id: 'group-id' } });
+  assert.deepEqual(await classify('{"title":"Lunch","group":{"name":"Cooking","description":""}}'), { title: 'Lunch', group: { id: 'group-id' } });
+  assert.equal(await classify('{"title":"Trip","group":{"name":"Travel","description":""}}'), undefined);
+  for (const name of [null, 1, '', 'Cooking tips', 'group-id']) {
+    assert.equal(await classify(JSON.stringify({ title: 'Lunch', group: { name } })), undefined);
+  }
+  assert.equal(await classify(JSON.stringify(created), 'Plan a trip'), undefined, 'memory selection cannot propose a new group');
   assert.equal(await classify('{}', 'Hi'), null);
+  assert.equal(await classify('{"title":"Notes","group":null}'), undefined);
+  assert.equal(await classify('{"title":"Notes","other":true}'), undefined);
   assert.equal(await classify('{"title":"Notes","group":{"id":"missing"}}'), undefined);
-  assert.equal(await classify('{"title":"Notes","group":{"id":"1","kind":"project"}}'), undefined);
+  assert.equal(await classify('{"title":"Notes","group":{"name":"Build","kind":"project"}}'), undefined);
   assert.equal(await classify(JSON.stringify(existing), 'Chat prompt', 'max-tokens'), undefined);
   assert.equal(prefixes.size, 1);
+});
+
+test('a rename during classification does not redirect filing to the new owner of the old name', async t => {
+  const store = new ThreadStore(index(t));
+  const project = store.createCollection('project', 'Garden', 'Plants');
+  store.save(pending('chat'));
+  const result = await classifyFirstMessage(async function* () {
+    store.renameCollection(project.id, 'Orchard', 'Fruit trees');
+    store.createCollection('group', 'Garden', 'Landscaping');
+    yield { type: 'text-delta', text: JSON.stringify({ title: 'Pear trees', group: { name: 'Garden', description: 'Plants' } }) };
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  }, { provider: 'test', model: 'example', sessionId: 'session' }, store.collections, 'When do pears bloom?');
+  store.finishNaming('chat', result.title);
+  assert.equal(result.group.id, project.id);
+  assert.equal(store.get('chat').membership.collectionId, null);
+  assert.equal(store.collection(project.id).description, 'Fruit trees');
+});
+
+test('a one-off first message keeps its generated title without creating a collection or retrying filing', async t => {
+  const path = index(t);
+  const store = new ThreadStore(path);
+  store.createCollection('group', 'Cycling', 'Bike maintenance');
+  store.save(pending('once'));
+  const result = await classifyFirstMessage(async function* () {
+    yield { type: 'text-delta', text: '{"title":"  Sort these names  "}' };
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  }, { provider: 'test', model: 'example', sessionId: 'session' }, store.collections, 'Put these names in alphabetical order');
+  store.finishNaming('once', result.title);
+  store.file('once');
+  const reloaded = new ThreadStore(path);
+  const thread = reloaded.get('once');
+  assert.equal(thread.title, 'Sort these names');
+  assert.equal(thread.firstMessage, undefined);
+  assert.deepEqual(thread.membership, { source: 'auto', collectionId: null });
+  assert.equal(reloaded.collections.length, 1);
+});
+
+test('a large personal catalog still permits a new subject and leaves one-off chats outside it', async t => {
+  const path = index(t);
+  const store = new ThreadStore(path);
+  const names = ['Cooking', 'Travel', 'Hardware', 'Photography', 'Programming', 'Books', 'Health', 'Finance',
+    'Gardening', 'Science', 'Sports', 'Music', 'Films', 'Languages', 'Games', 'Pets'];
+  for (const name of names) store.createCollection('group', name, '');
+  for (const id of ['once', 'ongoing']) store.save(pending(id));
+  store.finishNaming('once', 'Time in Madrid');
+  store.finishNaming('ongoing', 'Pottery practice');
+  store.file('once');
+  store.file('ongoing', { name: 'Ceramics', description: 'Clay, glazes and firing' });
+  const saved = new ThreadStore(path);
+  assert.equal(saved.get('once').membership.collectionId, null);
+  assert.equal(saved.get('once').title, 'Time in Madrid');
+  assert.equal(saved.collections.length, names.length + 1);
+  assert.equal(saved.collection(saved.get('ongoing').membership.collectionId).name, 'Ceramics');
 });
 
 test('assigned chats request only a title and reject grouping fields', async () => {
@@ -169,12 +234,14 @@ test('chats without a generated title keep the first 30 characters of the first 
   store.assign('manual', project.id);
   assert.equal(threadTitle(store.get('greeting')), prefix);
   assert.equal(threadTitle(store.get('short')), 'Hi');
-  store.organize('greeting', null);
-  store.organize('short', null);
+  store.finishNaming('greeting');
+  store.finishNaming('short');
+  store.file('greeting');
   const reloaded = new ThreadStore(path);
   const proposal = { title: 'A new title', group: { name: 'Another topic', description: 'Writing requests' } };
-  reloaded.organize('greeting', proposal);
-  reloaded.organize('manual', { title: proposal.title });
+  reloaded.finishNaming('greeting', proposal.title);
+  reloaded.file('greeting', proposal.group);
+  reloaded.finishNaming('manual', proposal.title);
   assert.equal(reloaded.get('greeting').title, prefix);
   assert.equal(reloaded.get('greeting').firstMessage, undefined);
   assert.equal(reloaded.get('greeting').membership.collectionId, null);
@@ -259,7 +326,8 @@ test('renaming and archiving keep chat membership, and deleted chats stay out of
   reloaded.updateThread(thread.id, { archived: false });
   assert.equal(reloaded.get(thread.id).archived, false);
   reloaded.deleteThread(thread.id);
-  reloaded.organize(thread.id, { title: 'Unused', group: { name: 'Unused', description: 'Unused group' } });
+  reloaded.finishNaming(thread.id, 'Unused');
+  reloaded.file(thread.id, { name: 'Unused', description: 'Unused group' });
   assert.equal(new ThreadStore(path).get(thread.id), undefined);
   assert.equal(new ThreadStore(path).collections.length, 1);
 });

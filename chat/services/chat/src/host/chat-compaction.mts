@@ -9,12 +9,6 @@ import { isAttachmentContext } from './files.mjs';
 import { compactedFiles } from './compacted-files.mjs';
 import type { createNativeExecution } from './native-execution.mjs';
 
-declare module '../../../../packages/runtime/session.mjs' {
-  interface SessionEventMap {
-    'chat/answer-summary': { answerId: string; text: string };
-  }
-}
-
 const K = 1024;
 const day = 86_400_000;
 const tooLarge = () => new LlmError('The current context does not fit this model.', 'CONTEXT_LIMIT');

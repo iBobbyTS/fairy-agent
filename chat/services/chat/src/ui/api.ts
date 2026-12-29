@@ -156,6 +156,7 @@ export interface Snapshot {
   answerId?: number;
   draftOwner?: number;
   title: string;
+  collectionId: string | null;
   rows: (MessageRow | WorkRow | { id: number; role: 'delivery'; files: ChatFile[] } |
     { id: number; role: 'tables' } | { id: number; role: 'artifact'; artifact: ArtifactCard; settledFor?: number }
     | { id: number; role: 'save-error'; title: string; settledFor?: number }

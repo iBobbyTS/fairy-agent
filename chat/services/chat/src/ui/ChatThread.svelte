@@ -1154,9 +1154,13 @@
           <Conversation header={chatHeader} {requestedMessage} path={conversation?.path ?? ''} apiBase={base} {catalog} onThread={update} onFork={finishFork(navigation)}
             onMemoryPreferences={onPortalNavigation ? () => { location.hash = '#settings/memory/preferences'; } : undefined}
             firstMessage={firstMessage?.row} firstChoice={firstMessage?.choice} onFirstMessage={() => optimistic = undefined}
-            onTitle={title => {
+            onMetadata={(title, collectionId) => {
               const thread = conversation?.thread;
-              if (thread && thread.title !== title) update({ ...thread, title });
+              if (!thread || (thread.title === title && thread.collectionId === collectionId)) return;
+              update({ ...thread, title, collectionId });
+              if (collectionId && !collections.some(item => item.id === collectionId)) {
+                void refreshHistory(base).catch(cause => error = messageOf(cause));
+              }
             }}
             branches={conversation?.thread.branches ?? []} branchId={conversation?.branchId ?? ''} {preferred} {versionAnchor}
             onFiles={conversation ? attach => openFileLibrary('chat', attach) : undefined}

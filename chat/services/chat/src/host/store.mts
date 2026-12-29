@@ -2,7 +2,7 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { SessionId } from '../../../../packages/runtime/session.mjs';
 import { HttpError } from './http.mjs';
-import type { Organization } from './classification.mjs';
+import type { Filing } from './classification.mjs';
 
 export interface Collection {
   id: string;
@@ -33,7 +33,7 @@ export interface Thread {
   pinned?: boolean;
   branches: Branch[];
   membership?: Membership;
-  // null awaits the first send, a string is queued, absence means no pending work.
+  // null awaits the first send; a string awaits naming. Filing is tracked separately by membership.
   firstMessage?: string | null;
   // The branches the user opened, most recent first. Automation never writes it.
   visitedBranches?: string[];
@@ -222,29 +222,28 @@ export class ThreadStore {
     return collection;
   }
 
-  organize(id: string, result: Organization | null, applyGroup = true) {
+  finishNaming(id: string, title?: string) {
     const thread = this.get(id);
     if (typeof thread?.firstMessage !== 'string') return;
+    this.save({ ...thread, title: thread.title ?? title ?? titleFromFirstMessage(thread.firstMessage), firstMessage: undefined });
+  }
+
+  file(id: string, group?: Filing) {
+    const thread = this.get(id);
+    if (thread?.membership?.source !== 'pending') return;
     let collections = this.collections;
-    let membership = thread.membership;
-    if (membership?.source === 'pending') {
-      const group = applyGroup ? result?.group : undefined;
-      let collectionId: string | null = null;
-      if (group && 'id' in group) {
-        collectionId = collections.find(item => item.id === group.id)?.id ?? null;
-      } else if (group) {
-        const existing = collections.find(item => key(item.name) === key(group.name));
-        const collection = existing ?? this.newCollection('group', group.name, group.description);
-        if (!existing) collections = [...collections, collection];
-        collectionId = collection.id;
-      }
-      membership = { collectionId, source: 'auto' };
+    let collectionId: string | null = null;
+    if (group && 'id' in group) {
+      collectionId = collections.find(item => item.id === group.id)?.id ?? null;
+    } else if (group) {
+      const existing = collections.find(item => key(item.name) === key(group.name));
+      const collection = existing ?? this.newCollection('group', group.name, group.description);
+      if (!existing) collections = [...collections, collection];
+      collectionId = collection.id;
     }
-    const updated = {
-      ...thread, title: thread.title ?? result?.title ?? titleFromFirstMessage(thread.firstMessage),
-      membership, firstMessage: undefined,
-    };
+    const updated: Thread = { ...thread, membership: { collectionId, source: 'auto' } };
     this.commit(this.threads.map(item => item.id === id ? updated : item), collections);
+    return updated;
   }
 
   private replaceCollection(id: string, collectionId: string | null) {

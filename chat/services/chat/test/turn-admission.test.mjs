@@ -23,7 +23,14 @@ async function host(t, respond) {
   const home = await mkdtemp(join(tmpdir(), 'chat-turn-'));
   const previous = process.env;
   const localFetch = globalThis.fetch;
-  const outbound = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected outbound request'); });
+  const { answer, classify, memory } = typeof respond === 'function' ? { answer: respond } : respond;
+  const outbound = t.mock.fn(() => { throw new Error('Unexpected outbound request'); });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (memory && url.startsWith('https://memory.invalid/v1/dream/')) {
+      return Response.json(memory(url.split('/').at(-1), JSON.parse(options.body)));
+    }
+    return outbound();
+  });
   let runtime;
   t.after(async () => {
     await runtime?.dispose();
@@ -32,8 +39,10 @@ async function host(t, respond) {
     assert.equal(outbound.mock.callCount(), 0);
   });
   process.env = { PATH: previous.PATH, CHAT_HTTP_PORT: String(port), CHAT_MODEL_PROJECTION: join(home, 'projection.json') };
+  if (memory) Object.assign(process.env, { FAIRY_DREAM_URL: 'https://memory.invalid', FAIRY_DREAM_TOKEN: 'test' });
+  const catalog = classify ? models.map(m => ({ ...m, efforts: [...m.efforts, { id: 'low', name: 'Low' }] })) : models;
   await writeFile(process.env.CHAT_MODEL_PROJECTION, JSON.stringify({
-    revision: 'synthetic', providers: { [provider]: {} }, catalog: { defaultModel: models[0].id, models },
+    revision: 'synthetic', providers: { [provider]: {} }, catalog: { defaultModel: models[0].id, models: catalog },
   }));
   const { startChat } = await import('../dist/host/main.mjs');
   const requests = [], events = [];
@@ -43,7 +52,7 @@ async function host(t, respond) {
       async *stream(request) {
         if (request.purpose === 'agent-loop') {
           requests.push(request);
-          const calls = await respond(request, requests.length);
+          const calls = await answer(request, requests.length);
           if (typeof calls === 'string') {
             yield { type: 'text-delta', text: calls };
             yield { type: 'finish', reason: { kind: 'stop' } };
@@ -56,6 +65,12 @@ async function host(t, respond) {
             yield { type: 'finish', reason: { kind: 'tool-calls' } };
             return;
           }
+        }
+        if (classify && (!request.purpose || request.purpose === 'chat-answer-filing')) {
+          const result = await classify(request);
+          yield { type: 'text-delta', text: JSON.stringify(result) };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+          return;
         }
         assert.notEqual(request.purpose, 'compaction');
         const summary = JSON.stringify({ summary: 'Verified report summary.' });
@@ -86,6 +101,167 @@ async function host(t, respond) {
   const idle = () => t.waitFor(async () => assert.equal((await snapshot()).canStop, false));
   return { id, requests, events, api, post, snapshot, idle, restart };
 }
+
+test('a memory-only hint is invisible; filing appends to the final answer prefix and refreshes memory before the next send', async t => {
+  const finishAnswer = Promise.withResolvers(), finishFiling = Promise.withResolvers();
+  const decisions = [], contexts = [], ingested = [];
+  const { id, api, post, requests, snapshot, idle, events, restart } = await host(t, {
+    async answer(_, n) {
+      if (n === 1) return [['calculate', { expression: '1 + 1' }]];
+      if (n === 2) await finishAnswer.promise;
+      return n === 2 ? 'Use a polarizer.' : 'Follow up';
+    },
+    async classify(req) {
+      decisions.push(req);
+      if (!req.purpose) return { title: 'Reflections', group: { name: 'Travel' } };
+      await finishFiling.promise;
+      return { name: 'Photography' };
+    },
+    memory(operation, data) {
+      if (operation === 'ingest') ingested.push(data);
+      if (operation !== 'context') return { ok: true };
+      contexts.push(data);
+      return { dreams: [{ id: 'chat:unit:' + data.scope, version: 1, text: 'memory for ' + data.scope }] };
+    },
+  });
+  const travel = await api('collections', { kind: 'project', name: 'Travel', description: 'Destinations' });
+  const photo = await api('collections', { kind: 'group', name: 'Photography', description: 'Lenses' });
+  await post('messages', { text: 'How do I remove window reflections?', ...selection });
+  await t.waitFor(() => assert.equal(requests.length, 2));
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].reasoningEffort, 'low');
+  assert.equal((await snapshot()).title, 'Reflections');
+  assert.equal((await snapshot()).collectionId, null);
+  assert.equal((await api('threads'))[0].collectionId, null);
+  assert.deepEqual(await api('threads?collection=' + travel.id), []);
+  assert.ok(JSON.stringify(requests[0].messages).includes('memory for ' + travel.id));
+  assert.ok(!JSON.stringify(requests[0].messages).includes('memory for ' + photo.id));
+  finishAnswer.resolve();
+  await idle();
+  await t.waitFor(() => assert.equal(decisions.length, 2));
+  assert.equal((await snapshot()).collectionId, null);
+  assert.equal(ingested.length, 0);
+  const final = decisions[1], prefix = requests[1];
+  assert.equal(final.purpose, 'chat-answer-filing');
+  for (const key of ['provider', 'model', 'reasoningEffort', 'sessionId', 'tools', 'system']) assert.deepEqual(final[key], prefix[key]);
+  assert.deepEqual(final.messages.slice(0, -2), prefix.messages);
+  assert.equal(final.messages.at(-2).role, 'assistant');
+  assert.equal(final.messages.at(-2).content[0].text, 'Use a polarizer.');
+  const prompt = final.messages.at(-1);
+  assert.equal(prompt.role, 'user');
+  assert.deepEqual(JSON.parse(prompt.content[0].text.split('\n').at(-1)), { groups:
+    [travel, photo].map(({ name, description }) => ({ name, description })) });
+  await post('messages', { text: 'Which size?', ...selection });
+  finishFiling.resolve();
+  await idle();
+  assert.equal((await snapshot()).collectionId, photo.id);
+  assert.equal((await api('threads'))[0].collectionId, photo.id);
+  assert.equal(requests.length, 3);
+  assert.equal(decisions.length, 2);
+  const followup = JSON.stringify(requests.at(-1).messages);
+  assert.ok(followup.includes('memory for ' + travel.id));
+  assert.ok(followup.includes('memory for ' + photo.id));
+  assert.ok(!followup.includes(prompt.content[0].text.slice(0, 24)));
+  assert.deepEqual(contexts.map(x => x.scope), [travel.id, photo.id, photo.id]);
+  assert.equal(contexts[1].query, contexts[0].query);
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.kind === 'user').length, 2);
+  await t.waitFor(() => assert.equal(ingested.length, 2));
+  assert.ok(ingested.every(e => e.scope === photo.id));
+  await restart();
+  assert.equal((await snapshot()).collectionId, photo.id);
+  assert.equal(decisions.length, 2);
+});
+
+test('only a completed answer can create a group, and manual unfiling wins while classification is running', async t => {
+  const decisions = [], finish = Promise.withResolvers();
+  const { id, api, post, snapshot, idle } = await host(t, {
+    answer: () => 'Here is the schedule.',
+    async classify(req) {
+      if (!req.purpose) return { title: 'Schedule' };
+      decisions.push(req);
+      await finish.promise;
+      return { name: 'Travel', description: 'Trips' };
+    },
+  });
+  await post('messages', { text: 'Plan a trip', ...selection });
+  await idle();
+  await t.waitFor(() => assert.equal(decisions.length, 1));
+  assert.deepEqual(await api('collections'), []);
+  await api('threads/' + id + '/collection', { collectionId: null }, 'PUT');
+  finish.resolve();
+  await post('messages', { text: 'Next', ...selection });
+  await idle();
+  assert.deepEqual(await api('collections'), []);
+  assert.equal((await snapshot()).collectionId, null);
+  assert.equal(decisions.length, 1);
+});
+
+test('stopped answers never file; the first completed answer can still create a new group', async t => {
+  const finals = [];
+  const { api, post, requests, snapshot, idle } = await host(t, {
+    async answer({ signal }, n) { if (n === 1) await once(signal, 'abort'); return 'Done'; },
+    async classify(req) {
+      if (!req.purpose) return { title: 'Draft', group: { name: 'Premature', description: 'Never create this' } };
+      finals.push(req);
+      return { name: 'Travel', description: 'Trips' };
+    },
+  });
+  await post('messages', { text: 'Plan a trip', ...selection });
+  await t.waitFor(() => assert.equal(requests.length, 1));
+  await post('stop');
+  await idle();
+  assert.equal(finals.length, 0);
+  assert.deepEqual(await api('collections'), []);
+  await post('messages', { text: 'Try this route', ...selection });
+  await idle();
+  await t.waitFor(async () => assert.ok((await snapshot()).collectionId));
+  const groups = await api('collections');
+  assert.deepEqual(groups.map(g => g.name), ['Travel']);
+  assert.equal((await snapshot()).collectionId, groups[0].id);
+  assert.equal(finals.length, 1);
+});
+
+test('a stale group name still refers to its original owner after the answer', async t => {
+  const gate = Promise.withResolvers();
+  let started = false;
+  const { api, post, snapshot, idle } = await host(t, {
+    answer: () => 'Plan for the garden.',
+    async classify(req) {
+      if (!req.purpose) return { title: 'Planning' };
+      started = true;
+      await gate.promise;
+      return { name: 'Garden' };
+    },
+  });
+  const original = await api('collections', { kind: 'group', name: 'Garden' });
+  await post('messages', { text: 'Plan plantings', ...selection });
+  await idle();
+  await t.waitFor(() => assert.ok(started));
+  await api('collections/' + original.id, { name: 'Orchard', description: '' }, 'PATCH');
+  await api('collections', { kind: 'project', name: 'Garden' });
+  gate.resolve();
+  await t.waitFor(async () => assert.equal((await snapshot()).collectionId, original.id));
+});
+
+test('invalid final filing cannot promote the preview or file a subsequent answer', async t => {
+  let filings = 0;
+  const { api, post, snapshot, idle } = await host(t, {
+    answer: () => 'On the weekend.',
+    classify(req) {
+      if (!req.purpose) return { title: 'Schedule', group: { name: 'Travel' } };
+      filings++;
+      return { name: 'Missing', id: 'forged' };
+    },
+  });
+  await api('collections', { kind: 'group', name: 'Travel' });
+  for (const text of ['Plan a trip', 'Which dates?']) {
+    await post('messages', { text, ...selection });
+    await idle();
+    assert.equal((await snapshot()).collectionId, null);
+  }
+  assert.equal(filings, 1);
+  assert.equal((await api('collections')).length, 1);
+});
 
 test('a scheduled turn in a resumed chat keeps the chosen model but cannot ask questions or manage tasks', async t => {
   const attempts = [

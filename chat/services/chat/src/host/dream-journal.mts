@@ -265,10 +265,10 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
       const digest = createHash('sha256').update(assistant).digest('hex');
       attach.run(text, digest, threadId, branchId, messageId, at);
     },
-    recent(current: Thread, query?: string) {
+    recent(current: Thread, query?: string, scope = chatScope(current)) {
       const active: [string, string, number][] = [];
       for (const thread of store.threads) {
-        if (thread.id === current.id || thread.archived || chatScope(thread) !== chatScope(current)) continue;
+        if (thread.id === current.id || thread.archived || thread.membership?.source === 'pending' || chatScope(thread) !== scope) continue;
         // An edit inherits only the prefix preceding its branch point, not the abandoned suffix.
         let branch = store.defaultBranch(thread);
         let through = Number.MAX_SAFE_INTEGER;

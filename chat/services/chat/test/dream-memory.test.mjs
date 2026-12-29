@@ -23,7 +23,7 @@ function fixture(t) {
   return { store, create, path: join(home, 'journal.sqlite') };
 }
 
-test('pending first sends wait for one decision; manual filing never waits and timeout seals unfiled', async t => {
+test('pending sends wait for one memory hint without filing; manual filing never waits and timeout leaves final filing open', async t => {
   const { store } = fixture(t);
   const group = store.createCollection('group', 'Trips', '');
   const pending = id => store.save({ id, title: null, branches: [{ id: 'root', sessionId: 'session-' + id }], firstMessage: 'Discuss travel',
@@ -33,12 +33,15 @@ test('pending first sends wait for one decision; manual filing never waits and t
   const decisions = [];
   const gate = firstTurnOrganizer(store, () => job.promise, id => decisions.push(id));
   pending('auto');
-  const admitted = gate('auto').then(() => chatScope(store.get('auto')));
+  const admitted = gate('auto');
   const other = gate('auto');
   assert.deepEqual(decisions, []);
   job.resolve(proposal);
   assert.equal(await admitted, group.id);
-  await other;
+  assert.equal(await other, group.id);
+  assert.equal(chatScope(store.get('auto')), 'unfiled');
+  assert.equal(store.get('auto').title, proposal.title);
+  assert.equal(store.get('auto').membership.source, 'pending');
   assert.deepEqual(decisions, ['auto']);
   const late = Promise.withResolvers();
   const deadline = firstTurnOrganizer(store, () => late.promise, id => decisions.push(id), 5);
@@ -55,7 +58,9 @@ test('pending first sends wait for one decision; manual filing never waits and t
   assert.equal(chatScope(store.get('manual')), group.id);
   pending('failed');
   await firstTurnOrganizer(store, async () => { throw Error(); }, () => {})('failed');
-  assert.deepEqual(store.get('failed').membership, { source: 'auto', collectionId: null });
+  assert.deepEqual(store.get('failed').membership, { source: 'pending', collectionId: null });
+  store.file('failed', proposal.group);
+  assert.equal(chatScope(store.get('failed')), group.id);
 });
 
 test('grouping and title-only streams carry the original Fairy session, not the thread or the visited branch', async t => {
@@ -471,6 +476,29 @@ test('recent packing prices the serialized text and keeps only whole newest mess
   assert.equal(measure('1234'.repeat(200)).size, 10);
   // A fourth escaped record would exceed the hard limit; another chat can still fit.
   assert.deepEqual(measure('"'.repeat(60) + '龘'.repeat(90) + '汉'.repeat(650), '答'.repeat(320)), { size: 3, older: '补充一条' });
+});
+
+test('recent memory can read a preview scope without exposing the pending question to other chats', t => {
+  const { store, create } = fixture(t);
+  const preview = store.createCollection('group', 'Music', 'Audio');
+  const final = store.createCollection('group', 'Physics', 'Waves');
+  create('music', preview.id); create('physics', final.id); create('inbox');
+  store.save({ id: 'first', title: 'Sound', branches: [{ id: 'first-main' }],
+    membership: { source: 'pending', collectionId: null } });
+  const journal = dreamJournal(':memory:', store, undefined, () => 20);
+  t.after(() => journal.close());
+  journal.user(event('music', 1, 'Listening notes'));
+  journal.user(event('physics', 2, 'Oscillations'));
+  journal.user(event('first', 3, 'Frequency response'));
+  const early = journal.recent(store.get('first'), undefined, preview.id);
+  assert.match(early, /Listening notes/);
+  assert.doesNotMatch(early, /Oscillations/);
+  assert.equal(journal.recent(store.get('inbox')), '');
+  assert.equal(journal.recent(store.get('music')), '');
+  store.file('first', { id: final.id });
+  assert.match(journal.recent(store.get('first')), /Oscillations/);
+  assert.match(journal.recent(store.get('physics')), /Frequency response/);
+  assert.equal(journal.recent(store.get('music')), '');
 });
 
 test('focus runs before packing, and old credentials cannot leak via recent requests or summaries', async t => {

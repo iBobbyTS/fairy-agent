@@ -15,7 +15,7 @@ import { Readable } from 'node:stream';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { createUserMessage, type LlmAttemptId, type ContentBlock, type UserMessage } from '../../../../packages/runtime/llm.mjs';
-import { buildForkSeed, SessionId, SessionLogOffset } from '../../../../packages/runtime/session.mjs';
+import { buildForkSeed, SessionId, SessionLogOffset, type SessionEvent } from '../../../../packages/runtime/session.mjs';
 import { defineTool, type ToolDefinition, AgentToolRegistry } from '../../../../packages/runtime/tools.mjs';
 import { convertTimeTool } from './convert-time.mjs';
 import { calculateTool } from './calculate.mjs';
@@ -23,7 +23,7 @@ import { previewTool } from './preview.mjs';
 import { createInteractiveGuide } from './interactive-guide.mjs';
 import { loadPersonalization, personalizationPrompt, type Personalization } from './personalization.mjs';
 import { historySourceId } from './history-sources.mjs';
-import { dreamClient, dreamTurn, memoryAdmin, registerMemoryPrompt, updateMemory, visibleDreams, type DreamClient } from './dream-client.mjs';
+import { appendFilingMemory, dreamClient, dreamTurn, memoryAdmin, registerMemoryPrompt, updateMemory, visibleDreams, type DreamClient } from './dream-client.mjs';
 import { dreamJournal } from './dream-journal.mjs';
 import { answerSummaries } from './answer-summary.mjs';
 import { captureTurn, memoryChange, memoryQuery, memoryGuide, memoryText, preferenceRequest, topicRequest } from './memory-turn.mjs';
@@ -35,7 +35,7 @@ import { createNativeExecution, NATIVE_TOOL } from './native-execution.mjs';
 import { branchPoints, buildTranscript, callsTools, textOf, lastAnswerEndAt, project, CONTINUE_SOURCE, STEER_SOURCE,
   PREFERENCES_TOOL, UPDATE_MEMORY_TOOL, QUESTION_TOOL } from './projection.mjs';
 import { transcriptPage, type TranscriptCursor } from './transcript.mjs';
-import { classifyFirstMessage, firstTurnOrganizer } from './classification.mjs';
+import { answerFiling, classifyFirstMessage, firstTurnOrganizer } from './classification.mjs';
 import { loadModelSettings, modelQueueRetries } from './model-settings.mjs';
 import { createModelProviders } from './model-providers.mjs';
 import { readModelProjection } from './model-projection.mjs';
@@ -95,7 +95,8 @@ interface BranchState {
     remaining: number; references: ChatReference[]; found: Map<string, ChatReference>;
     request: ReturnType<typeof historyRequest>; attached: Set<string>;
   };
-  memoryContext?: { threadId: string; query?: string };
+  memoryContext?: { threadId: string; query?: string; previewId?: string };
+  previewMemory?: { scope: string; before: number };
   memoryWrite?: { branchId: string; messageId: string; remaining: number; preferences?: PreferenceGrant };
   personalization?: Personalization;
   history?: ReturnType<typeof buildTranscript> & { cursor: number; busy: boolean };
@@ -767,8 +768,21 @@ export function configureChat(ctx: FairyRuntime) {
   const summaries = answerSummaries(ctx, journal, memory, chatSearch.recordSummary);
   ctx.effect(() => () => chatSearch.close());
   const states = new Map<SessionId, BranchState>();
+  const filing = answerFiling(ctx, store);
+  const filingJobs = new Map<string, Promise<void>>();
+  const closing = new AbortController();
+  ctx.effect(() => () => closing.abort());
+  modelSettings.onChange(filing.invalidate);
+  function memoryScope(thread: Thread, state: BranchState) {
+    const hint = state.memoryContext?.previewId;
+    return thread.membership?.source === 'pending' && hint && store.collections.some(c => c.id === hint)
+      ? hint : chatScope(thread);
+  }
   function invalidateDreams() {
-    for (const state of states.values()) state.dream?.invalidate();
+    for (const state of states.values()) {
+      state.previewMemory = undefined;
+      state.dream?.invalidate();
+    }
   }
   const connectorRun = (id: string) => states.get(SessionId(id))?.connectorRun;
   const { FAIRY_CONNECTOR_URL: connectorUrl, FAIRY_CHAT_CONNECTOR_TOKEN: connectorToken } = process.env;
@@ -795,7 +809,7 @@ export function configureChat(ctx: FairyRuntime) {
       state.recent = undefined;
     }
     if (state.dream && state.memoryContext) {
-      await state.dream.refresh(chatScope(getThread(state.memoryContext.threadId)), signal, messages);
+      await state.dream.refresh(memoryScope(getThread(state.memoryContext.threadId), state), signal, messages);
     }
     for (const message of messages) {
       for (const ref of frozenReferences(message.content)) {
@@ -952,16 +966,20 @@ export function configureChat(ctx: FairyRuntime) {
       const state = states.get(agent.id);
       const thread = state?.memoryContext && store.get(state.memoryContext.threadId);
       if (!state || !thread) return '';
-      const scope = chatScope(thread);
+      const scope = memoryScope(thread, state);
       if (state.recent?.scope !== scope) {
-        try { state.recent = { scope, text: journal.recent(thread, state.memoryContext?.query) }; } catch { return ''; }
+        try { state.recent = { scope, text: journal.recent(thread, state.memoryContext?.query, scope) }; } catch { return ''; }
       }
       return state.recent.text;
     }, memory ? () => {
-      const dream = states.get(agent.id)?.dream;
+      const state = states.get(agent.id);
       const thread = threadForSession(agent.id);
-      return thread && dream?.current(chatScope(thread));
-    } : undefined);
+      return thread && state?.dream?.current(memoryScope(thread, state));
+    } : undefined, () => {
+      const prior = states.get(agent.id)?.previewMemory;
+      if (!prior || threadForSession(agent.id)?.membership?.source !== 'auto') return;
+      if (prior.scope === 'unfiled' || store.collections.some(c => c.id === prior.scope)) return prior.before;
+    });
     providers.setup(agentCtx, allowedTools.filter(name => !interactiveNames.includes(name)));
     agentCtx.tools.include(interactive);
     for (const name of allowedTools) {
@@ -1249,6 +1267,33 @@ export function configureChat(ctx: FairyRuntime) {
     }
   });
 
+  // Finish outside the user turn. The answer is already durable and visible; only the next
+  // submission for this thread needs to wait for its memory destination.
+  async function fileAnswer(state: BranchState, threadId: string, preview: string, query: string | undefined,
+    dream: BranchState['dream'], finish: () => void) {
+    const { id, session } = state.agent;
+    try {
+      const filed = await filing.file(threadId, id);
+      if (!filed || closing.signal.aborted) return;
+      notify(state);
+      const scope = chatScope(filed);
+      if (scope === preview) return;
+      await dream?.refresh(scope, closing.signal);
+      if (closing.signal.aborted || store.get(threadId)?.membership !== filed.membership) return;
+      const recent = journal.recent(filed, query);
+      state.previewMemory = { scope: preview, before: session.seq };
+      appendFilingMemory(session, scope, dream?.current(scope)?.items ?? [], recent);
+      await ctx.sessions.flush(session);
+    } finally {
+      try {
+        if (!closing.signal.aborted && store.get(threadId)) finish();
+      } finally {
+        summaries.end(id);
+        filingJobs.delete(threadId);
+      }
+    }
+  }
+
   function fileIds(value: unknown): string[] {
     if (value === undefined) return [];
     if (!Array.isArray(value) || new Set(value).size !== value.length ||
@@ -1409,15 +1454,21 @@ export function configureChat(ctx: FairyRuntime) {
     notify(state);
     void (async () => {
       let holdQueued = false;
+      let deferredEnd: SessionEvent<'turn/end'> | undefined;
+      let backgroundFiling = false;
       try {
-        if (!delegationId) await organize(threadId);
+        const previousFiling = filingJobs.get(threadId);
+        if (previousFiling) await previousFiling;
+        const previewId = delegationId ? undefined : await organize(threadId);
         if (controller.signal.aborted) return;
         for (const id of ids) if (files.available(id)) {
           files.info(id);
           resourceCatalog.recordOrigin(id, currentProject(getThread(threadId))?.id ?? null);
         }
         // Begin the bounded remote read in parallel. Local recent requests never depend on ingestion or extraction.
-        const scope = chatScope(getThread(threadId));
+        state.memoryContext = !delegationId ? { threadId, previewId,
+          query: scheduled || continuation ? undefined : memoryQuery(textOf(message)) } : undefined;
+        const scope = memoryScope(getThread(threadId), state);
         if (!delegationId && memory) state.dream = dreamTurn(memory, scheduled ? undefined : message);
         const dreams = state.dream?.refresh(scope, controller.signal);
         const refs = frozenReferences(message.content);
@@ -1439,8 +1490,6 @@ export function configureChat(ctx: FairyRuntime) {
         state.chatSearch = { remaining: 12, references: refs, found: new Map(),
           request: !delegationId && !continuation ? historyRequest(textOf(message)) : 'none',
           attached: new Set(frozenReferences(message.content).map(ref => ref.id)) };
-        state.memoryContext = !delegationId ? { threadId,
-          query: scheduled || continuation ? undefined : memoryQuery(textOf(message)) } : undefined;
         state.memoryWrite = memory && capture ? { branchId, messageId: message.id, remaining: 4, preferences: preferenceGrant(message) } : undefined;
         const requested = selection ?? queued?.model ?? state.agent.model.current();
         const admitted = await modelChoice({}, requested);
@@ -1475,12 +1524,27 @@ export function configureChat(ctx: FairyRuntime) {
         if (controller.signal.aborted) return;
         turnTools.set(state.agent, state);
         interactive.set(state.agent, scheduled ? [] : interactiveNames);
-        if (!delegationId) state.captureMemory = captureTurn(journal, threadId, branchId, message.id, scheduled,
+        const pending = !delegationId && !scheduled && getThread(threadId).membership?.source === 'pending';
+        if (pending) filing.begin(state.agent.id);
+        const journalEvent = delegationId ? undefined : captureTurn(journal, threadId, branchId, message.id, scheduled,
           summaries.begin(state.agent.id, state.agent.session));
+        if (journalEvent) {
+          state.captureMemory = event => {
+            if (pending && event.type === 'turn/end' && event.data.reason.kind === 'completed') deferredEnd = event;
+            else journalEvent(event);
+          };
+        }
         state.agent.followup(projected);
         for (const id of ids) queueChatFile(files.info(id));
         await state.agent.whenIdle();
         await ctx.sessions.flush(state.agent.session);
+        const end = deferredEnd;
+        if (end && journalEvent && !controller.signal.aborted) {
+          backgroundFiling = true;
+          const job = fileAnswer(state, threadId, scope, state.memoryContext?.query, state.dream, () => journalEvent(end))
+            .catch(() => console.warn('[agent-chat] Could not complete first-answer filing.'));
+          filingJobs.set(threadId, job);
+        }
       } catch (error) {
         // Keep unsent messages when there is temporarily no available Chat model.
         holdQueued = Boolean(queued && error instanceof HttpError && error.status === 503);
@@ -1501,7 +1565,10 @@ export function configureChat(ctx: FairyRuntime) {
         state.dream = undefined;
         state.recent = undefined;
         state.captureMemory = undefined;
-        summaries.end(state.agent.id);
+        if (!backgroundFiling) {
+          filing.end(state.agent.id);
+          summaries.end(state.agent.id);
+        }
         state.memoryContext = undefined;
         state.memoryWrite = undefined;
         state.task = undefined;
@@ -2084,7 +2151,8 @@ export function configureChat(ctx: FairyRuntime) {
         async snapshot(paged) {
           const view = await snapshot(state, paged);
           const rows = view.rows.map(presentRow);
-          return { ...view, rows, title: threadTitle(getThread(threadId)) };
+          const latest = getThread(threadId);
+          return { ...view, rows, title: threadTitle(latest), collectionId: latest.membership?.collectionId ?? null };
         },
         async history(cursor) {
           getThread(threadId);
@@ -2159,7 +2227,6 @@ export function configureChat(ctx: FairyRuntime) {
           const updated = latest.firstMessage === null ? (text
             ? { ...latest, firstMessage: text }
             : { ...latest, firstMessage: undefined,
-              membership: latest.membership?.source === 'pending' ? { source: 'auto' as const, collectionId: null } : latest.membership,
               title: latest.title ?? [...(ids.length ? files.info(ids[0]).name
               : artifacts.find(item => item.kind === 'document')?.title ?? 'Artifact')].slice(0, 30).join('') }) : latest;
           if (updated !== latest) store.save(updated);

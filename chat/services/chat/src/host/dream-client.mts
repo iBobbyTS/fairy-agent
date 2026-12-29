@@ -126,7 +126,7 @@ export function dreamSnapshot(session: Session, scope: string, dreams: Dream[], 
 // An active list alone does not withdraw old text. Replace only runtime-owned runtime nodes,
 // including their section metadata; never match a marker inside user or assistant prose.
 // The subsequent admission rebuilds any delta that lost its base, even on a retry.
-function retireMemory(session: Session, visible: Dream[], recent: string) {
+function retireMemory(session: Session, visible: Dream[], recent: string, preserveBefore = 0) {
   const active = JSON.stringify(visible.map(({ id, version }) => ({ id, version })));
   function retained(text: string) {
     if (!visible.length || !text.startsWith(prefix)) return false;
@@ -138,7 +138,7 @@ function retireMemory(session: Session, visible: Dream[], recent: string) {
     } catch { return false; }
   }
   for (const { seq, source } of memorySurface(session)) {
-    if (source.kind !== 'runtime-context') continue;
+    if (seq < preserveBefore || source.kind !== 'runtime-context') continue;
     const sections = 'sections' in source ? source.sections : undefined;
     const keep = sections?.filter(({ name, text }) => name === dreamSection ? retained(text) :
       name !== recentSection || text === recent) ?? [];
@@ -152,8 +152,22 @@ function retireMemory(session: Session, visible: Dream[], recent: string) {
   }
 }
 
+// A change from a first-turn memory hint to the actual destination is additive. Do not
+// rewrite the answer prefix or enqueue a user turn. The next admission still checks the live view.
+export function appendFilingMemory(session: Session, scope: string, items: Dream[], recent: string) {
+  const sections = [];
+  if (recent) sections.push({ name: recentSection, text: recent });
+  const dreams = dreamSnapshot(session, scope, items, recent);
+  if (dreams) sections.push({ name: dreamSection, text: dreams });
+  const body = sections.map(section => section.text).join('\n\n').replace(/<\/system-reminder\s*>/gi, tag => `<\\${tag.slice(1)}`);
+  session.append('user/message', createUserMessage({
+    source: { kind: 'runtime-context', form: 'snapshot', sections },
+    content: [{ type: 'text', text: `<system-reminder>\nUse this Chat memory in place of the earlier selection.\n${body || 'No matching memory.'}\n</system-reminder>` }],
+  }), { surfaceOp: { op: 'append' } });
+}
+
 export function registerMemoryPrompt(ctx: FairyRuntime, session: Session, recent: () => string,
-  current?: () => { scope: string; items: Dream[] } | undefined) {
+  current?: () => { scope: string; items: Dream[] } | undefined, preserveBefore?: () => number | undefined) {
   const prompt = ctx.systemPrompt;
   // Fairy refreshes required context after step/start and again on each retry.
   // A dry assembly or a rejected pre-step must not change the session.
@@ -168,7 +182,7 @@ export function registerMemoryPrompt(ctx: FairyRuntime, session: Session, recent
     const text = recent();
     if (admitting) {
       const dream = current?.();
-      retireMemory(session, dream ? visibleDreams(dream.scope, dream.items) : [], text);
+      retireMemory(session, dream ? visibleDreams(dream.scope, dream.items) : [], text, preserveBefore?.());
     }
     return text;
   } });

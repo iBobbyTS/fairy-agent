@@ -39,7 +39,7 @@ export type SnapshotRow = Projected['rows'][number] extends infer Row
     : Row extends { fileIds?: string[] } ? Omit<Row, 'fileIds'> & { files?: ChatFile[] } : Row
   : never;
 type Pending = { id: string; text: string; files: ChatFile[]; artifacts?: ArtifactCard[] };
-type Snapshot = Omit<Projected, 'rows'> & { rows: SnapshotRow[]; title: string; model: string; reasoningEffort: string | null;
+type Snapshot = Omit<Projected, 'rows'> & { rows: SnapshotRow[]; title: string; collectionId: string | null; model: string; reasoningEffort: string | null;
   before: number | null; reasoning: boolean; queued: Pending[]; steering: Pending[]; canSteer: boolean };
 
 interface ChatBranch {
