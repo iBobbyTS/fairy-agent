@@ -17,8 +17,6 @@ def source_id(root, component):
     if component in ("chat", "web-frontend"):
         paths.extend(["packages/ui/*.css", "packages/ui/*.ts", "packages/ui/*.svelte",
                       "packages/contracts/chat.ts"])
-    elif component == "memory":
-        paths.append("packages/ui/colors.css")
     listing = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others",
                                        "--exclude-standard", "--", *paths], cwd=root)
     digest = hashlib.sha256()

@@ -1,5 +1,6 @@
 import { peerClient } from './interop.mjs';
 import { deadline } from './deadlines.mjs';
+import { dreamQueue } from './store.mjs';
 
 // Unlike the other peers, Dream must never inherit an interop credential.
 export function createDreamClient(env = process.env) {
@@ -26,23 +27,53 @@ export async function dreamContext(client, scope, signal, userText) {
     if (!Array.isArray(dreams)) return [];
     return spaces(scope).flatMap(id => {
       const item = dreams.find(value => value?.id === id);
-      return Number.isSafeInteger(item?.version) && item.version > 0 && typeof item.text === 'string' && item.text.trim()
+      return Number.isSafeInteger(item?.version) && item.version > 0 && typeof item.text === 'string' && item.text.trim() && !client.hasCredential?.(item.text)
         ? [{ id, version: item.version, text: item.text }] : [];
     });
   } catch { return []; }
 }
 
-export async function searchDreams(client, scope, args, signal) {
-  const query = typeof args?.query === 'string' ? args.query.trim() : '';
-  if (!query || query.length > 300) return { items: [], error: 'Use a query of 1 to 300 characters.' };
-  if (secret.test(query) || client?.hasCredential?.(query)) return { items: [], error: 'Do not include credentials in a search.' };
-  try {
-    const { items } = await client('search', { scope, query }, signal);
-    const allowed = spaces(scope);
-    if (Array.isArray(items)) return { items: items.filter(item => allowed.includes(item?.space))
-      .map(({ id, key, space, text, sources }) => ({ id, key, space, text, sources })) };
-  } catch { signal?.throwIfAborted(); }
-  return { items: [], unavailable: true };
+// One capability per fresh interactive message. A model-supplied revision alone is never proof of a read.
+export function createMemoryPreferences(client, accessed) {
+  let revision;
+  let busy = false;
+  let submitted = false;
+  const validRevision = value => Number.isSafeInteger(value) && value >= 0;
+  const validText = value => typeof value === 'string' && value.isWellFormed() && !value.includes('\0') &&
+    Array.from(value).length <= 1200 && !secret.test(value) && !client.hasCredential?.(value);
+  return async (args, decision, signal) => {
+    const { action, content } = args ?? {};
+    const save = action === 'save';
+    if (!['read', 'save', 'clear'].includes(decision?.access) || (save && decision.access === 'read')) {
+      return { error: 'The current user message does not authorize this operation.' };
+    }
+    const allowed = save ? ['action', 'content', 'revision'] : ['action'];
+    if ((!save && action !== 'read') || Object.keys(args).some(key => !allowed.includes(key))) {
+      return { error: 'Invalid preference arguments.' };
+    }
+    if (busy || submitted) return { error: 'Wait for the read to finish. Only one submission is allowed per request.' };
+    if (save) {
+      if (!validRevision(revision) || args.revision !== revision) return { error: 'Read the current preferences first and use that revision.' };
+      if (!validText(content)) return { error: 'Supply complete plain text up to 1200 Unicode code points without credentials.' };
+      if ((decision.access === 'clear') !== (content.trim() === '')) return { error: 'Clearing all rules requires a separate explicit request.' };
+      submitted = true;
+    }
+    busy = true;
+    revision = undefined;
+    accessed(decision, content);
+    try {
+      const result = await client('preferences', save ? { content: content.trim(), revision: args.revision } : {}, signal);
+      if (validText(result?.content) && validRevision(result.revision) && (!save || result.content === content.trim())) {
+        accessed(decision, result.content);
+        if (!save) revision = result.revision;
+        return { content: result.content, revision: result.revision };
+      }
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error?.status === 409) return { conflict: true, error: 'Preferences changed. Nothing saved; ask the user before retrying.' };
+    } finally { busy = false; }
+    return { unavailable: true, error: 'Could not verify the preferences. Do not claim a change was saved.' };
+  };
 }
 
 export const dreamSection = 'fairy-ambient-dreams';
@@ -83,18 +114,26 @@ export function retireDreams(session, current) {
 // Only the task and its settled answer are candidates. Drop pasted secrets, code and internal blocks
 // before persisting a retry, not just before transmission. A malformed/unclosed block loses its tail.
 const secret = /(?:bearer\s+|(?:authorization|cookie|password|passwd|passphrase|credential|secret|token|(?:api|access|private)[-_ ]?key|密码|口令|令牌|密钥|私钥|验证码|凭证)[\s"']*(?:[:=：]|\bis\b|是|为)|https?:\/\/[^\s/]+@|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|eyJ)[\w.-]{8,})/i;
-const code = /^\s*(?:(?:export\s+)?(?:const|let|var|function|def|class|import|package|interface|struct|return)\s+|from\s+\S+\s+import|#(?:!|include)|diff --git|@@|\$ |(?:if|while|for)\s*\(|[{}]|[\w.]+\s*:?=\s*[^=])|\w\(|=>/;
+const command = /^\s*(?:git|npm|pnpm|yarn|curl|python3?|node)\s|^\s*(?:select|insert|update|delete)\s+\S.*\s(?:from|into|set)\s/i;
+const code = /^\s*(?:(?:export\s+)?(?:const|let|var|function|def|class|import|package|interface|struct|return)\s+|from\s+\S+\s+import|#(?:!|include)|diff --git|@@|[+\-]{3}|\$ |(?:if|while|for)\s*\(|[\w.]+\s*:?=\s*[^=])|\w\(|=>|[{}]|(?:^|\s)(?:const|let|var|function|def|class|import|export)\s+[\w*{]+/;
 function evidenceText(client, value, excluded = []) {
-  if (typeof value !== 'string' || client.hasCredential?.(value)) return '';
+  if (typeof value !== 'string' || value.includes('\0') || client?.hasCredential?.(value)) return '';
+  // Short fragments may be ordinary words. Remove exact lines, not substrings of unrelated results.
+  const short = new Set();
   for (const fragment of excluded) {
-    if (fragment && fragment.length >= 8) value = value.replaceAll(fragment, '');
+    if (!fragment) continue;
+    if (fragment.length < 8) short.add(fragment.trim());
+    else value = value.replaceAll(fragment, ' ');
   }
-  return value.replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, '')
-    .replace(/<(think|thinking|reasoning|tool_call|tool_result|system-reminder)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, '')
+  const plain = value.split(/\[Artifacts the user attached to this message\]|Chat attachment handles:|Ambient Dream evidence:/, 1)[0]
+    .replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, '')
+    .replace(/<(think|thinking|analysis|reasoning|tool(?:[-_](?:call|result))?|system-reminder|system|developer|assistant|dream|fairy[-_]dream)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, '')
     .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g, '')
     .replace(/`[^`]*(?:`|$)/g, '').split(/\r?\n/)
-    .filter(line => !secret.test(line) && !code.test(line) && !line.includes(prefix))
-    .join('\n').trim().slice(0, 12_000).toWellFormed();
+    .filter(line => !short.has(line.trim()) && !secret.test(line) && !code.test(line) && !command.test(line) && !line.includes('code:unit:'))
+    .join('\n').trim();
+  if (client?.hasCredential?.(plain)) return '';
+  return Array.from(plain).slice(0, 12_000).join('').toWellFormed();
 }
 
 export function createDreamOutbox({ client, store, now, logger }) {
@@ -106,14 +145,14 @@ export function createDreamOutbox({ client, store, now, logger }) {
   async function send() {
     for (const entry of store.dueDreams(now())) {
       if (signal.aborted) return;
-      if (!store.get('dream', entry.id)) continue; // owner deleted during an earlier delivery
+      if (!store.get(dreamQueue, entry.id)) continue; // owner deleted during an earlier delivery
       const { body, attempts } = entry;
       const accepted = await client('ingest', body, signal).then(reply => reply?.ok === true, () => false);
-      if (signal.aborted || !store.get('dream', entry.id)) continue;
-      if (accepted) store.remove('dream', entry.id);
+      if (signal.aborted || !store.get(dreamQueue, entry.id)) continue;
+      if (accepted) store.remove(dreamQueue, entry.id);
       else {
         const delay = Math.min(300_000, 1000 * 2 ** Math.min(attempts, 9));
-        store.put('dream', { ...entry, attempts: attempts + 1, status: new Date(now() + delay).toISOString() }, body.scope);
+        store.put(dreamQueue, { ...entry, attempts: attempts + 1, status: new Date(now() + delay).toISOString() }, body.scope);
       }
     }
   }
@@ -138,7 +177,7 @@ export function createDreamOutbox({ client, store, now, logger }) {
       const assistant = evidenceText(client, output, excluded);
       if (!user && !assistant) return;
       const body = { scope: run.assistantId, eventId, threadId: run.id, at: now(), user, assistant };
-      store.put('dream', { id: eventId, body, status: new Date(body.at).toISOString(), attempts: 0 }, body.scope);
+      store.put(dreamQueue, { id: eventId, body, status: new Date(body.at).toISOString(), attempts: 0 }, body.scope);
       queueMicrotask(flush); // after the surrounding transaction; delivery never holds the run open
     } catch { logger.warn('Could not queue Ambient Dream evidence.'); }
   }

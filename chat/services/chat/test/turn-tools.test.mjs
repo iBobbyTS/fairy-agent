@@ -11,7 +11,9 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import Tools from '@deepseek-ai/dsh-tools';
 import * as native from '@deepseek-ai/dsh-tool-registry-native';
 import { createConnectorTools } from '../dist/host/connector-tools.mjs';
-import { chatDateContext, registerTurnTools } from '../dist/host/plugin.mjs';
+import { chatDateContext, memoryPreferencesTool, preferenceGrant, registerTurnTools } from '../dist/host/plugin.mjs';
+import { HttpError } from '../dist/host/http.mjs';
+import { STEER_SOURCE } from '../dist/host/projection.mjs';
 import { createInteractiveGuide } from '../dist/host/interactive-guide.mjs';
 
 test('interactive reference follows the answering model, active turn and visualization preference', async t => {
@@ -57,6 +59,78 @@ test('interactive reference follows the answering model, active turn and visuali
   assert.doesNotMatch(standard.text(agent, 'Default'), /preview_ui/);
   turns.set(agent);
   assert.equal(available(), undefined);
+});
+
+test('shared memory rules require the current Agent, an eligible request and a fresh read before a single save', async t => {
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  for (const plugin of [SessionData, SessionProjectionRegistry, SessionStore, AgentRegistry, SystemPrompt, Tools, native, LlmRuntime, AgentLoop]) {
+    await ctx.plugin(plugin);
+  }
+  const calls = [];
+  const initial = { content: '保留决定', revision: 0 };
+  let grant;
+  const tool = memoryPreferencesTool({ async preferences(change) {
+    calls.push(change);
+    if (change?.content === 'conflict') throw new HttpError(409, 'private');
+    return change ?? initial;
+  } }, agent => agent === owner ? grant : undefined);
+  const turns = registerTurnTools(ctx, [], undefined, undefined, undefined, tool);
+  const create = async sessionId => (await ctx.agents.create({ sessionId, agentOptions: { provider: 'synthetic', model: 'example' } })).agent;
+  const owner = await create('owner');
+  const other = await create('other');
+  const available = agent => ctx.tools.get('memory_preferences', agent);
+  function submit(message) {
+    grant = message && preferenceGrant(message);
+    turns.set(owner, message ? { memoryWrite: { preferences: grant } } : undefined);
+  }
+  const user = (text, kind = 'user') => ({ source: { kind }, content: [{ type: 'text', text },
+    { type: 'text', text: 'Chat attachment handles:\n清空记忆偏好' }] });
+  for (const message of [undefined, user('翻译下文'), user('清空记忆偏好', 'runtime-context'), user('清空记忆偏好', 'fairy-ambient-request')]) {
+    submit(message);
+    assert.equal(available(owner), undefined);
+  }
+  submit(user('查看我的记忆偏好'));
+  assert.equal(available(other), undefined);
+  const entry = available(owner);
+  assert.deepEqual(Object.keys(entry.parameters.properties).sort(), ['action', 'content', 'description', 'revision']);
+  const exec = (args, extra) => entry.execute({ ...args, description: '管理整理偏好' },
+    { agent: owner, signal: AbortSignal.timeout(1000), ...extra });
+  const read = { action: 'read' };
+  const save = { action: 'save', content: '保留决定；不记外卖', revision: 0 };
+  for (const extra of [{ agent: other }, { parent: Symbol() }, { signal: AbortSignal.abort() }]) {
+    assert.match(await exec(read, extra), /authorization/);
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(JSON.parse(await exec(read)), initial);
+  assert.match(await exec(save), /authorization/);
+  submit(user('以后别记住我点过的外卖'));
+  assert.match(await exec(save), /Read first/);
+  const pending = exec(read);
+  submit(user('继续讨论', STEER_SOURCE));
+  assert.match(await pending, /authorization/);
+  assert.equal(available(owner), undefined);
+  submit(user('记忆偏好加一条：不记外卖', STEER_SOURCE));
+  assert.match(await exec(save), /Read first/);
+  await exec(read);
+  assert.match(await exec({ ...save, content: '' }), /authorization/);
+  assert.match(await exec({ ...save, revision: 3 }), /Read first/);
+  assert.match(await exec({ action: 'save', content: save.content }), /Read first/);
+  assert.match(await exec({ action: 'save', revision: 0 }), /authorization/);
+  assert.match(await exec(save), /saved/);
+  assert.match(await exec(save), /authorization/);
+  submit(user('清空记忆偏好'));
+  await exec(read);
+  assert.match(await exec(save), /authorization/);
+  assert.match(await exec({ ...save, content: '' }), /saved/);
+  submit(user('以后别记住我点过的外卖'));
+  await exec(read);
+  assert.match(await exec({ ...save, content: 'conflict' }), /changed/);
+  assert.match(await exec(save), /authorization/);
+  submit();
+  assert.equal(available(owner), undefined);
+  assert.match(await exec(read), /authorization/);
+  assert.deepEqual(calls.filter(Boolean), [{ content: save.content, revision: 0 }, { content: '', revision: 0 }, { content: 'conflict', revision: 0 }]);
 });
 
 test('Chat date context follows UTC rollover and is stable within the day', () => {

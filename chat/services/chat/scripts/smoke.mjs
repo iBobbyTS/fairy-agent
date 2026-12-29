@@ -177,16 +177,16 @@ if (process.env.CHAT_PROBE === '1') {
   const marker = 'MEMORY_FACT_W62L';
   const management = origin + '/api/chat/memory';
   assert.ok((await request(management)).enabled, 'Use an isolated Dream service for this probe');
-  await turn(original, `${marker} is my stable preferred name. Use update_memory to save that fact as probe.name for future chats.`);
+  await turn(original, `${marker} is my stable preferred name. Use update_memory to save that fact under the exact title probe.name for future chats.`);
   const scope = (await request(base)).find(row => row.id === thread.id)?.collectionId ?? 'unfiled';
   const params = new URLSearchParams({ space: 'chat:unit:' + scope, q: marker });
   const entries = () => request(management + '?' + params);
-  const saved = (await entries()).items.find(item => item.title.includes(marker));
+  const saved = (await entries()).items.find(item => item.title === 'probe.name' && item.content.includes(marker));
   assert.ok(saved?.sources.some(ref => ref.threadId === thread.id), 'Memory must retain its origin');
   const recalled = await turn(original, 'MEMORY_QUERY_B17V. Reply exactly "Lookup checked". Do not repeat any references or use tools.');
   assert.ok(!recalled.rows.at(-1)?.text.includes(marker));
-  const deleted = await fetch(management, { method: 'DELETE', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ space: params.get('space'), id: saved.id }) });
+  const deleted = await fetch(management, { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ space: params.get('space'), id: saved.id, action: 'forget' }) });
   assert.ok(deleted.ok);
   assert.equal((await entries()).items.length, 0);
   console.log('Model-driven Dream write, source, recall and deletion verified.');

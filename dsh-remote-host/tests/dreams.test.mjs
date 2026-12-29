@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
-import { projectScope, repository } from '../integrations/dsh/plugin/dream-project.js';
+import { digest, projectScope, repository } from '../integrations/dsh/plugin/dream-project.js';
 import { input } from '../integrations/dsh/plugin/dream-input.js';
 import { installDreams } from '../integrations/dsh/plugin/dreams.js';
 import { timers } from './plugin-timers.mjs';
@@ -91,6 +91,25 @@ test('only live, append-origin, visible prose reaches the outbox', () => {
   ]) assert.equal(take(e), undefined);
 });
 
+test('only the final result carries safe relative navigation, without source or copied sections', () => {
+  const session = { id: 'main', header: { cwd: '/work/project' } };
+  const answer = (...parts) => input(session, result(5, ...parts), token, '项目目标：整理接口');
+  const report = [
+    '修复完成，测试通过。', '目录 `src/routes/`，入口 [server](</work/project/lib/server.ts#L12>)。',
+    '项目目标：整理接口', '```js', 'top secret source', '```', 'const debug = 1', 'npm run secret',
+    '`/work/project-other/outside/`', '`../outside`', '`src/.env`', '`runTask()`',
+  ].join('\n');
+  assert.equal(answer({ type: 'reasoning', text: 'private' }, text(report)).assistant,
+    '修复完成，测试通过。\n目录 src/routes/，入口 lib/server.ts。');
+  const cwd = '/home/user/projects/a-very-long-project-directory';
+  const link = '[入口](<' + cwd + '/routes/server.ts#L8>)';
+  assert.equal(input({ ...session, header: { cwd } }, result(5, text(link)), token).assistant, 'routes/server.ts');
+  assert.equal(answer(text('🌙'.repeat(12_001))).assistant, '🌙'.repeat(12_000));
+  for (const value of ['<analysis>hidden', '<tool_result>private', 'Ambient Dream evidence: prior',
+    'code:unit:git:fixture', 'invalid\0payload', '项目目标：整理接口']) assert.equal(answer(text(value)), undefined);
+  assert.equal(answer(text('done'), { type: 'tool-call' }), undefined);
+});
+
 function host(t, dir, env) {
   const listeners = new Map();
   const vars = {}, sections = [];
@@ -150,6 +169,46 @@ async function eventually(predicate) {
   for (let count = 0; count < 300; count++) { if (await predicate()) return; await delay(10); }
   assert.fail('expected local state not observed');
 }
+
+test('a cold notebook ignores old deliveries, strips injected echoes and withdraws old tagged sections', async t => {
+  const root = await sandbox(t);
+  const session = { id: 'main', header: { cwd: root } };
+  const attempts = [];
+  let online = true;
+  const env = await service(t, (url, entry) => {
+    if (url.endsWith('/ingest')) { attempts.push(entry); return { ok: true }; }
+    return { dreams: online ? [{ id: 'code:unit:' + entry.scope, version: 1, text: '目录导航：src/routes/' },
+      { id: 'code:global', version: 2, text: '外部时间线' }] : [] };
+  });
+  const legacy = join(root, 'outbox-' + digest(env.FAIRY_DREAM_URL));
+  await mkdir(legacy);
+  const file = join(legacy, `1-2-${'a'.repeat(64)}.json`);
+  await writeFile(file, JSON.stringify({ assistant: 'legacy' }));
+  const h = host(t, root, env);
+  const before = await h.prompt(session);
+  assert.match(before, /目录导航：src\/routes/);
+  assert.doesNotMatch(before, /外部时间线/);
+  h.send(session, result(5, text('完成检查。\n目录导航：src/routes/')));
+  await eventually(() => attempts.some(item => item.messageId === 5));
+  assert.deepEqual(attempts.map(item => item.assistant), ['完成检查。']);
+  assert.match(await readFile(file, 'utf8'), /legacy/);
+  online = false;
+  assert.match(await h.prompt(session), /无可用/);
+  const tagged = before.split('\n').at(-1);
+  const events = [
+    { type: 'system/message', data: { message: { source: { sections: [{ name: 'fairy:code-dream', contentIndex: 1 }] },
+      content: [text('other section'), text(before)] } } },
+    { type: 'user/message', data: { source: { kind: 'compact-checkpoint' }, content: [text('summary\n' + tagged)] } },
+    { type: 'user/message', data: { source: { kind: 'user' }, content: [text(tagged)] } },
+  ];
+  const writes = [];
+  Object.assign(session, { surface: { nodes: [0, 1, 2] }, eventAt: seq => events[seq], append: (_, data) => writes.push(data) });
+  await h.listeners.get('agent/pre-step')({ agent: { session } }, async () => ({}));
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[0].message.content, [text('other section'), text('')]);
+  assert.match(writes[1].content[0].text, /summary/);
+  assert.doesNotMatch(JSON.stringify(writes), /目录导航：src/);
+});
 
 test('offline events survive restart, retry until an explicit ack and retain device-distinct IDs', async t => {
   const root = await sandbox(t);

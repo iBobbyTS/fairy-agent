@@ -64,7 +64,7 @@ test('withdrawn automatic facts stay out of current and fresh requests while saf
   const quote = 'Chat Dream evidence: 这是我手写的示例';
   assert.match(await send(original, quote), /海风/);
   await updateMemory({ update: async () => ({ ok: true, sources: [source] }) },
-    { space: 'chat:unit:unfiled', key: 'delivery', action: 'forget' }, journal.retract);
+    { space: 'chat:unit:unfiled', title: 'delivery', action: 'forget' }, journal.retract);
   journal.user(source);
   journal.summary(source, '过时的海风。');
   text = '笔记主题色是紫色。';
@@ -110,6 +110,9 @@ test('project constraints, recent corrections and observations have distinct rol
   assert.match(view, /具体约束优先于全局默认/);
   assert.match(view, /近期用户明确纠正优先于旧记忆/);
   assert.match(view, /跨应用可能滞后/);
+  assert.match(view, /不是聊天原文/);
+  assert.match(view, /search_chats.*结合关键词.*exact_text.*语义.*semantic.*read_chat_excerpt 核验原文/);
+  assert.doesNotMatch(view, /search_chat_history|search_memory/);
   assert.doesNotMatch(view, /highest priority first/);
   assert.doesNotMatch(await project('other', [unit, global]), /离线运行|预算改为八千/);
 });
@@ -124,6 +127,7 @@ test('the DSH loop assembles question-specific views, retains unchanged bodies a
     const { scope, query } = JSON.parse(options.body);
     lookups.push({ url, scope, query });
     if (query === 'Offline') return new Response(null, { status: 503 });
+    if (query === 'Cold start') return Response.json({ dreams: [] });
     const local = query === 'Prompt' ? { version: Number.MAX_SAFE_INTEGER, text: 'local-marker' } :
       { version: Number.MAX_SAFE_INTEGER, text: 'new-local' };
     return Response.json({ dreams: [{ id: 'code:global', version: 1, text: 'global-marker' },
@@ -194,6 +198,11 @@ test('the DSH loop assembles question-specific views, retains unchanged bodies a
   const returned = await send('Prompt');
   assert.match(returned.at(-1), /local-marker/);
   assert.doesNotMatch(JSON.stringify(requests.at(-1)), /new-local/);
+  // A successful empty response from a new notebook must retire both old bodies and active metadata.
+  const empty = await send('Cold start');
+  assert.match(empty.join(''), /follow-up-marker/);
+  assert.doesNotMatch(JSON.stringify(requests.at(-1)), /global-marker|local-marker|new-local|chat-dreams|chat:unit:one/);
+  assert.match((await send('Prompt')).at(-1), /global-marker.*local-marker/);
   recent = '';
   const cleared = await send('Offline');
   assert.doesNotMatch(cleared.join(''), /follow-up|new-local|local-marker|global-marker|chat:unit/);

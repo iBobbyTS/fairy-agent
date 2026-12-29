@@ -93,7 +93,7 @@ class LocalFeatureTests(unittest.TestCase):
             source.write_text("modelstudio_api_key_develop=not-for-output\n")
             local = state / "local.env"
             local.touch(mode=0o600)
-            settings = ("MODEL_ADMIN_TOKEN=admin\nFAIRY_INTEROP_TOKEN=interop\nMEMORY_SERVICE_TOKEN=memory\n"
+            settings = ("MODEL_ADMIN_TOKEN=admin\nFAIRY_INTEROP_TOKEN=interop\nDREAM_CODE_TOKEN=code\n"
                         "MODEL_SERVICE_TOKEN=model\nFAIRY_CHAT_CONNECTOR_TOKEN=bridge\nCONNECTOR_ENCRYPTION_KEY=key\n"
                         "CHAT_EXEC_ENABLED=1\nCHAT_ALLOW_LOCAL_UPLOADS=1\nCHAT_RESUMABLE_UPLOADS=1\n"
                         "CHAT_HISTORY_EMBEDDING_ENABLED=0\nCHAT_PROJECT_EMBEDDING_URL=https://example.test/embed\n")
@@ -110,7 +110,7 @@ class LocalFeatureTests(unittest.TestCase):
             self.assertEqual(sum(data["counts"].values()), len(REGISTRY))
             enabled = {row["id"] for row in data["features"] if row["status"] == "on"}
             self.assertEqual(enabled, {"chat.project-search", "chat.history-search",
-                                       "chat.sandbox", "chat.documents", "chat.connector"})
+                                       "chat.sandbox", "chat.documents", "chat.connector", "memory.dream"})
             self.assertEqual(local.read_text(), settings)
             self.assertEqual(generated.read_text(), "preserve")
             self.assertEqual(set(state.iterdir()), {local, state / "env"})

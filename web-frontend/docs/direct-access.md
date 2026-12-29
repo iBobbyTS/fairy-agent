@@ -6,7 +6,7 @@
 
 Portal 的 Service Worker 统一接管受控页面的 `/api/chat`（含产物、记忆和个性化）、`/api/ambient`、`/api/connectors` 和 `/api/platform/models`。页面继续使用同源 URL，不单独探测或拼接私网地址。每个标签页共用一个 NAS 会话，并发请求共用签发和续期。响应流直接转发，上传按单次请求体转成 Blob 保留长度，超大文件优先使用分片。失败不会重发写请求。切换模式影响后续请求，不迁移已打开的流。
 
-登录、页面和可执行模块、OAuth 回调、通知、端口转发和浏览器导航（含新标签、PDF iframe 和导航型下载）不走 NAS 私网代理。未暴露独立 Memory 管理端口或任意内部路径。浏览器须支持 Service Worker 并允许本地网络访问。无法启动 Service Worker 时自动模式使用云端；强制私网模式须由用户确认改用云端。
+登录、页面和可执行模块、OAuth 回调、通知、端口转发和浏览器导航（含新标签、PDF iframe 和导航型下载）不走 NAS 私网代理。记忆设置只通过 `/api/chat/memory` 管理主题，浏览器不能直接访问内部服务。浏览器须支持 Service Worker 并允许本地网络访问。无法启动 Service Worker 时自动模式使用云端；强制私网模式须由用户确认改用云端。
 
 ### 接入条件
 

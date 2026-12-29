@@ -3,7 +3,8 @@ import { HttpError, id, text } from './interop.mjs';
 import { artifactTimeout, attachmentCards, resolveAttachments } from './attachments.mjs';
 import { createAmbientSearch } from './ambient-search.mjs';
 import { normalizeSchedule, occurrences } from './schedule.mjs';
-import { createDreamOutbox, dreamContext, searchDreams } from './dream.mjs';
+import { dreamQueue } from './store.mjs';
+import { createDreamOutbox, createMemoryPreferences, dreamContext } from './dream.mjs';
 import { deadline, eventSubscription } from './deadlines.mjs';
 import { classificationContext } from './classification-context.mjs';
 
@@ -160,6 +161,8 @@ export function newRule(body, knownSources, previous, now) {
 
 export function createAmbient({ store, driver, connector, peers, dream, attachments, chatInput, now = Date.now, logger = console }) {
   const active = new Map();
+  // Not persisted: a queued message recovered at startup cannot confer preference access.
+  const interactiveMessages = new Set();
   const outgoing = new Set();
   const evidence = createDreamOutbox({ client: dream, store, now, logger });
   const children = new Map();
@@ -288,6 +291,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     const inserted = note ? { ...(resolved.length ? content : { text: value }), note } : content;
     // A message that arrives while a conversation turn runs joins that turn instead of starting another.
     const running = active.get(owner);
+    let interactive;
     const message = store.atomic(() => {
       const sent = putMessage(owner, 'user', value, {
         ...(asked ? { replyTo: asked.id } : {}), ...(cards.length ? { artifacts: cards } : {}),
@@ -297,11 +301,13 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
         // A steered message has no run of its own. Correlate it with the same final result by threadId.
         evidence?.record(running.run, value, '', { eventId: sent.id });
       } else {
+        if (dream && !origin && value) interactive = sent.id;
         putRun(runRecord(owner, 'message', { messageId: sent.id, instruction: value,
           ...(resolved.length ? { attachments: resolved } : {}), ...(origin ? { source: origin } : {}) }));
       }
       return sent;
     });
+    if (interactive) interactiveMessages.add(interactive);
     kick();
     return message;
   }
@@ -540,7 +546,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       href: record.receipt?.href ?? record.href, ...(record.receipt?.error ? { error: record.receipt.error } : {}) };
   }
 
-  async function runWork(run, control, prepared) {
+  async function runWork(run, control, prepared, interactive) {
     const artifacts = new Map();
     const phase = run.phase ?? run.kind;
     const child = phase === 'subagent';
@@ -561,6 +567,23 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
     let instruction = child ? run.assignment : run.instruction;
     let reply;
     const excluded = [];
+    let omitEvidence = run.omitPreferenceEvidence;
+    const rules = new Set();
+    const memoryPreferences = interactive && conversation && !run.source && !run.phase && dream
+      ? createMemoryPreferences(dream, (decision, content) => {
+        if (decision.mixed !== true) omitEvidence = true;
+        for (const line of content?.split(/\r?\n/) ?? []) if (line.trim()) rules.add(line.trim());
+      }) : undefined;
+    function recordAnswer(answer) {
+      if (omitEvidence) return;
+      // For mixed requests retain the other work, not echoed rules (including short inline rules).
+      let input = instruction;
+      for (const line of [...rules].sort((a, b) => b.length - a.length)) {
+        input = input.replaceAll(line, ' ');
+        answer = answer?.replaceAll(line, ' ');
+      }
+      evidence?.record(run, input, answer, { excluded });
+    }
     const post = (fields = {}) => !live || closed ? undefined : store.put('message', { ...(store.get('message', live) ?? {
       id: live, role: 'assistant', text: '', createdAt: iso(now()), runId: run.id, pending: true,
     }), ...fields }, run.assistantId);
@@ -685,7 +708,7 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       const turnRun = run.phase ? { ...run, originKind: run.kind, kind: phase, instruction, attachments: undefined } : run;
       const result = await driver.run({
         assistant: owner, run: turnRun, instruction, source, availableSources, personalization, dreams, signal: control.signal,
-        classification, context,
+        classification, context, memoryPreferences,
         spawnSubagent(task) {
           control.signal.throwIfAborted();
           if (run.phase || assignment) throw new HttpError(409, 'Only one subagent may be assigned per main turn.');
@@ -852,7 +875,6 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
             : args ?? {};
           return peers.chat('/internal/v1/chats/excerpt', resolved, signal);
         },
-        searchMemory: dream && ((args, signal) => searchDreams(dream, owner.id, args, signal)),
         searchAmbientMessages: args => messageSearch.search(args),
         delegate: child || returning ? undefined : (args, callId, signal) => delegate(run, args, callId, signal),
         delivery: key => deliveryStatus(run, key),
@@ -887,20 +909,21 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
           settle();
         }
         if (assignment) {
-          runState(run, 'queued', { phase: 'subagent', assignment, instruction });
+          runState(run, 'queued', { phase: 'subagent', assignment, instruction,
+            ...(omitEvidence || rules.size ? { omitPreferenceEvidence: true } : {}) });
           return;
         }
         runState(run, 'completed', { result, phase: undefined, assignment: undefined, childResult: undefined });
         // Conversational final text is normally private. For automation the settled run result is the answer.
         const answer = conversation || replyRequired || (reply && completionOnly(result)) ? reply : result;
-        evidence?.record(run, instruction, answer, { excluded });
+        recordAnswer(answer);
       });
     } catch (error) {
       if (!closed) {
         const reason = error instanceof HttpError || error?.expected === true ? error.message : 'The Ambient task failed. Review the rule or model configuration before retrying.';
         if (child) return returnChild(run, { error: reason });
         runState(run, 'failed', { error: reason });
-        evidence?.record(run, instruction, reply, { excluded });
+        recordAnswer(reply);
         if (conversation || (replyRequired && !reply)) {
           if (live) settle({ text: reason, error: true });
           else putMessage(run.assistantId, 'assistant', reason, { runId: run.id, error: true });
@@ -937,7 +960,8 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       if (prepared) decisions.delete(key);
       const control = new AbortController();
       const running = runState(run, 'running', { classifying: classify || undefined });
-      const job = Promise.resolve().then(() => runWork(running, control, prepared)).finally(() => {
+      const interactive = interactiveMessages.delete(run.messageId);
+      const job = Promise.resolve().then(() => runWork(running, control, prepared, interactive)).finally(() => {
         pool.delete(key);
         kick();
       });
@@ -1027,12 +1051,14 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       assertAvailable(owner);
       store.atomic(() => {
         for (const run of store.list('run', owner, 100_000)) {
+          interactiveMessages.delete(run.messageId);
           for (const entry of store.list('outbox', run.id, 1000)) {
             if (entry.status === 'queued') store.remove('outbox', entry.id);
           }
         }
         for (const kind of ['rule', 'message', 'run']) store.removeOwned(kind, owner);
-        store.removeOwned('dream', owner);
+        store.removeOwned(dreamQueue, owner);
+        store.removeOwned('dream', owner); // legacy retries still belong to this Assistant
         store.remove('assistant', owner);
       });
       armNext();

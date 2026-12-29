@@ -59,6 +59,7 @@ try {
       const module = await import('./chat.js?settings-fixture');
       return module.mountChatOrganizer(root, base);
     }` : organizerPanelContract}`);
+  await writeFile(join(assets, '__portal/memory.js'), 'throw new Error("stale asset")');
   const memoryRequests = [];
   const instructionsWrites = [];
   const preferences = {
@@ -222,15 +223,35 @@ try {
       stream = response;
       response.writeHead(200, {'content-type': 'text/event-stream'});
       response.write('data: first\n\n');
+    } else if (request.url === '/api/chat/memory/preferences') {
+      memoryRequests.push([request.method, request.url]);
+      let result = {content: '', revision: 0};
+      if (request.method === 'PUT') {
+        let body = '';
+        for await (const chunk of request) body += chunk;
+        assert.deepEqual(JSON.parse(body), {content: 'Keep decisions', revision: 0});
+        result = {content: 'Keep decisions', revision: 1};
+      } else assert.equal(request.method, 'GET');
+      response.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(result));
     } else if (request.url.startsWith('/api/chat/memory')) {
       const params = new URL(request.url, 'http://localhost').searchParams;
-      if (request.method === 'DELETE') memoryDeleted = true;
-      const result = request.method === 'DELETE' ? {deleted: true} : !params.has('space')
-        ? {enabled: true, spaces: [{id: 'shared', label: 'Shared space'}]}
-        : {items: memoryDeleted ? [] : [{
-          id: 'm1', title: 'A remembered preference', timestamp: '2026-11-25T00:00:00Z',
-          sources: [{threadId: 'thread-1', branchId: 'branch-1', messageId: 42}],
-        }], next: null};
+      memoryRequests.push([request.method, request.url]);
+      let result;
+      if (request.method === 'PATCH') {
+        let body = '';
+        for await (const chunk of request) body += chunk;
+        assert.deepEqual(JSON.parse(body), {space: 'chat:global', id: 'm1', action: 'forget'});
+        memoryDeleted = true;
+        result = {ok: true};
+      } else {
+        assert.equal(request.method, 'GET');
+        if (params.has('space')) assert.deepEqual(Object.fromEntries(params), {space: 'chat:global', q: ''});
+        result = !params.has('space') ? {enabled: true, spaces: [{id: 'chat:global', label: 'All chats'}]}
+          : {items: memoryDeleted ? [] : [{
+            id: 'm1', title: 'Preferences', kind: 'topic', content: 'A remembered preference', muted: false,
+            updatedAt: '2026-11-25T00:00:00+00:00', sources: [{threadId: 'thread-1', branchId: 'branch-1', messageId: 42, observedAt: 1760000000000}],
+          }]};
+      }
       response.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(result));
     } else if (request.url === '/api/chat/model-settings') {
       if (request.method === 'PATCH') {
@@ -437,19 +458,6 @@ try {
       response.writeHead(404).end();
     }
   }, 'localhost');
-  const memory = await upstream((request, response) => {
-    memoryRequests.push([request.method, request.url]);
-    if (request.headers.host !== new URL(memory).host || (request.method !== 'GET' && request.headers.origin !== memory)) {
-      response.writeHead(403).end();
-    } else if (request.method === 'GET' && request.url === '/admin/memories') {
-      response.end('Memory fixture');
-    } else if ((request.method === 'POST' && request.url === '/admin/memories/m1/disable')
-      || (request.method === 'DELETE' && request.url === '/admin/memories/m1')) {
-      response.writeHead(204).end();
-    } else {
-      response.writeHead(404).end();
-    }
-  });
   // Ambient and Connector requests leave the Worker with the interop token as a bearer credential.
   const interopToken = 'fixture-interop-token';
   let ambientReads = 0;
@@ -513,8 +521,6 @@ try {
   config.assets.directory = assets;
   assert.equal(config.vars.PORTAL_CHAT_UPSTREAM_BASE, 'http://127.0.0.1:8781/api/chat');
   config.vars.PORTAL_CHAT_UPSTREAM_BASE = chat + new URL(config.vars.PORTAL_CHAT_UPSTREAM_BASE).pathname;
-  assert.equal(config.vars.PORTAL_MEMORY_UPSTREAM_BASE, 'http://127.0.0.1:8782/admin');
-  config.vars.PORTAL_MEMORY_UPSTREAM_BASE = memory + new URL(config.vars.PORTAL_MEMORY_UPSTREAM_BASE).pathname;
   config.vars.PORTAL_MODELS_UPSTREAM_BASE = models;
   config.vars.PORTAL_AMBIENT_UPSTREAM_BASE = ambient + '/api/ambient';
   config.vars.FAIRY_INTEROP_TOKEN = interopToken;
@@ -562,15 +568,15 @@ try {
   assert.equal(await page.locator('header.device-detail-bar:visible button').count(), 0);
   await page.getByRole('tab', {name: 'Chat', exact: true}).click();
   assert.equal(await page.locator('header.device-detail-bar').isVisible(), false);
-  const writes = await page.evaluate(async () => {
+  const retiredRoutes = await page.evaluate(async () => {
     const url = '/api/shared/memory/memories/m1';
     const listed = await fetch('/api/shared/memory/memories');
     const disabled = await fetch(url + '/disable', {method: 'POST'});
     const deleted = await fetch(url, {method: 'DELETE'});
     return [listed.status, disabled.status, deleted.status];
   });
-  assert.deepEqual(writes, [200, 204, 204]);
-  assert.deepEqual(memoryRequests, [['GET', '/admin/memories'], ['POST', '/admin/memories/m1/disable'], ['DELETE', '/admin/memories/m1']]);
+  assert.deepEqual(retiredRoutes, [404, 404, 404]);
+  assert.deepEqual(memoryRequests, []);
   assert.deepEqual(await page.getByRole('tab').allTextContents(), ['Chat', 'Code', 'Ambient', 'More']);
 
   // More is the way to four pages on a phone. It lists them, stays selected on each, and its tab returns to it.
@@ -2580,6 +2586,14 @@ try {
 
   await openFromMore(page, 'Settings');
   await page.getByRole('link', {name: 'Memory', exact: true}).click();
+  await page.getByText('Topic · Preferences', {exact: true}).waitFor();
+  const memoryPreferences = page.getByRole('region', {name: 'Memory preferences', exact: true});
+  await memoryPreferences.getByRole('textbox').fill('Keep decisions');
+  await memoryPreferences.getByRole('button', {name: 'Save preferences'}).click();
+  await memoryPreferences.getByText('Saved', {exact: true}).waitFor();
+  assert.deepEqual(memoryRequests.filter(([, path]) => path.endsWith('/preferences')), [
+    ['GET', '/api/chat/memory/preferences'], ['PUT', '/api/chat/memory/preferences'],
+  ]);
   await page.getByText('A remembered preference').click();
   assert.equal(await page.getByRole('link', {name: 'Open source message 1'}).getAttribute('href'),
     '#chat/thread-1/branch-1/42');
@@ -2838,11 +2852,14 @@ try {
 
   const foreign = await browser.newPage();
   await foreign.goto(chat);
-  await foreign.evaluate(async target => {
-    await fetch(target, {mode: 'no-cors'});
-    await fetch(target + '/m1/disable', {method: 'POST', mode: 'no-cors'});
-  }, origin + '/api/shared/memory/memories');
-  assert.equal(memoryRequests.length, 3);
+  const memoryCount = memoryRequests.length;
+  for (const path of ['/api/shared/memory/memories', '/api/chat/memory']) {
+    await foreign.evaluate(async target => {
+      await fetch(target, {mode: 'no-cors'});
+      await fetch(target + '/m1/disable', {method: 'POST', mode: 'no-cors'});
+    }, origin + path);
+  }
+  assert.equal(memoryRequests.length, memoryCount);
   assert.deepEqual(await (await fetch(origin + '/api/devices')).json(), []);
   assert.equal((await fetch(origin + '/devices/mac1/')).status, 404);
   for (const path of ['/api/missing', '/api/shared/memory/v1/retrieve']) {

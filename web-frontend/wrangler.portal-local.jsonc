@@ -17,7 +17,6 @@
     "APP_HOST": "127.0.0.1",
     "PORTAL_LOCAL_PREVIEW": "true",
     "PORTAL_CHAT_UPSTREAM_BASE": "http://127.0.0.1:8781/api/chat",
-    "PORTAL_MEMORY_UPSTREAM_BASE": "http://127.0.0.1:8782/admin",
     "PORTAL_MODELS_UPSTREAM_BASE": "http://127.0.0.1:8783",
     "PORTAL_AMBIENT_UPSTREAM_BASE": "http://127.0.0.1:8784/api/ambient",
     "PORTAL_CONNECTOR_UPSTREAM_BASE": "http://127.0.0.1:8789/api/connectors"

@@ -85,29 +85,31 @@ function focusRecent(chats: Map<string, Excerpt>, question: string) {
 // Only live events enter this database. Do not open old memory databases or scan session logs.
 export function dreamJournal(path: string, store: ThreadStore, client?: Pick<DreamClient, 'deliver'>, now = Date.now) {
   const db = new DatabaseSync(path);
+  // Keep the local 14-day window. The new notebook service must never drain the
+  // old deliveries table or infer filing changes from pre-cutover origins.
   db.exec(`
     PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS recent (thread TEXT, branch TEXT, message INTEGER, at INTEGER, text TEXT, summary TEXT,
       PRIMARY KEY(thread, branch, message));
     CREATE INDEX IF NOT EXISTS recent_at ON recent(at);
     CREATE INDEX IF NOT EXISTS recent_branch ON recent(branch, message);
-    CREATE TABLE IF NOT EXISTS origins (thread TEXT PRIMARY KEY, scope TEXT);
-    CREATE TABLE IF NOT EXISTS deliveries (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT, body TEXT,
+    CREATE TABLE IF NOT EXISTS topic_origins (thread TEXT PRIMARY KEY, scope TEXT);
+    CREATE TABLE IF NOT EXISTS topic_deliveries (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT, body TEXT,
       attempts INTEGER DEFAULT 0, due INTEGER DEFAULT 0);
-    CREATE INDEX IF NOT EXISTS thread_order ON deliveries(thread, seq);
+    CREATE INDEX IF NOT EXISTS topic_thread_order ON topic_deliveries(thread, seq);
   `);
   // Existing requests remain usable without reconstructing any earlier answers.
   if (!db.prepare('PRAGMA table_info(recent)').all().some(column => column.name === 'summary')) {
     db.exec('ALTER TABLE recent ADD COLUMN summary TEXT');
   }
-  const remember = db.prepare('INSERT OR REPLACE INTO origins VALUES (?, ?)');
-  const enqueue = db.prepare('INSERT INTO deliveries(thread, body) VALUES (?, ?)');
+  const remember = db.prepare('INSERT OR REPLACE INTO topic_origins VALUES (?, ?)');
+  const enqueue = db.prepare('INSERT INTO topic_deliveries(thread, body) VALUES (?, ?)');
   // A later item with due = 0 is blocked by a deferred head and must not wake the worker.
-  const head = `NOT EXISTS (SELECT 1 FROM deliveries WHERE thread = item.thread AND seq < item.seq)`;
-  const pending = db.prepare(`SELECT seq, body, attempts FROM deliveries AS item WHERE due <= ? AND ${head} ORDER BY seq LIMIT 1`);
-  const next = db.prepare(`SELECT min(due) AS due FROM deliveries AS item WHERE ${head}`);
-  const sent = db.prepare('DELETE FROM deliveries WHERE seq = ?');
-  const retry = db.prepare('UPDATE deliveries SET attempts = attempts + 1, due = ? WHERE seq = ?');
+  const head = `NOT EXISTS (SELECT 1 FROM topic_deliveries WHERE thread = item.thread AND seq < item.seq)`;
+  const pending = db.prepare(`SELECT seq, body, attempts FROM topic_deliveries AS item WHERE due <= ? AND ${head} ORDER BY seq LIMIT 1`);
+  const next = db.prepare(`SELECT min(due) AS due FROM topic_deliveries AS item WHERE ${head}`);
+  const sent = db.prepare('DELETE FROM topic_deliveries WHERE seq = ?');
+  const retry = db.prepare('UPDATE topic_deliveries SET attempts = attempts + 1, due = ? WHERE seq = ?');
   const expired = db.prepare('DELETE FROM recent WHERE at < ?');
   const record = db.prepare('INSERT OR IGNORE INTO recent(thread, branch, message, at, text) VALUES (?, ?, ?, ?, ?)');
   const unanswered = "WHERE thread = ? AND branch = ? AND message = ? AND at = ? AND text != '' AND summary IS NULL";
@@ -117,7 +119,7 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
   const tombstone = db.prepare("INSERT OR REPLACE INTO recent(thread, branch, message, at, text) VALUES (?, ?, ?, ?, '')");
   const withdrawn = db.prepare("SELECT 1 FROM recent WHERE thread = ? AND branch = ? AND message = ? AND text = ''");
   const hideTitle = db.prepare("SELECT 1 FROM recent WHERE thread = ? AND text = '' LIMIT 1");
-  const cancel = db.prepare(`DELETE FROM deliveries WHERE thread = ? AND json_extract(body, '$.operation') = 'ingest'
+  const cancel = db.prepare(`DELETE FROM topic_deliveries WHERE thread = ? AND json_extract(body, '$.operation') = 'ingest'
     AND json_extract(body, '$.data.branchId') = ? AND json_extract(body, '$.data.messageId') = ?`);
   // Select conversations first, then a bounded suffix per conversation. Long chats cannot crowd out the rest.
   const recent = db.prepare(`WITH visible AS (
@@ -173,11 +175,11 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
     transaction(() => {
       if (!thread) {
         db.prepare('DELETE FROM recent WHERE thread = ?').run(threadId);
-        db.prepare('DELETE FROM deliveries WHERE thread = ?').run(threadId);
-        if (db.prepare('DELETE FROM origins WHERE thread = ?').run(threadId).changes || client) {
+        db.prepare('DELETE FROM topic_deliveries WHERE thread = ?').run(threadId);
+        if (db.prepare('DELETE FROM topic_origins WHERE thread = ?').run(threadId).changes || client) {
           queue({ operation: 'detach', data: { threadId } });
         }
-      } else if (client || db.prepare('SELECT 1 FROM origins WHERE thread = ?').get(threadId)) {
+      } else if (client || db.prepare('SELECT 1 FROM topic_origins WHERE thread = ?').get(threadId)) {
         const scope = chatScope(thread);
         remember.run(threadId, scope);
         queue({ operation: 'move', data: { threadId, scope } });
@@ -187,9 +189,11 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
   }
   // Repair the crash window between committing the thread index and scheduling move/detach.
   expired.run(now() - fortnight);
-  for (const row of db.prepare('SELECT thread, scope FROM origins UNION SELECT DISTINCT thread, NULL FROM recent WHERE thread NOT IN (SELECT thread FROM origins)').all()) {
+  for (const row of db.prepare('SELECT thread, scope FROM topic_origins UNION SELECT DISTINCT thread, NULL FROM recent WHERE thread NOT IN (SELECT thread FROM topic_origins)').all()) {
     const thread = store.get(String(row.thread));
-    if (!thread || (row.scope !== null && row.scope !== chatScope(thread))) changed(String(row.thread), thread);
+    if (row.scope === null) {
+      if (!thread) db.prepare('DELETE FROM recent WHERE thread = ?').run(row.thread);
+    } else if (!thread || row.scope !== chatScope(thread)) changed(String(row.thread), thread);
   }
   return {
     changed, flush,

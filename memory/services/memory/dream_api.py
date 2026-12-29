@@ -10,7 +10,7 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from dreams import CREDENTIAL
+from dreams import CREDENTIAL, validate_preferences
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -174,28 +174,29 @@ class ProjectionDreamModel:
 
 
 # No operation lets a client choose a producer role or supply generated snapshots.
-COMMON = {"context": {"scope"}, "ingest": {"scope", "eventId", "threadId", "at", "user", "assistant"},
-          "search": {"scope", "query"}}
+COMMON = {"context": {"scope"}, "ingest": {"scope", "eventId", "threadId", "at", "user", "assistant"}}
 MANAGEMENT = {"summary": {"assistant"}, "move": {"threadId", "scope"}, "detach": {"threadId"}, "spaces": set(),
-              "list": {"space", "page", "query"}, "update": {"space", "action"}}
+              "list": {"space", "query"}, "update": {"space", "action"}}
 EXTRA = {"context": {"query"}, "ingest": {"branchId", "messageId"},
-         "update": {"key", "id", "text", "threadId", "branchId", "messageId"}}
-LIMIT = {"scope": 200, "query": 300, "user": 12000, "assistant": 12000, "text": 2000}
+         "update": {"title", "id", "content", "threadId", "branchId", "messageId"}}
+LIMIT = {"scope": 200, "query": 300, "user": 12000, "assistant": 12000, "title": 48, "content": 1200}
 
 
 def validate(operation, data):
+    if operation == "preferences":
+        validate_preferences(data)
+        return
     required = (COMMON | MANAGEMENT)[operation]
     if not isinstance(data, dict) or not required <= data.keys() <= required | EXTRA.get(operation, set()):
         raise ValueError("Incorrect fields")
     if operation == "update":
-        if data["action"] not in ("save", "forget", "mute", "unmute") or not (data.get("id") or data.get("key")):
+        if data["action"] not in ("save", "forget", "mute", "unmute") or ("id" in data) == ("title" in data):
             raise ValueError("Incorrect mutation")
-        if (data["action"] == "save") != ("text" in data):
-            raise ValueError("Expected text only for save")
+        if (data["action"] == "save") != ("content" in data):
+            raise ValueError("Expected content only for save")
     for field, value in data.items():
-        if field in ("at", "messageId", "page"):
-            cap = 100000 if field == "page" else 2**53 - 1
-            if type(value) is not int or not (int(field == "page") <= value <= cap):
+        if field in ("at", "messageId"):
+            if type(value) is not int or not 0 <= value <= 2**53 - 1:
                 raise ValueError("Invalid number")
             continue
         prompt = operation == "context" and field == "query"
@@ -205,7 +206,7 @@ def validate(operation, data):
         value.encode("utf-8")
         if prompt or field in ("user", "assistant"):
             data[field] = CREDENTIAL.sub("[redacted]", value)
-        elif field != "text" and not value.isprintable():
+        elif field != "content" and not value.isprintable():
             raise ValueError("Control characters")
         if not value.strip() and field not in ("user", "assistant") and not (operation == "list" and field == "query"):
             raise ValueError("Blank value")
@@ -227,17 +228,22 @@ class _RefreshStop(threading.Event):
         self.changed.set()
 
 
+ROLES = ("chat", "code", "ambient")
+
+
 class DreamAPI:
-    def __init__(self, store, tokens, legacy_token):
+    def __init__(self, store, tokens):
         self.store = store
         self.tokens = {}
-        used = {legacy_token}
+        used = set()
         for role, token in tokens.items():
             if token:
-                if token in used or not re.fullmatch(r"[A-Za-z0-9._~+/=-]{24,}", token):
+                if role not in ROLES or token in used or not re.fullmatch(r"[A-Za-z0-9._~+/=-]{24,}", token):
                     raise ValueError("Use distinct private Dream tokens of at least 24 characters")
                 self.tokens[role] = ("Bearer " + token).encode()
                 used.add(token)
+        if not self.tokens:
+            raise ValueError("Set at least one Dream role token")
 
     def authorize(self, headers):
         if len(headers) == 1:
@@ -305,10 +311,10 @@ class DreamAPI:
         return stop
 
 
-def configured_api(memory_path, legacy_token):
-    tokens = {role: os.getenv(f"DREAM_{role.upper()}_TOKEN") for role in ("chat", "code", "ambient")}
+def configured_api(memory_path):
+    tokens = {role: os.getenv(f"DREAM_{role.upper()}_TOKEN") for role in ROLES}
     if not any(tokens.values()):
-        return None
+        raise ValueError("Set at least one Dream role token")
     from dreams import DreamStore
 
     projection = os.environ.get("MEMORY_MODEL_PROJECTION")
@@ -317,11 +323,4 @@ def configured_api(memory_path, legacy_token):
     else:
         model = DreamModel(os.getenv("DREAM_API_URL", ""), os.getenv("DREAM_MODEL", ""), os.getenv("DREAM_API_KEY", ""),
                            os.getenv("DREAM_REASONING_EFFORT") or None)
-    embeddings = None
-    endpoint = os.getenv("DREAM_EMBEDDING_URL")
-    if endpoint:
-        from dream_embedding import Embeddings
-        embeddings = Embeddings(endpoint, os.getenv("DREAM_EMBEDDING_KEY"),
-                                os.getenv("DREAM_EMBEDDING_MODEL") or "qwen3.7-text-embedding")
-    store = DreamStore(memory_path.with_name(memory_path.name + ".dreams"), model, embeddings=embeddings)
-    return DreamAPI(store, tokens, legacy_token)
+    return DreamAPI(DreamStore(memory_path, model), tokens)

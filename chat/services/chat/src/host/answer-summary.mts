@@ -45,6 +45,71 @@ async function localSelection(ctx: Context, request: GenerateOptions, final: Ass
   return JSON.parse(text) as unknown;
 }
 
+function shortAnswer(answer: string) {
+  return answer.length <= limit && Array.from(segmenter.segment(answer)).length <= 3;
+}
+
+// Keep only sentence offsets, not another durable copy of the chat. The caller keys them
+// by the complete safe answer, independently of the recent-conversation retention window.
+export function summaryOffsets(answer: string, summary: string) {
+  if (!summary || summary.length > limit || shortAnswer(answer) || memoryText(summary) !== summary) return;
+  const offsets: number[] = [];
+  let rest = summary;
+  for (const { segment, index } of segmenter.segment(answer)) {
+    const sentence = segment.trim();
+    if (!sentence || (sentence !== rest && !rest.startsWith(sentence + ' '))) continue;
+    offsets.push(index);
+    if (sentence === rest) return offsets.join(',');
+    if (offsets.length === 3) return;
+    rest = rest.slice(sentence.length + 1);
+  }
+}
+
+// A historical answer without a selection must never start another model request. Prefer
+// the conclusion, opening and a substantive detail; never clip a sentence to fit.
+export function extractAnswerSummary(answer: string, original: string, offsets?: string) {
+  if (!answer) return '';
+  const short = shortAnswer(answer);
+  if (short && answer === original) return answer;
+  // Removing code or private blocks can splice two fragments into an invented sentence.
+  const visible = answer === original ? undefined :
+    new Set(Array.from(segmenter.segment(original), item => item.segment.trim()));
+  const selected = new Set(offsets?.split(',').map(Number));
+  const quotes: string[] = [];
+  const eligible: { text: string; index: number }[] = [];
+  let count = 0;
+  for (const { segment, index } of segmenter.segment(answer)) {
+    const text = segment.trim();
+    if (!text) continue;
+    count++;
+    if (text.length > limit || (visible && !visible.has(text))) continue;
+    if (selected.has(index)) quotes.push(text);
+    if (/[\p{L}\p{N}]/u.test(text)) eligible.push({ text, index });
+  }
+  const preferred = quotes.join(' ');
+  if (quotes.length && quotes.length === selected.size && quotes.length < count && quotes.length <= 3 &&
+      preferred.length <= limit && memoryText(preferred) === preferred) return preferred;
+
+  const picked = new Map<string, number>();
+  let remaining = limit;
+  const choose = (item?: typeof eligible[number]) => {
+    if (!item || (!short && picked.size >= count - 1) || picked.has(item.text) || item.text.length > remaining) return;
+    picked.set(item.text, item.index);
+    remaining -= item.text.length + 1;
+  };
+  choose(eligible.at(-1));
+  choose(eligible[0]);
+  let detail: typeof eligible[number] | undefined;
+  for (const item of eligible) {
+    if (!picked.has(item.text) && item.text.length <= remaining && item.text.length > (detail?.text.length ?? 0)) {
+      detail = item;
+    }
+  }
+  choose(detail);
+  const result = [...picked].sort((a, b) => a[1] - b[1]).map(([text]) => text).join(' ');
+  return memoryText(result) === result ? result : '';
+}
+
 function validate(answer: string, quotes: unknown) {
   if (!Array.isArray(quotes) || !quotes.length || quotes.length > 3 ||
       quotes.some(quote => typeof quote !== 'string' || !quote.trim())) return;
@@ -62,7 +127,8 @@ function validate(answer: string, quotes: unknown) {
 }
 
 export function answerSummaries(ctx: Context, journal: Pick<DreamJournal, 'canSummarize' | 'summary'>,
-  memory?: Pick<DreamClient, 'summary'>) {
+  memory?: Pick<DreamClient, 'summary'>,
+  onSummary?: (sessionId: SessionId, answer: string, summary: string) => void) {
   const active = new Map<SessionId, GenerateOptions | undefined>();
   let generation = new AbortController();
   function invalidate() {
@@ -97,7 +163,7 @@ export function answerSummaries(ctx: Context, journal: Pick<DreamJournal, 'canSu
           const answer = input.assistant;
           let result: string | undefined = answer;
           // Even a short answer can have too many sentences to copy verbatim.
-          if (answer.length > limit || Array.from(segmenter.segment(answer)).length > 3) {
+          if (!shortAnswer(answer)) {
             // Memory counts Unicode code points; never clip away the answer’s qualifications.
             if (memory && (answer.length > 2 * memoryLimit || Array.from(answer).length > memoryLimit)) return;
             const quotes = memory ? await memory.summary(answer, signal)
@@ -106,6 +172,7 @@ export function answerSummaries(ctx: Context, journal: Pick<DreamJournal, 'canSu
           }
           if (!signal.aborted && result && memoryText(result) === result && journal.canSummarize(input)) {
             journal.summary(input, result);
+            onSummary?.(id, answer, result);
           }
         };
         // Detached from turn completion, queue promotion and the primary request's abort controller.

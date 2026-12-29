@@ -349,16 +349,19 @@ test('history citations use only evidenced source IDs from the same turn', () =>
   const callId = 'history-tool-call';
   const source = { id: 'H-a1b2c3d4', title: 'Original conversation',
     threadId: '55555555-5555-4555-8555-555555555555', branchId: '77777777-7777-4777-8777-777777777777', messageId: 42 };
-  const row = project([
-    start(0), prompt(1, 'Find the original message'),
-    event(2, 'tool/call', { name: 'search_chat_history', callId, arguments: '{}' }),
-    event(3, 'tool/result', { message: { source: { callId }, content: [text('Fixture')] },
-      meta: { kind: 'chat-history-sources', sources: [source, source, { ...source, id: 'H-abcd1234', branchId: 'invalid' }] } }),
-    answer(4, 'Found it [H-a1b2c3d4]. Unknown [H-01010101] and invalid [H-abcd1234].'), finish(5),
-    start(6), prompt(7, 'Unrelated turn'), answer(8, 'Old reference [H-a1b2c3d4].'), finish(9),
-  ], { busy: false, canStop: false, interactions: [], draft: null }).rows;
-  assert.deepEqual(row.find(item => item.id === 4).historySources, [source]);
-  assert.equal(row.find(item => item.id === 8).historySources, undefined);
+  for (const name of ['search_chats', 'read_chat_excerpt', 'search_chat_history', 'update_memory']) {
+    const row = project([
+      start(0), prompt(1, 'Find the original message'),
+      event(2, 'tool/call', { name, callId, arguments: '{}' }),
+      event(3, 'tool/result', { message: { source: { callId }, content: [text('Fixture')] },
+        meta: { kind: 'chat-history-sources', sources: [source, source, { ...source, id: 'H-abcd1234', branchId: 'invalid' }] } }),
+      answer(4, 'Found it [H-a1b2c3d4]. Unknown [H-01010101] and invalid [H-abcd1234].'), finish(5),
+      start(6), prompt(7, 'Unrelated turn'), answer(8, 'Old reference [H-a1b2c3d4].'), finish(9),
+    ], { busy: false, canStop: false, interactions: [], draft: null }).rows;
+    assert.deepEqual(row.find(item => item.id === 4).historySources, name === 'update_memory' ? undefined : [source]);
+    assert.equal(row.find(item => item.id === 8).historySources, undefined);
+    if (name === 'search_chat_history') assert.equal(row.some(item => item.role === 'work'), false);
+  }
 });
 
 test('original transcript and branch boundaries survive standalone and in-turn summaries', () => {

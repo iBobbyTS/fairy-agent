@@ -1,6 +1,7 @@
 # Agent Platform — 接入层重构与原型验证计划
 
 > 2026-11-25 原型记录，保留当时的计划、约束与本机验收结果。当前目录、构建与发布方式见 [仓库说明](../README.md)。
+> 原型中的 Memory 页面、构建产物与代理设计均已下线，不再作为接入或验收依据。现行入口是 Portal 的 Settings → Memory，见 [Dream 服务接口](dream-interface.md)。
 > 依据：[需求规格](agent-platform-requirements.md) · [架构与设计](agent-platform-architecture.md)
 
 **执行约束（已确认）：** Tunnel 本地 `origin` 已切换为 `git@github.com:iBobbyTS/agent-cf-tunnel.git`。本轮 Chat 和联调用 Memory 仅在本机 Docker / Colima 跑，不部署 NAS、不暴露到局域网；可使用本机配置的 `opencode-go/deepseek-v4.1-flash`。Memory 为可关闭、默认关闭的最小原型，不做完整可靠性。三仓库使用 `external-subagent` 的 `impl_large` 实现，按用户要求不进行 plan review / code review，由主代理独立执行验收。
@@ -54,6 +55,6 @@
 - **Portal：** 独立复跑了 Worker / Bridge、业务代理检查和生产配置 dry run；已有深链接、PWA、通知等浏览器回归有本地证据。实际 Wrangler 本机预览加载了 Chat 与 Memory 构建产物，不使用生产绑定。
 - **Chat：** 独立以 Docker 中的真实 DSH 和配置的模型验证 SSE、客户端断开后继续、历史编辑与重新生成、原分支保留、审批/提问、停止、完成后按需读取详情。具有工具活动、压缩或未成功 Turn 的分支不开放编辑与重新生成；未实现 Chat 附件 UI/API。
 - **Memory：** 独立验证作用域、持久化和管理。跨仓验收从真实 Portal 对话写入随机合成代码，新 Thread 只凭对应名称召回该代码；Portal 停用后新 Thread 不再召回；停掉 Memory 容器仍能完成真实 Chat Turn。运行配置默认关闭 Memory；此联调实例显式开启了 Memory。
-- **运行位置：** [Portal 的 Chat](http://127.0.0.1:8780/#chat) · [Portal 的 Memory](http://127.0.0.1:8780/#memory) · [独立 Memory](http://127.0.0.1:8782/)。均只监听本机回环。Chat 的浏览器入口统一为 8780，后端 8781 只在容器内部监听。当前启动和更新命令见 [仓库说明](../README.md)。
+- **当时的运行位置：** Portal 与独立原型均只监听本机回环。Chat 的浏览器入口统一为 8780，后端 8781 只在容器内部监听。当前入口及启动命令见 [本机联调说明](../local-stack/README.md)。
 - **原始证据**随当时工作区的本机日志保存，路径为 `.agent-work/tmp/agent-platform-prototype/`，包括 `tunnel-accept.log`、`chat-native-accept.log` 和 `full-portal-accept.log`。
 - **Cloudflare：** 尚未变更线上 Worker、域名、Access、设备配置或数据。本机通过不等同于云端通过；线上体验需要后端位置和路由确认，以及保留现有 Access 的前提下验证设备/转发不与业务数据形成不安全的同源访问。

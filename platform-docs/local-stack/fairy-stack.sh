@@ -64,29 +64,19 @@ ensure_local_env() {
   if [ ! -f "$state/local.env" ]; then
     log "Creating $state/local.env"
     (umask 077
-    dream_chat=$(openssl rand -hex 32)
-    dream_ambient=$(openssl rand -hex 32)
-    dream_code=$(openssl rand -hex 32)
     cat >"$state/local.env" <<EOF
 # Private settings of this machine's Fairy stack. Edit freely; this file is never committed.
 MODEL_ADMIN_TOKEN=$(openssl rand -hex 32)
 FAIRY_INTEROP_TOKEN=$(openssl rand -hex 32)
-MEMORY_SERVICE_TOKEN=$(openssl rand -hex 32)
 # Model management, Chat and Ambient share this token to report search provider cooldowns.
 MODEL_SERVICE_TOKEN=$(openssl rand -hex 32)
 # Provider keys and OAuth clients come from the workspace .env.
 # Model Management defaults to openai-codex:gpt-6.3-astra (high) after sign-in.
 # MODEL_DEFAULT_MEMORY_MODEL=   # empty disables initial assignment
-# Optional: trusted HTTPS embedding endpoint, only for Dream retrieval.
-# DREAM_EMBEDDING_URL=
-# DREAM_EMBEDDING_MODEL=qwen3.7-text-embedding
 # Model Management supplies the model projection. Never share tokens across roles.
 DREAM_API_URL=
 DREAM_MODEL=
 DREAM_API_KEY=
-DREAM_CHAT_TOKEN=$dream_chat
-DREAM_AMBIENT_TOKEN=$dream_ambient
-DREAM_CODE_TOKEN=$dream_code
 CONNECTOR_ENCRYPTION_KEY=$(openssl rand -base64 32)
 # MODEL_DEFAULT_PROVIDER selects the models assigned to Chat when Model management first starts.
 # MODEL_DEFAULT_PROVIDER=deepseek-official
@@ -99,9 +89,22 @@ EOF
     printf '\nFAIRY_CHAT_CONNECTOR_TOKEN=%s\n' "$(openssl rand -hex 32)" >>"$state/local.env"
   fi
   local name
-  for name in FAIRY_CHAT_CONNECTOR_TOKEN MODEL_ADMIN_TOKEN FAIRY_INTEROP_TOKEN MEMORY_SERVICE_TOKEN MODEL_SERVICE_TOKEN CONNECTOR_ENCRYPTION_KEY; do
+  for name in FAIRY_CHAT_CONNECTOR_TOKEN MODEL_ADMIN_TOKEN FAIRY_INTEROP_TOKEN MODEL_SERVICE_TOKEN CONNECTOR_ENCRYPTION_KEY; do
     grep -q "^$name=[^[:space:]]" "$state/local.env" || die "$name is empty in $state/local.env"
   done
+  # Only bootstrap a stack with no role settings. An explicit blank disables that role.
+  case "$action" in
+    up | build | restart)
+      grep -Eq '^[[:space:]]*DREAM_(CHAT|AMBIENT|CODE)_TOKEN[[:space:]]*=' "$state/local.env" || {
+        [ "$?" -eq 1 ] || die "Cannot check local Dream settings"
+        local chat ambient code
+        chat=$(openssl rand -hex 32)
+        ambient=$(openssl rand -hex 32)
+        code=$(openssl rand -hex 32)
+        printf '\nDREAM_CHAT_TOKEN=%s\nDREAM_AMBIENT_TOKEN=%s\nDREAM_CODE_TOKEN=%s\n' \
+          "$chat" "$ambient" "$code" >>"$state/local.env"
+      } ;;
+  esac
 }
 
 prepare_env() {
@@ -115,6 +118,11 @@ prepare_env() {
   local cpus
   cpus=$(dk info --format '{{.NCPU}}')
   render_projects "$cpus"
+  dream_enabled=yes
+  grep -Eq '^DREAM_(CHAT|AMBIENT|CODE)_TOKEN=.+' "$state/env/memory.env" || {
+    [ "$?" -eq 1 ] || die "Cannot check rendered Dream configuration"
+    dream_enabled=no
+  }
 }
 
 render_projects() {
@@ -176,7 +184,7 @@ with_local_settings() (
   while IFS= read -r key; do
     if [ -n "$key" ]; then unset "$key"; fi
   done <<< "$managed_switches"
-  unset DREAM_EMBEDDING_KEY DREAM_EMBEDDING_URL DREAM_EMBEDDING_MODEL DREAM_REASONING_EFFORT \
+  unset DREAM_REASONING_EFFORT \
     MODEL_SEED_MEMORY_FROM_CHAT MODEL_DEFAULT_PROVIDER MODEL_DEFAULT_MODEL MODEL_DEFAULT_MEMORY_MODEL \
     OPENCODE_GO_API_KEY DEEPSEEK_API_KEY CHAT_PROJECT_EMBEDDING_KEY \
     CHAT_PROJECT_EMBEDDING_URL CHAT_PROJECT_EMBEDDING_MODEL FAIRY_DREAM_URL DREAM_CHAT_TOKEN \
@@ -246,7 +254,9 @@ build_images() {
     --build-arg "DSH_BASE_IMAGE=fairy-local/dsh-base:$chat_id" \
     --build-context "chat-executor=$workspace/chat/services/chat/executor"
   build_image "fairy-local/connector:$connector_id" "$workspace/connector"
-  build_image "fairy-memory:$memory_id" "$workspace/memory" -f "$workspace/memory/services/memory/Dockerfile"
+  if [ "$dream_enabled" = yes ]; then
+    build_image "fairy-memory:$memory_id" "$workspace/memory" -f "$workspace/memory/services/memory/Dockerfile"
+  fi
   build_image "fairy/model-management:$model_id" "$workspace/model-management"
 }
 
@@ -366,6 +376,12 @@ stop_executor() {
 start_projects() {
   local project
   for project in $order; do
+    if [ "$project" = memory ] && [ "$dream_enabled" = no ]; then
+      # Revoke access from any previously running instance; keep its data volume.
+      log "Dream disabled; stopping memory"
+      compose memory down
+      continue
+    fi
     log "Starting $project"
     compose "$project" up --detach --no-build --wait --wait-timeout 300
   done
@@ -384,7 +400,7 @@ show_addresses() {
   if curl -fsS -o /dev/null "$portal_url/" 2>/dev/null; then portal=up; fi
   printf '\n%-20s %s\n' "Portal" "$portal_url ($portal)" \
     "Chat API" "http://127.0.0.1:8781/api/chat" \
-    "Memory admin" "http://127.0.0.1:8782" \
+    "Dream health" "http://127.0.0.1:8782/health" \
     "Model management" "http://127.0.0.1:8783 (bearer MODEL_ADMIN_TOKEN)" \
     "Settings" "$state/local.env"
 }

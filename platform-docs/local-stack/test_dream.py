@@ -45,7 +45,7 @@ class LocalDreamTests(unittest.TestCase):
 if [ "$(uname)" = Linux ]; then
   stat() { command stat -c %a "$3"; }  # macOS stat -f %Lp
 fi
-action=render executor= managed_switches=
+action=up executor= managed_switches=
 chat_id=test model_id=test memory_id=test connector_id=test ambient_id=test
 ensure_local_env
 render_projects 1
@@ -72,6 +72,9 @@ with_local_settings bash -c 'test -z "${MODEL_SEED_MEMORY_FROM_CHAT-}${DREAM_CHA
     def test_fresh_settings_only_distribute_each_token_to_its_consumer_and_memory(self):
         rendered = self.render()
         local = values(self.settings)
+        self.assertEqual({key for key in local if key.endswith("_TOKEN")},
+                         ROLES | {"MODEL_ADMIN_TOKEN", "FAIRY_INTEROP_TOKEN", "MODEL_SERVICE_TOKEN",
+                                  "FAIRY_CHAT_CONNECTOR_TOKEN"})
         tokens = [local[key] for key in local if key.endswith("_TOKEN")]
         self.assertEqual(len(set(tokens)), len(tokens))
         for role in ROLES:
@@ -105,16 +108,35 @@ with_local_settings bash -c 'test -z "${MODEL_SEED_MEMORY_FROM_CHAT-}${DREAM_CHA
         self.assertEqual(models["MODEL_DEFAULT_PROVIDER"], "deepseek-official")
         self.assertEqual(models["MODEL_DEFAULT_MODEL"], "deepseek-flash")
 
-    def test_embedding_key_requires_explicit_dream_endpoint(self):
+    def test_obsolete_dream_settings_never_distribute_embedding_credentials_to_memory(self):
         source = self.root / ".env"
         source.touch(mode=0o600)
         source.write_text("modelstudio_api_key_develop=fixture-dev\n")
-        self.assertNotIn("DREAM_EMBEDDING_KEY", self.render()["memory"])
+        self.render()
+        self.assertFalse("DREAM_EMBEDDING_" in self.settings.read_text())
         with self.settings.open("a") as settings:
-            settings.write("DREAM_EMBEDDING_URL=https://example.test/v1/embeddings\n")
+            settings.write("DREAM_EMBEDDING_URL=https://example.test/v1/embeddings\n"
+                           "DREAM_EMBEDDING_MODEL=obsolete\nDREAM_EMBEDDING_KEY=stale\n"
+                           "CHAT_PROJECT_EMBEDDING_URL=https://example.test/chat\n")
         rendered = self.render()
-        self.assertEqual(rendered["memory"]["DREAM_EMBEDDING_KEY"], "fixture-dev")
-        self.assertNotIn("DREAM_EMBEDDING_KEY", rendered["chat"])
+        self.assertEqual(rendered["chat"]["CHAT_PROJECT_EMBEDDING_URL"], "https://example.test/chat")
+        self.assertEqual(rendered["chat"]["CHAT_PROJECT_EMBEDDING_KEY"], "fixture-dev")
+        for project, env in rendered.items():
+            self.assertFalse(any(key.startswith("DREAM_EMBEDDING_") for key in env), project)
+            self.assertEqual("fixture-dev" in env.values(), project == "chat")
+            self.assertFalse("stale" in env.values(), project)
+
+    def test_missing_roles_are_bootstrapped_once_without_rotating_other_keys(self):
+        self.render()
+        before = "\n".join(line for line in self.settings.read_text().splitlines()
+                           if line.partition("=")[0] not in ROLES)
+        self.settings.write_text(before)
+        rendered = self.render()
+        self.assertTrue(self.settings.read_text().startswith(before + "\n"))
+        tokens = {rendered["memory"][key] for key in ROLES}
+        self.assertEqual(len(tokens), 3)
+        self.assertTrue(all(len(token) == 64 for token in tokens))
+        self.assertTrue(self.render() == rendered)
 
     def test_existing_disabled_or_partial_install_is_not_enrolled(self):
         self.render()

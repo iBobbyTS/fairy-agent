@@ -45,7 +45,7 @@ npm run build:portal
 npm run dev:portal
 ```
 
-Open `http://127.0.0.1:8780`. The loopback profile uses simulated Access and does not connect to production. To provide the Chat browser module, build the Chat checkout and run `npm run build:portal -- --chat /path/to/chat/services/chat/dist/chat-portal.js`. Start the Chat service on loopback port 8781 using its own repository. The optional Memory management proxy uses loopback port 8782 by default. Upstreams and API prefixes can be adjusted in the local Wrangler configuration.
+Open `http://127.0.0.1:8780`. The loopback profile uses simulated Access and does not connect to production. To provide the Chat browser module, build the Chat checkout and run `npm run build:portal -- --chat /path/to/chat/services/chat/dist/chat-portal.js`. Start the Chat service on loopback port 8781 using its own repository. Manage memory topics at `/#settings/memory` through the Chat API. Adjust the Chat upstream and API prefix in the local Wrangler configuration.
 
 For browser checks, install Playwright's Chromium with `npx --no-install playwright install chromium` and run `npm run test:browser`. Set `PLAYWRIGHT_CHANNEL=chrome` to use installed Chrome. GitHub Actions runs `npm run test:devices` using a small, pinned snapshot of the real Bridge and generated plugin. For tests against another version, set `DSH_REMOTE_HOST_ROOT` to its checkout. Settings contract fixtures run in CI. For the real Model and Chat organizer panels, build the owning repositories and run `tests/portal-browser.mjs` with `FAIRY_MODEL_SETTINGS_PANEL` and `FAIRY_CHAT_SETTINGS_PANEL` pointing to their panel and portal bundles. iPhone push delivery requires a device check.
 

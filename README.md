@@ -10,11 +10,11 @@
 ./fairy install           # 新 checkout：逐组件 npm ci，重建依赖；不启动服务
 ./fairy check             # 共享输入、类型、插件、Chat Docker 上下文
 ./fairy test --contracts  # 重新编译 Chat Host，验证 MM → Chat、Ambient 和共享生成器
-./fairy build             # 构建 Chat、Memory UI、模型面板、Portal 及本机模块
+./fairy build             # 构建 Chat、模型面板、Portal 及本机模块
 ./fairy test              # 组件与平台离线测试；不含浏览器、真机及生产
 ```
 
-`./fairy sync` 从 [packages](packages/ui/README.md) 生成各组件显式导出的共享源码。进入组件运行底层脚本或直接准备 Docker 上下文前先同步；`node tools/shared.mjs check` 只读检查。Ambient 复用 Chat 的 DSH 依赖和执行客户端，保留独立进程、身份与卷。浏览器验证见 [Web](web-frontend/README.md)，iOS 仍走[原生构建入口](ios-app/apps/ios/README.md)。
+`./fairy sync` 从 [packages](packages/ui/README.md) 生成 Chat 和 Web 显式导出的共享源码。进入组件运行底层脚本或直接准备 Docker 上下文前先同步；`node tools/shared.mjs check` 只读检查。[Memory](memory/services/memory/README.md) 是纯 Python 服务，`./fairy test` 直接运行其单元测试，不需要 npm 构建。Ambient 复用 Chat 的 DSH 依赖和执行客户端，保留独立进程、身份与卷。浏览器验证见 [Web](web-frontend/README.md)，iOS 仍走[原生构建入口](ios-app/apps/ios/README.md)。
 
 ## 联调与交付
 

@@ -44,7 +44,8 @@ async function fixture(t, reply, memory) {
   ctx.llm.registerAdapter(['synthetic'], new Synthetic());
   const journal = { user() {}, ingest: input => deliveries.push(input), canSummarize: () => true,
     summary: (input, result) => summaries.push({ id: input.messageId, result }) };
-  const jobs = answerSummaries(ctx, journal, memory);
+  const indexed = [];
+  const jobs = answerSummaries(ctx, journal, memory, (...args) => indexed.push(args));
   const { agent } = await ctx.agents.create({ sessionId: 'isolated-answer',
     agentOptions: { provider: 'synthetic', model: 'exact-model' } });
   let capture;
@@ -62,12 +63,12 @@ async function fixture(t, reply, memory) {
     assert.equal(outcome.data.reason.kind, 'completed', outcome.data.reason.error?.message);
     await tick();
   };
-  return { ctx, agent, requests, summaries, deliveries, calls, send, envelopes, jobs };
+  return { ctx, agent, requests, summaries, deliveries, calls, send, envelopes, jobs, indexed };
 }
 
 test('real agent loop forks the final request after tool use without stalling the answer or changing session history', async t => {
   const gate = Promise.withResolvers();
-  const { agent, send, requests, deliveries, summaries, calls, envelopes } = await fixture(t, async function* (options, n) {
+  const { agent, send, requests, deliveries, summaries, calls, envelopes, indexed } = await fixture(t, async function* (options, n) {
     if (n === 1) { yield tool; yield { type: 'finish', reason: { kind: 'tool-calls' } }; return; }
     if (options.purpose) {
       await gate.promise;
@@ -97,6 +98,7 @@ test('real agent loop forks the final request after tool use without stalling th
   gate.resolve();
   await tick();
   assert.deepEqual(summaries, [{ id: deliveries[0].messageId, result: conclusion + ' ' + caveat }]);
+  assert.deepEqual(indexed, [[agent.id, answer, conclusion + ' ' + caveat]]);
   assert.deepEqual(agent.session.snapshotEvents(), events);
   await send();
   assert.equal(requests.length, 4);
@@ -223,7 +225,7 @@ test('short multi-sentence answers require validated extraction through Memory t
 
 test('model updates and withdrawals discard Memory results even if the service ignores abort', async t => {
   const pending = [];
-  const { send, summaries, ctx, jobs } = await fixture(t, async function* () {
+  const { send, summaries, ctx, jobs, indexed } = await fixture(t, async function* () {
     yield text(answer); yield stop;
   }, { summary(_, signal) {
     const gate = Promise.withResolvers();
@@ -240,5 +242,6 @@ test('model updates and withdrawals discard Memory results even if the service i
     gate.resolve([conclusion]);
   }
   await tick();
+  assert.deepEqual(indexed, []);
   assert.deepEqual(summaries, []);
 });

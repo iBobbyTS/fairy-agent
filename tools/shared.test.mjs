@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
-import {copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync} from "node:fs";
+import {copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import test from "node:test";
@@ -8,17 +8,27 @@ import test from "node:test";
 test("clean component checkout, drift detection, idempotence and no symlink writes", t => {
   const dir = mkdtempSync(join(tmpdir(), "fairy-ui-"));
   t.after(() => rmSync(dir, {recursive: true}));
-  for (const part of ["tools", "packages/ui", "memory/packages/ui"]) mkdirSync(join(dir, part), {recursive: true});
-  for (const file of ["tools/shared.mjs", "memory/packages/ui/package.json", "packages/ui/colors.css"]) {
-    copyFileSync(new URL("../" + file, import.meta.url), join(dir, file));
+  mkdirSync(join(dir, "tools"));
+  copyFileSync(new URL("shared.mjs", import.meta.url), join(dir, "tools/shared.mjs"));
+  cpSync(new URL("../packages", import.meta.url), join(dir, "packages"), {recursive: true});
+  for (const app of ["chat", "web-frontend"]) {
+    for (const pkg of ["ui", "contracts"]) {
+      const part = `${app}/packages/${pkg}`;
+      mkdirSync(join(dir, part), {recursive: true});
+      copyFileSync(new URL(`../${part}/package.json`, import.meta.url), join(dir, part, "package.json"));
+    }
   }
-  const run = (mode, status) => {
-    const child = spawnSync(process.execPath, ["tools/shared.mjs", mode, "memory"], {cwd: dir});
+  const run = (mode, status, ...args) => {
+    const child = spawnSync(process.execPath, ["tools/shared.mjs", mode, ...args], {cwd: dir});
     assert.equal(child.status, status, child.stderr.toString());
   };
-  const output = join(dir, "memory/packages/ui/colors.css");
+  const output = join(dir, "chat/packages/ui/colors.css");
   const source = join(dir, "packages/ui/colors.css");
-  run("check", 1); run("sync", 0); run("check", 0);
+  run("check", 1);
+  run("sync", 0, "chat");
+  run("check", 0, "chat");
+  run("check", 1);
+  run("sync", 0); run("check", 0);
   const inode = statSync(output).ino;
   run("sync", 0);
   assert.equal(statSync(output).ino, inode);

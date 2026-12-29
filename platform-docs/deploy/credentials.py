@@ -80,10 +80,8 @@ def render_local(state, project, assignments, templates, *, output_dir=None):
     if project == "ambient":
         values.pop("DEEPSEEK_API_KEY", None)
     source = ROOT / ".env"
-    if source.exists() or source.is_symlink():
+    if project in PROJECTS and (source.exists() or source.is_symlink()):
         values.update(project_values(read_env(source), project, "develop"))
-        if project == "memory" and values.get("DREAM_EMBEDDING_URL"):
-            values["DREAM_EMBEDDING_KEY"] = project_values(read_env(source), "chat", "develop")["CHAT_PROJECT_EMBEDDING_KEY"]
     for item in assignments:
         name, value = item.split("=", 1)
         if name not in allowed:

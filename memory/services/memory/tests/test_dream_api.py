@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 from contextlib import closing, redirect_stderr
+from datetime import datetime, timedelta
 from http.client import HTTPConnection
 from pathlib import Path
 from queue import Queue
@@ -13,20 +14,19 @@ from unittest.mock import Mock, patch
 
 from dream_api import DreamAPI, DreamModel, ModelUnavailable, configured_api
 from dreams import DAY, DreamStore
-from memory import MemoryServer, MemoryStore, DEFAULT_ADMIN_ORIGIN
+from memory import MemoryServer
 
 
 class DreamBoundaryTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
         self.tokens = {role: role * 8 for role in ("code", "chat", "ambient")}
         self.engine = Mock()
         self.engine.request.return_value = {"ok": True}
-        legacy = "legacy" * 5
-        api = DreamAPI(self.engine, self.tokens, legacy)
-        server = MemoryServer(("127.0.0.1", 0), MemoryStore(Path(folder.name) / "memory"),
-                              legacy, DEFAULT_ADMIN_ORIGIN, api)
+        api = DreamAPI(self.engine, self.tokens)
+        server = MemoryServer(("127.0.0.1", 0), api)
         self.port = server.server_port
         reader = Thread(target=server.serve_forever, args=(0.01,))
         reader.start()
@@ -74,6 +74,24 @@ class DreamBoundaryTest(unittest.TestCase):
         self.assertEqual(self.send("context", "code", {"scope": "p"})[0], 200)
         self.engine.request.assert_called_once_with("code", "context", {"scope": "p"})
 
+    def test_retired_lookup_and_scope_overrides_never_reach_the_store(self):
+        store = DreamStore(self.folder / "topics", Mock(side_effect=AssertionError))
+        data = dict(scope="unfiled", query="主题")
+        listing = dict(space="chat:global", query="主题")
+        for role in self.tokens:
+            with self.subTest(role=role):
+                self.assertEqual(self.send("search", role, data)[0], 403)
+                with self.assertRaisesRegex(ValueError, "invalid operation"):
+                    store.request(role, "search", data)
+                self.assertEqual(self.send("context", role, data | listing)[0], 400)
+                if role != "chat":
+                    self.assertEqual(self.send("list", role, listing)[0], 403)
+                    with self.assertRaisesRegex(ValueError, "invalid operation"):
+                        store.request(role, "list", listing)
+        self.assertEqual(self.send("list", "chat", data)[0], 400)
+        self.engine.request.assert_not_called()
+        store.generate.assert_not_called()
+
     def test_evidence_and_mutations(self):
         evidence = dict(scope="abc", user="hello", assistant="", threadId="thread", eventId="one", at=1)
         for change in ({"user": ""}, {"scope": "a\nb"}, {"at": True}, {"user": "a" * 12001},
@@ -89,11 +107,105 @@ class DreamBoundaryTest(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertNotIn("secret", str(error))
 
-    def test_config_rejects_credential_reuse_and_plaintext(self):
-        with self.assertRaises(ValueError):
-            DreamAPI(self.engine, self.tokens, self.tokens["chat"])
-        with self.assertRaises(ValueError):
-            DreamAPI(self.engine, self.tokens | {"code": self.tokens["ambient"]}, "other")
+    def test_preferences_are_shared_between_chat_and_ambient_only(self):
+        store = DreamStore(self.folder / "preferences", Mock(side_effect=AssertionError))
+        self.engine.request.side_effect = store.request
+        empty = dict(content="", revision=0)
+        content = "🌕" * 1200
+        write = dict(content=content, revision=0)
+        saved = dict(content=content, revision=1)
+        for body in ({}, write):
+            self.assertEqual(self.send("preferences", "code", body)[0], 403)
+        self.engine.request.assert_not_called()
+        self.assertEqual(self.send("preferences", "chat", {}), (200, empty))
+        self.assertEqual(self.send("preferences", "ambient", write), (200, saved))
+        self.assertEqual(self.send("preferences", "chat", {}), (200, saved))
+        self.assertEqual(self.send("spaces", "chat", {}), (200, {"spaces": []}))
+        self.assertEqual(self.send("preferences", "chat", saved), (200, saved))
+        self.assertEqual(self.send("preferences", "chat", empty)[0], 409)
+        self.assertEqual(self.send("preferences", "ambient", {}), (200, saved))
+        edit = dict(content="  仅保留长期习惯\n", revision=1)
+        updated = dict(content="仅保留长期习惯", revision=2)
+        cleared = dict(content="", revision=3)
+        self.assertEqual(self.send("preferences", "chat", edit), (200, updated))
+        self.assertEqual(self.send("preferences", "ambient", dict(content="", revision=2)), (200, cleared))
+        self.assertEqual(self.send("preferences", "chat", {}), (200, cleared))
+        store.generate.assert_not_called()
+
+    def test_preferences_accept_only_empty_reads_or_complete_writes(self):
+        write = dict(content="只关注长期兴趣", revision=0)
+        invalid = [None, [], "", {"content": ""}, {"revision": 0}, {"space": "chat:global"},
+                   write | {"id": "item"}, write | {"action": "save"}, write | {"role": "chat"}]
+        invalid.extend(write | {"revision": value} for value in (None, True, -1, 1.0, "0", 2**53))
+        invalid.extend(write | {"content": value} for value in (None, 1, [], "\x00", "\ud800",
+                                                               "🌕" * 1201, "api_key=test_secret"))
+        for body in invalid:
+            with self.subTest(body=body):
+                self.assertEqual(self.send("preferences", "ambient", body)[0], 400)
+        self.engine.request.assert_not_called()
+
+    def test_manual_topic_roundtrip_checks_unicode_limits_and_owner_access(self):
+        store = DreamStore(self.folder / "topics", Mock(side_effect=AssertionError))
+        self.engine.request.side_effect = store.request
+        title, content = "题" * 48, "🌕" * 1200
+        data = dict(space="ambient:global", action="save", title=title, content=content)
+        for change in ({"title": title + "题"}, {"content": content + "字"}, {"kind": "core"},
+                       {"space": "code:unit:p"}, {"space": "code:global"}):
+            with self.subTest(change=list(change)):
+                self.assertEqual(self.send("update", "chat", data | change)[0], 400)
+        self.assertEqual(self.send("update", "ambient", data)[0], 403)
+        self.assertEqual(self.send("update", "chat", data), (200, {"ok": True, "sources": []}))
+        query = dict(space=data["space"], query="题")
+        status, result = self.send("list", "chat", query)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(result), {"items"})
+        item, = result["items"]
+        self.assertEqual(item, dict(id=item["id"], title=title, content=content, kind="topic",
+                                    updatedAt=item["updatedAt"], sources=[], muted=False))
+        self.assertEqual(datetime.fromisoformat(item["updatedAt"]).utcoffset(), timedelta(0))
+
+        identity = dict(space=data["space"], id=item["id"])
+        prompt = dict(scope="unfiled", query="题题")
+        edit = dict(action="save", content="新正文")
+        self.assertEqual(self.send("update", "chat", identity | edit)[0], 200)
+        status, result = self.send("list", "chat", dict(space=data["space"], query="正文"))
+        self.assertEqual(status, 200)
+        edited, = result["items"]
+        self.assertEqual(edited, item | dict(content="新正文", updatedAt=edited["updatedAt"]))
+        status, context = self.send("context", "chat", prompt)
+        self.assertEqual(status, 200)
+        dream, = context["dreams"]
+        self.assertEqual(set(dream), {"id", "version", "text"})
+        self.assertEqual((dream["id"], dream["text"]), (data["space"], f"【{title}】新正文"))
+        for action, muted in (("mute", True), ("unmute", False)):
+            self.assertEqual(self.send("update", "chat", identity | {"action": action})[0], 200)
+            self.assertIs(self.send("list", "chat", query)[1]["items"][0]["muted"], muted)
+            self.assertEqual(self.send("context", "chat", prompt), (200, {"dreams": []} if muted else context))
+        forget = dict(**identity, action="forget")
+        self.assertEqual(self.send("update", "chat", forget)[0], 200)
+        self.assertEqual(self.send("update", "chat", forget)[0], 404)
+        self.assertEqual(self.send("list", "chat", query), (200, {"items": []}))
+        self.assertEqual(self.send("context", "chat", prompt), (200, {"dreams": []}))
+        store.generate.assert_not_called()
+
+    def test_management_rejects_pagination_legacy_fields_and_ambiguous_updates(self):
+        space = "chat:global"
+        query = dict(space=space, query="")
+        self.assertEqual(self.send("list", "chat", query | {"page": 1})[0], 400)
+        for fields in (dict(key="a", text="b"), dict(title="a", text="b"), dict(key="a", content="b"),
+                       dict(title="a", id="1", content="b"), dict(id="1"), dict(title="a", content="")):
+            with self.subTest(fields=fields):
+                update = dict(space=space, action="save", **fields)
+                self.assertEqual(self.send("update", "chat", update)[0], 400)
+        self.engine.request.assert_not_called()
+        self.assertEqual(self.send("list", "chat", query)[0], 200)
+        self.engine.request.assert_called_once_with("chat", "list", query)
+
+    def test_config_rejects_missing_short_or_reused_credentials_and_plaintext(self):
+        for tokens in ({}, {"chat": ""}, {"code": "a" * 23}, {"unknown": "b" * 24},
+                       self.tokens | {"code": self.tokens["ambient"]}):
+            with self.subTest(roles=list(tokens)), self.assertRaises(ValueError):
+                DreamAPI(self.engine, tokens)
         with self.assertRaises(ValueError):
             DreamModel("http://example.com/api", "model", "key")
 
@@ -105,9 +217,8 @@ class DreamScheduleTest(unittest.TestCase):
         time.tzset()
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
+
         def ignore_changes(system, payload):
-            if ":unit:" not in payload["space"]:
-                return {"select": []}
             return {"items": [], "ignored": [row["ref"] for row in payload["changes"]]}
 
         self.model = Mock(side_effect=ignore_changes)
@@ -133,7 +244,7 @@ class DreamScheduleTest(unittest.TestCase):
             return wait(timeout)
 
         self.store.schedule_changed.wait = observe
-        stop = DreamAPI(self.store, {}, "legacy").start()
+        stop = DreamAPI(self.store, {"chat": "chat" * 8}).start()
 
         def shutdown():
             stop.set()
@@ -174,7 +285,9 @@ class DreamScheduleTest(unittest.TestCase):
         self.assertEqual(self.waits.get(timeout=5), 0.25)
         self.assertIsNone(self.waits.get(timeout=5))
         self.assertEqual([[r["at"] for r in c.args[1]["changes"]]
-                          for c in self.model.call_args_list], [[midnight - 1], [midnight]])
+                          for c in self.model.call_args_list], [["1970-01-01 23:59"], ["1970-01-02 00:00"]])
+        self.assertEqual([c.args[1]["currentDate"] for c in self.model.call_args_list],
+                         ["1970-01-02 23:59", "1970-01-03 00:00"])
 
     def test_clock_jumps_past_midnight_without_writes_or_polling_sqlite(self):
         self.ingest("today", DAY)
@@ -208,7 +321,7 @@ class DreamScheduleTest(unittest.TestCase):
             due = original()
             self.store.next_due_ms = original
             self.store.request("chat", "update", dict(space="chat:unit:a", action="save",
-                                                      key="brand", text="blue"))
+                                                      title="brand", content="blue"))
             return due
 
         self.store.next_due_ms = snapshot
@@ -218,7 +331,7 @@ class DreamScheduleTest(unittest.TestCase):
         self.model.assert_called_once()
         self.assertEqual(self.model.call_args.args[1]["space"], "chat:global")
         self.store.request("chat", "update", dict(space="chat:unit:a", action="save",
-                                                  key="brand", text="green"))
+                                                  title="brand", content="green"))
         self.assertEqual(self.waits.get(timeout=5), 1)
 
     def test_incomplete_pass_backs_off_despite_concurrent_ingest_then_retries(self):
@@ -239,7 +352,9 @@ class DreamScheduleTest(unittest.TestCase):
         backoff.assert_called_once_with(300)
         self.assertNotIn("private", log.getvalue())
         self.assertEqual(self.model.call_count, 2)
-        self.assertEqual([r["at"] for r in self.model.call_args.args[1]["changes"]], [1, 2])
+        self.assertEqual([r["at"] for r in self.model.call_args.args[1]["changes"]],
+                         ["1970-01-01 00:00", "1970-01-01 00:00"])
+        self.assertEqual([r["ref"] for r in self.model.call_args.args[1]["changes"]], ["1", "2"])
 
     def test_shutdown_interrupts_backoff_after_deadline_read_error(self):
         def backoff(stop, timeout):
@@ -287,10 +402,10 @@ class DreamProjectionTest(unittest.TestCase):
             "DREAM_API_KEY": "environment-secret-key",
         }
 
-    def configured(self, name="memory", **overrides):
+    def configured(self, name="dream", **overrides):
         memory = self.root / (name + ".sqlite3")
         with patch.dict(os.environ, self.env | overrides, clear=True):
-            return configured_api(memory, "legacy" * 5)
+            return configured_api(memory)
 
     def request(self, api):
         opener = Mock()
@@ -299,6 +414,31 @@ class DreamProjectionTest(unittest.TestCase):
             result = api.store.generate("system", {"space": "chat:unit:a"})
         self.assertEqual(result, {"items": []})
         return opener.open.call_args.args[0]
+
+    def test_configuration_requires_a_role_and_permits_disabled_roles(self):
+        with self.assertRaisesRegex(ValueError, "role token"):
+            self.configured(DREAM_CHAT_TOKEN="", DREAM_CODE_TOKEN="", DREAM_AMBIENT_TOKEN="")
+        self.assertFalse((self.root / "dream.sqlite3").exists())
+        api = self.configured(DREAM_CHAT_TOKEN="", DREAM_AMBIENT_TOKEN="")
+        self.assertIsNone(api.authorize(["Bearer " + self.env["DREAM_CHAT_TOKEN"]]))
+        self.assertEqual(api.authorize(["Bearer " + self.env["DREAM_CODE_TOKEN"]]), "code")
+
+    def test_cold_start_uses_only_the_configured_file_and_reopens_it_directly(self):
+        old_files = [self.root / name for name in ("memory.sqlite3", "memory.sqlite3.dreams", "memory.sqlite3.topics")]
+        for path in old_files:
+            path.write_bytes(b"not a topics database")
+        with patch("dream_api.build_opener") as opener:
+            api = self.configured()
+            self.assertEqual(api.store.path, self.root / "dream.sqlite3")
+            self.assertIsNone(api.store.next_due_ms())
+            self.assertEqual(api.store.request("chat", "spaces", {}), {"spaces": []})
+            api.store.request("chat", "update", dict(space="chat:global", action="save", title="语气", content="简洁"))
+            restarted = self.configured()
+            item, = restarted.store.request("chat", "context", dict(scope="unfiled", query="语气"))["dreams"]
+            self.assertEqual((item["id"], item["text"]), ("chat:global", "【语气】简洁"))
+            opener.assert_not_called()
+        for path in old_files:
+            self.assertEqual(path.read_bytes(), b"not a topics database")
 
     def test_no_output_cap_or_implicit_replay(self):
         generate = DreamModel("https://api.deepseek.com/v1/chat/completions", "deepseek-flash", "test")

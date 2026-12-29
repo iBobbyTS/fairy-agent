@@ -17,7 +17,7 @@ export interface UnsavedEdit { id: string; title: string; revisionId: string; re
 export const ARTIFACT_SAVED = 'fairy/artifact-saved';
 export const ARTIFACT_UNSAVED = 'fairy/artifact-unsaved';
 
-declare module '@deepseek-ai/dsh-session' {
+declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
     [ARTIFACT_SAVED]: { artifact: { id: string; title: string; revisionId: string } };
     [ARTIFACT_UNSAVED]: { title: string };

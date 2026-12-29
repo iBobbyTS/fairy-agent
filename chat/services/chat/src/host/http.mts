@@ -88,7 +88,6 @@ interface ChatRoutes {
     'removeCollection' | 'moveCollection' | 'mergeGroup' | 'splitGroup' | 'assign'>;
   list(options: URLSearchParams, signal: AbortSignal): Promise<PublicThread[] | {
     items: (PublicThread & { hit?: SearchHit })[]; next: number | null; searchRevision: number;
-    search_type?: 'semantic' | 'exact_text'; incomplete?: boolean;
   }>;
   aiSearch(query: string, timeZone: string, revision: number, step: number): Promise<AiSearchStep>;
   thread(id: string): Promise<PublicThread>;
@@ -361,21 +360,6 @@ export function startHttp(ctx: Context, chat: ChatRoutes) {
         const excerpt = await chat.chatSearch.readExcerpt(input as unknown as Parameters<typeof chat.chatSearch.readExcerpt>[0], AbortSignal.timeout(10_000));
         return json(res, 200, { hits: [excerpt.hit], next_cursor: excerpt.next_cursor });
       }
-      // Keep the authenticated compatibility endpoint inert. An interop token is not a Dream credential.
-      if (req.url === '/internal/v1/memory/context' || req.url === '/internal/v1/memory/search') {
-        if (req.headers.origin || !internalAuthorized(req.headers.authorization, process.env.FAIRY_INTEROP_TOKEN)) {
-          throw new HttpError(403, 'Fairy service authorization is required.');
-        }
-        if (req.url === '/internal/v1/memory/context') {
-          if (method !== 'GET') throw new HttpError(405, 'Use GET to read memory context.');
-          return json(res, 200, { enabled: false, context: '' });
-        }
-        if (method !== 'POST') throw new HttpError(405, 'Use POST to search memory.');
-        const input = await body(req);
-        const query = typeof input.query === 'string' ? input.query.trim() : '';
-        if (!query || query.length > 300) throw new HttpError(400, 'Supply a concrete memory query up to 300 characters.');
-        return json(res, 200, { enabled: false, matches: [] });
-      }
       const interop = /^\/internal\/v1\/delegations(?:\/([A-Za-z0-9_-]{1,160}))?$/.exec(req.url ?? '');
       if (interop && chat.delegations?.enabled) {
         if (req.headers.origin || !internalAuthorized(req.headers.authorization, process.env.FAIRY_INTEROP_TOKEN)) {
@@ -579,7 +563,7 @@ export function startHttp(ctx: Context, chat: ChatRoutes) {
         const query = typeof rawQuery === 'string' ? rawQuery.trim() : '';
         if (!query || query.length > 120 || typeof timeZone !== 'string' || timeZone.length > 80 ||
             typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0 ||
-            typeof step !== 'number' || !Number.isInteger(step) || step < 0 || step > 2) {
+            typeof step !== 'number' || !Number.isInteger(step) || step < 0 || step > 1) {
           throw new HttpError(400, 'Invalid AI search request.');
         }
         let canonicalTimeZone: string;
@@ -682,35 +666,31 @@ export function startHttp(ctx: Context, chat: ChatRoutes) {
       if (!chat.modelSettings.central && path === '/api/chat/models/ambient' && method === 'GET') {
         return json(res, 200, await chat.modelSettings.forSurface('ambient'));
       }
+      if (path === '/api/chat/memory/preferences' && (method === 'GET' || method === 'PUT')) {
+        if (new URL(req.url!, 'http://localhost').search) throw new HttpError(400, 'Preferences have no space or topic.');
+        return json(res, 200, await chat.memoryAdmin.preferences(method === 'PUT' ? await body(req) : undefined));
+      }
       if (path === '/api/chat/memory' && method === 'GET') {
         const params = new URL(req.url!, 'http://localhost').searchParams;
-        if ([...params.keys()].some(key => key !== 'space' && key !== 'page' && key !== 'q')) {
+        if ([...params.keys()].some(key => key !== 'space' && key !== 'q')) {
           throw new HttpError(400, 'Invalid memory request.');
         }
         const { memoryAdmin } = chat;
         const space = params.get('space');
         if (space === null) return json(res, 200, { enabled: memoryAdmin.enabled, spaces: await memoryAdmin.spaces() });
-        const page = Number(params.get('page') ?? 1);
         const query = (params.get('q') ?? '').trim();
-        if (!Number.isSafeInteger(page) || page < 1 || page > 100_000 || query.length > 300) {
-          throw new HttpError(400, 'Invalid memory request.');
-        }
-        return json(res, 200, await memoryAdmin.manage(space, page, query));
+        if (query.length > 300) throw new HttpError(400, 'Invalid memory request.');
+        return json(res, 200, await memoryAdmin.manage(space, query));
       }
-      if (path === '/api/chat/memory' && (method === 'DELETE' || method === 'PATCH')) {
-        const input = await body(req);
-        const { space, id, action, text } = input;
+      if (path === '/api/chat/memory' && method === 'PATCH') {
+        const { space, id, action, content } = await body(req);
         if (typeof space !== 'string' || !space || typeof id !== 'string' || !id.trim()) {
           throw new HttpError(400, 'Choose a memory to update.');
         }
-        if (method === 'DELETE') {
-          await chat.memoryAdmin.update({ space, id, action: 'forget' });
-          return json(res, 200, { deleted: true });
+        if (action === 'save' && typeof content === 'string' && content.trim()) {
+          return json(res, 200, await chat.memoryAdmin.update({ space, id, action, content: content.trim() }));
         }
-        if (action === 'save' && typeof text === 'string' && text.trim()) {
-          return json(res, 200, await chat.memoryAdmin.update({ space, id, action, text: text.trim() }));
-        }
-        if (action === 'mute' || action === 'unmute') {
+        if (action === 'forget' || action === 'mute' || action === 'unmute') {
           return json(res, 200, await chat.memoryAdmin.update({ space, id, action }));
         }
         throw new HttpError(400, 'Invalid memory change.');

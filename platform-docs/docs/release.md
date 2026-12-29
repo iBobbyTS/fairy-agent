@@ -14,7 +14,7 @@ Fairy 只有一套长期开着的生产环境，允许在空闲时短暂停机�
 | Ambient | 使用指定 Chat 基础镜像及其执行客户端，在 NAS 独立部署。 | 恢复上版镜像和覆盖配置，核对模型投影、执行池与互联契约。 |
 | DSH Remote Host | 从该仓构建插件压缩包，在 Mac 和 PC 的 DSH 插件管理器手动安装。Bridge 与插件记录各自的版本。 | 手动安装前一插件包或恢复前一 Bridge 发布。 |
 | iOS | 在 Mac 构建 SideStore IPA，在 iPhone 上手动安装，沿用现有 Bundle ID。 | 保存上一版 IPA，按 SideStore 的安装流程切回。 |
-| Memory | 独立服务如需使用，异机构建 amd64 镜像后手动应用；启用 Dream 时只读消费 `fairy-models_memory` 投影。生产 Chat 的记忆随 Chat 发布。 | 选择上一镜像并复用原数据卷。 |
+| Memory | 启用 Dream 时，异机构建 `linux/amd64` Python 服务镜像，手动应用；记忆设置随 Chat 发布。 | 核对服务、客户端及库格式，按兼容组合回退。回退镜像不恢复数据，见 [NAS 恢复手册](nas-recovery.md)。 |
 
 每次记录已生效的 Git SHA 及镜像 ID、Worker 版本 ID 或文件校验和。按台记录 Mac 和 PC 的安装结果。切换后用对应的实际入口验收，例如 Portal 里的 Chat 流、文档预览或设备 WebSocket、Port Forward。接入端口、凭据和环境配置留在相应机器。
 
@@ -67,7 +67,7 @@ python3 -B platform-docs/deploy/check.py preflight --nas agent-nas --repo web-fr
 
 1. 记录各仓 HEAD、Git 差异及当前运行摘要。用 Colima 在操作机从干净提交构建 `linux/amd64` 包，验证 Docker 输入、镜像 ID、架构、SHA-256 和 Compose。仅通过本机 UI 测试不能证明镜像可构建。Chat 先运行 `python3 -B chat/services/chat/executor/deploy/build_nas.py check-context` 及[发布测试][ChatDeploy]。
 2. 若有 Chat 候选，在上传前追加 `preflight --chat-bundle "$bundle"` 核对包清单与 HEAD。检查候选相对当前生产的变更，尤其是网络、连接器、卷、功能开关、资源限制和数据迁移；脚本不会推断业务兼容性。
-3. 只切换本次需要的组件：模型管理和 VMM 协议依赖先就绪 → Chat、沙箱、文档代理与 Tunnel → Connector → Ambient → Worker。Chat 用 [NAS 发布入口][ChatDeploy]，不从 `.env` 的旧 `CHAT_RELEASE` 推断当前版本。等待最终退出码和发布后探针，不能在 `Healthy` 时提前宣布成功。
+3. 只切换本次需要的组件：模型管理和 VMM 协议依赖先就绪 → Memory（启用 Dream 时）→ Chat、沙箱、文档代理与 Tunnel → Connector → Ambient → Worker。Chat 用 [NAS 发布入口][ChatDeploy]，不从 `.env` 的旧 `CHAT_RELEASE` 推断当前版本。等待最终退出码和发布后探针，不能在 `Healthy` 时提前宣布成功。
 4. [Ambient 与 Connector 发布步骤](ambient-and-connectors.md#nas-and-devices)包含首次配置、构建依赖和私网地址。逐项验证再继续。Web 用 `WORKERS_CI=1 npm run deploy -- --dry-run` 验证生产契约，检查 `origin/main..HEAD` 全量范围；获得推送授权后才快进推送 Web main。Workers Builds 与 GitHub Actions 独立，分别检查同一 SHA 的结果；不能把一次 Secret Change 或 dry-run 当作代码上线。
 
 ### 3. 发布后验收
@@ -79,6 +79,8 @@ python3 -B platform-docs/deploy/check.py smoke --nas agent-nas \
   --expect-image "ambient=$ambient_digest" --expect-image "connector=$connector_digest"
 ```
 
+启用 Dream 时另行核对 Memory 的实际镜像、数据卷和只读模型投影。通过回环或私网检查 `GET /health` 返回 `200 {"ok":true}`；这不验证令牌、模型或数据。再按[接口说明](dream-interface.md)核对已接入角色和 Portal 的 Settings → Memory，不能用全栈 `smoke` 替代。
+
 `smoke` 不要求工作树干净。未传版本参数时仅验证运行状态和配置一致性，不能证明目标版本上线。`--expect-image` 使用 `服务名=sha256:…`，对比 NAS 实际镜像配置 ID。
 
 在已登录的生产 Portal 标签中运行[只读浏览器冒烟脚本](../deploy/portal-smoke.js)，要求 `ok: true`，并将 Chat 模块 SHA-256 与 NAS 输出 `chat_js_sha256` 对照。再刷新验证本次变更页面。未登录、接口返回登录 HTML、无模型分配均不算通过。不要导出 Cookie 或把真实对话、邮件、模型密钥写入日志。有外部副作用的操作另行授权。
@@ -89,7 +91,7 @@ python3 -B platform-docs/deploy/check.py smoke --nas agent-nas \
 
 新 NAS 先应用 Model Management，让它创建独立的私有卷、内部网络和 `fairy-models_chat`、`fairy-models_ambient`、`fairy-models_memory` 三个投影卷。模型设置只经部署配置与部署机登录：
 
-1. 在仅 root 可读的 `/volume1/docker/fairy-model-management/.env` 设置 `OPENCODE_GO_API_KEY`、`DEEPSEEK_API_KEY`（可只配置需要的来源）以及随机 `MODEL_SERVICE_TOKEN`（Chat、Ambient 共用同一值）；需要沿用旧 Memory 默认模型时设 `MODEL_DEFAULT_MEMORY_MODEL`。重新应用 Model Management 发布使 env 生效；留空不会抹掉已保存的 key。
+1. 在仅 root 可读的 `/volume1/docker/fairy-model-management/.env` 设置 `OPENCODE_GO_API_KEY`、`DEEPSEEK_API_KEY`（可只配置需要的来源）以及随机 `MODEL_SERVICE_TOKEN`（Chat、Ambient 共用同一值）；需要指定 Dream 初始模型时设 `MODEL_DEFAULT_MEMORY_MODEL`。重新应用 Model Management 发布使 env 生效；留空不会抹掉已保存的 key。
 2. 在已安装该仓锁定依赖（Node `^24.22.3 || >=26.13.1`）的部署机执行 Codex 登录。脚本在临时 `DSH_HOME` 中调用 `dsh-codex` CLI 的浏览器 OAuth，校验临时状态，经 SSH/stdin 把凭据写入运行中的 Model Management 容器（`$DSH_HOME/.openai-codex-auth.json`，0600），在容器内再次核验 `status --json`，并删除临时登录目录。默认已登录时跳过，`--force` 重新授权。操作者在部署机上的浏览器完成登录（本地回环地址），不把授权 URL 或凭据写入日志或发布包。
 
    ```sh
@@ -97,7 +99,8 @@ python3 -B platform-docs/deploy/check.py smoke --nas agent-nas \
    ```
 
 3. 从 Web 的 Model 面板配置 Chat、Ambient、Memory 的模型权限、默认模型与 Search Provider 顺序；面板不再提供供应商密钥或 Codex 登录。按 Chat 发布手册引导 Chat，配置与 NAS 的 Worker 绑定。Chat 与 Ambient 的部署环境都设同一个 `MODEL_SERVICE_TOKEN`，并分别使用 `CHAT_MODEL_MANAGEMENT_URL` 与 `AMBIENT_MODEL_MANAGEMENT_URL`（NAS 默认均为 `http://model-management:8782`）向 Model Management 上报搜索冷却。
-4. Chat、Ambient 分别只读挂载自己的投影卷（`fairy-models_chat`、`fairy-models_ambient`）；启用中的独立 Memory 通过 `compose.interop.yaml` 只读挂载 `fairy-models_memory`，并设 `MEMORY_MODEL_PROJECTION=/run/fairy-models/models.json`，未设置时回退 `DREAM_API_*`。已有安装沿用模型管理服务的数据卷、管理凭据与已保存的 provider key，模型分配继续生效；原有业务数据和 organizer 配置仍由 Chat 保存。
+4. Chat、Ambient 分别只读挂载自己的投影卷（`fairy-models_chat`、`fairy-models_ambient`）；启用中的独立 Memory 通过 `compose.interop.yaml` 只读挂载 `fairy-models_memory`，并设 `MEMORY_MODEL_PROJECTION=/run/fairy-models/models.json`。投影缺失或无效时等待恢复，不回退到环境变量。已有安装沿用模型管理服务的数据卷、管理凭据与已保存的 provider key，模型分配继续生效；Chat 的会话和 organizer 配置仍由 Chat 保存。
+5. 启用 [Dream](unified-dreams.md) 时，使用独立 `fairy-memory_memory-data` 卷，直接打开 `DREAM_DB_PATH=/data/dream.sqlite3`。新库不导入旧记忆；切换前确认备份、回退组合及数据处置授权。Memory 至少配置一个非空角色令牌，`DREAM_CHAT_TOKEN`、`DREAM_AMBIENT_TOKEN`、`DREAM_CODE_TOKEN` 必须各自独立，只给对应受信客户端。Chat 持有所有者管理权限，浏览器只调用 Chat API；不将 `/v1/dream/*` 暴露给 Portal、设备页面或公网。
 
 部署中验证设置可保存、Chat 能选中已分配模型，以及 Model Management 停止期间 Chat、Ambient、Memory 继续使用最后一次投影完成工作（Codex 仅到 access token 过期前）。Model Management 的备份与恢复见其发布手册。
 

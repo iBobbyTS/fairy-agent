@@ -7,8 +7,7 @@
   import type { ChatNavigation } from '@agent/contracts/chat';
   import { tick, untrack } from 'svelte';
   import { on } from 'svelte/events';
-  import { SvelteMap } from 'svelte/reactivity';
-  import { availableChoice, canRetryRequest, messageOf, request, readDraft, storeDraft, type AiSearchResult, type AiSearchStep, type AiSource, type ChatFile, type Collection, type DraftArtifact, type ForkResult, type MessageRow, type ModelCatalog, type ModelChoice, type ResourceScope, type RowArtifact, type SearchType, type Selection, type Thread, type ThreadPage, type Highlight } from './api';
+  import { availableChoice, canRetryRequest, messageOf, request, readDraft, storeDraft, RequestError, type AiSearchStep, type AiSource, type ChatFile, type Collection, type DraftArtifact, type ForkResult, type MessageRow, type ModelCatalog, type ModelChoice, type ResourceScope, type RowArtifact, type Selection, type Thread, type ThreadPage, type Highlight } from './api';
   import AiSearch from './AiSearch.svelte';
   import Conversation from './Conversation.svelte';
   import Composer from './Composer.svelte';
@@ -43,12 +42,9 @@
   let searchItems = $state.raw<Thread[]>([]);
   let searchNext = $state<number | null>(null);
   let searching = $state(false);
-  let searchIncomplete = $state(false);
   let searchError = $state('');
-  let searchType = $state<SearchType>('exact_text');
-  type AiRun = { step: number; inFlight?: boolean; result?: AiSearchResult; error?: string };
-  const aiRuns = new SvelteMap<string, AiRun>();
-  let aiEnabled = $state(false);
+  let aiRun = $state.raw<AiSearchStep>();
+  let aiSelected = $state(false);
   let searchCatalog = $state.raw<{ api: string; revision: number }>();
   let deletedSearchThreads = $state.raw(new Set<string>());
   let paging = $state(false);
@@ -107,17 +103,13 @@
   let artifacts = $state<DraftArtifact[]>(savedDraft.artifacts);
   $effect(() => storeDraft(homeDraftKey, draft, attachments, artifacts));
   let filter = $state('');
-  const aiQuery = $derived(filter.trim());
-  const aiMode = $derived(aiEnabled && Boolean(aiQuery));
+  const aiMode = $derived(aiSelected && Boolean(filter.trim()));
   const searchRevision = $derived(searchCatalog?.api === base ? searchCatalog.revision : undefined);
-  const aiRun = $derived(aiRuns.get(aiKey(base, aiQuery, searchRevision)));
   const aiResult = $derived.by(() => {
-    const result = aiRun?.result;
+    const result = aiRun?.kind === 'done' ? aiRun.result : undefined;
     if (!result || !deletedSearchThreads.size) return result;
     const sources = result.sources.filter(source => !deletedSearchThreads.has(source.threadId));
-    const ids = new Set(sources.map(source => source.id));
-    const claims = result.claims.filter(claim => claim.citations.every(id => ids.has(id)));
-    return { ...result, sources, claims };
+    return { ...result, sources };
   });
   let firstThread: { thread: Thread; draftKey: string; collectionId?: string } | undefined;
   let optimistic = $state.raw<{ navigation: number; row: Extract<MessageRow, { role: 'user' }>; choice: ModelChoice }>();
@@ -573,63 +565,23 @@
     return resetCollectionDrag;
   });
 
-  function listUrl(api: string, offset = 0, query = '', limit = pageSize, mode: SearchType = 'exact_text') {
-    return api + '/threads?' + new URLSearchParams({
-      limit: String(limit), offset: String(offset), q: query,
-      // An empty query only browses the list. Semantic search never embeds it.
-      search_type: query ? mode : 'exact_text',
-    });
-  }
-
-  function matchesSearchType(page: ThreadPage, mode: SearchType) {
-    return mode === 'semantic'
-      ? page.search_type === 'semantic'
-      : page.search_type === undefined || page.search_type === 'exact_text';
-  }
-
-  function aiKey(api: string, query: string, revision: number | undefined) {
-    return JSON.stringify([api, revision, query]);
+  function listUrl(api: string, offset = 0, query = '', limit = pageSize) {
+    return api + '/threads?' + new URLSearchParams({ limit: String(limit), offset: String(offset), q: query });
   }
 
   function acceptSearchRevision(api: string, revision: number) {
     if (api !== base || !Number.isSafeInteger(revision) || (searchCatalog?.api === api && searchCatalog.revision >= revision)) return;
-    aiRuns.clear();
+    aiRun = undefined;
     deletedSearchThreads = new Set();
     searchCatalog = { api, revision };
   }
 
-  async function advanceAiSearch(api: string, query: string, revision: number) {
-    if (!aiMode || query !== aiQuery || api !== base || revision !== searchRevision) return;
-    const key = aiKey(api, query, revision);
-    const run = aiRuns.get(key);
-    if (run?.inFlight || run?.result || run?.error) return;
-    const step = run?.step ?? 0;
-    aiRuns.set(key, { step, inFlight: true });
-    try {
-      const state = await request<AiSearchStep>(api + '/ai-search', {
-        query, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, revision, step,
-      });
-      if (state.kind === 'changed') {
-        acceptSearchRevision(api, state.revision);
-      } else if (api === base && revision === searchRevision) {
-        if (state.kind === 'pending') aiRuns.set(key, { step: state.step });
-        if (state.kind === 'done') aiRuns.set(key, { step, result: state.result });
-        if (state.kind === 'failed') aiRuns.set(key, { step, error: state.error });
-      }
-    } catch (cause) {
-      if (api === base && revision === searchRevision) aiRuns.set(key, { step, error: messageOf(cause) });
+  function submitSearch(event: SubmitEvent) {
+    event.preventDefault();
+    if (aiMode && searchRevision !== undefined && aiRun?.kind !== 'pending') {
+      aiRun = { kind: 'pending', step: 0 };
     }
   }
-
-  $effect(() => {
-    const api = base;
-    const query = aiQuery;
-    const revision = searchRevision;
-    const run = aiRun;
-    if (!aiMode || revision === undefined || run?.inFlight || run?.result || run?.error) return;
-    const timer = setTimeout(() => { void advanceAiSearch(api, query, revision); }, run ? 0 : 200);
-    return () => clearTimeout(timer);
-  });
 
   async function openAiSource(source: AiSource) {
     const startedOn = navigation;
@@ -645,29 +597,23 @@
 
   $effect(() => {
     const query = filter.trim();
-    const mode = searchType;
+    aiRun = undefined;
     const ai = aiMode;
     const api = base;
     pagingRequest++;
     paging = false;
     searchItems = [];
     searchNext = null;
-    searchIncomplete = false;
     searchError = '';
     searching = Boolean(query) && !ai;
     if (!query || ai) return;
     let current = true;
     const timer = setTimeout(() => {
-      void request<ThreadPage>(listUrl(api, 0, query, pageSize, mode)).then(page => {
+      void request<ThreadPage>(listUrl(api, 0, query)).then(page => {
         if (!current) return;
-        if (!matchesSearchType(page, mode)) {
-          searchError = $t(chatText.chatSearchUnavailable);
-          return;
-        }
         acceptSearchRevision(api, page.searchRevision);
         searchItems = page.items;
         searchNext = page.next;
-        searchIncomplete = page.incomplete === true;
       }).catch(cause => {
         if (current) searchError = messageOf(cause);
       }).finally(() => {
@@ -677,39 +623,56 @@
     return () => { current = false; clearTimeout(timer); };
   });
 
+  $effect(() => {
+    if (aiRun?.kind !== 'pending' || !aiMode || searchRevision === undefined) return;
+    const controller = new AbortController();
+    const api = base;
+    const revision = searchRevision;
+    void request<AiSearchStep>(api + '/ai-search', {
+      query: filter.trim(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, revision, step: aiRun.step,
+    }, 'POST', controller.signal).then(state => {
+      if (controller.signal.aborted) return;
+      if (state.kind === 'changed') {
+        acceptSearchRevision(api, state.revision);
+        aiRun = searchRevision !== revision ? { kind: 'pending', step: 0 }
+          : { kind: 'failed', error: $t(chatText.chatSearchUnavailable) };
+      } else {
+        aiRun = state;
+      }
+    }).catch(cause => {
+      if (controller.signal.aborted) return;
+      const error = cause instanceof RequestError && cause.status === 503 ? $t(chatText.aiSearchUnavailable) : messageOf(cause);
+      aiRun = { kind: 'failed', error };
+    });
+    return () => controller.abort();
+  });
+
   async function loadMore() {
-    if (paging) return;
+    if (paging || aiMode) return;
     const query = filter.trim();
-    const mode: SearchType = query ? searchType : 'exact_text';
     const offset = query ? searchNext : nextPage;
     if (offset === null) return;
     const revision = historyRevision;
     const requestId = ++pagingRequest;
+    const current = () => requestId === pagingRequest && query === filter.trim() && !aiMode && (query !== '' || revision === historyRevision);
     if (query) searchError = '';
     paging = true;
     try {
       const api = base;
-      const page = await request<ThreadPage>(listUrl(api, offset, query, pageSize, mode));
-      if (requestId !== pagingRequest) return;
-      if (query !== filter.trim() || (query ? mode !== searchType : revision !== historyRevision)) return;
-      if (!matchesSearchType(page, mode)) {
-        if (query) searchError = $t(chatText.chatSearchUnavailable);
-        else error = $t(chatText.chatSearchUnavailable);
-        return;
-      }
+      const page = await request<ThreadPage>(listUrl(api, offset, query));
+      if (!current()) return;
       acceptSearchRevision(api, page.searchRevision);
       const existing = query ? searchItems : threads;
       const combined = [...existing, ...page.items.filter(item => !existing.some(previous => previous.id === item.id))];
       if (query) {
         searchItems = combined;
         searchNext = page.next;
-        searchIncomplete = searchIncomplete || page.incomplete === true;
       } else {
         threads = combined;
         nextPage = page.next;
       }
     } catch (cause) {
-      if (requestId === pagingRequest && query === filter.trim() && (query ? mode === searchType : revision === historyRevision)) {
+      if (current()) {
         if (query) searchError = messageOf(cause);
         else error = messageOf(cause);
       }
@@ -1062,24 +1025,36 @@
         aria-modal={(compact && !startInList) || undefined} onkeydown={keyboardInHistory}>
         <h2 class="fairy-sidebar-title">{$t(chatText.chat)}</h2>
         <button bind:this={newChatButton} class="ac-nav-action" type="button" onclick={() => newChat()} disabled={creating}><Icon name="new" /> {$t(chatText.newChat)}</button>
-        <label class="ac-search"><Icon name="search" />
-          <input type="search" aria-label={$t(chatText.searchTitlesAndMessages)} maxlength="120" placeholder={$t(chatText.searchChats)} bind:value={filter} />
-        </label>
+        <form class="ac-search" onsubmit={submitSearch}>
+          <Icon name={aiSelected ? 'idea' : 'search'} />
+          <input type="search" enterkeyhint="search" aria-label={$t(aiSelected ? chatText.describeChat : chatText.searchTitlesAndMessages)}
+            maxlength="120" placeholder={$t(aiSelected ? chatText.describeChat : chatText.searchChats)} bind:value={filter} />
+          {#if aiSelected}
+            <button class="ac-ai-submit" type="submit" disabled={!aiMode || searchRevision === undefined || aiRun?.kind === 'pending'}>
+              {$t(chatText.runSearch)}
+            </button>
+          {/if}
+        </form>
         <div class="ac-search-mode" role="group" aria-label={$t(chatText.searchMode)}>
-          <button type="button" aria-pressed={searchType === 'exact_text'} onclick={() => { searchType = 'exact_text'; }}>{$t(chatText.exactTextSearch)}</button>
-          <button type="button" aria-pressed={searchType === 'semantic'} onclick={() => { searchType = 'semantic'; }}>{$t(chatText.semanticSearch)}</button>
+          <button type="button" aria-pressed={!aiSelected} onclick={() => { aiSelected = false; }}>{$t(chatText.keywordSearch)}</button>
+          <button type="button" aria-pressed={aiSelected} onclick={() => { aiSelected = true; }}>{$t(chatText.aiSearch)}</button>
         </div>
         <div class="ac-history">
           {#if filter.trim()}
             <nav aria-label={$t(chatText.searchResults)}>
-              {#key filter.trim()}
-                <AiSearch enabled={aiEnabled} busy={!aiResult && !aiRun?.error} error={aiRun?.error} result={aiResult}
-                  onToggle={() => { aiEnabled = !aiEnabled; }} onOpen={openAiSource} />
-              {/key}
-              {#if !aiMode}
+              {#if aiMode}
+                {#if aiRun?.kind === 'pending'}
+                  <p class="ac-search-note" role="status">{$t(chatText.searchingWithAi)}</p>
+                {:else if aiRun?.kind === 'failed'}
+                  <p class="ac-search-note" role="alert">{aiRun.error || $t(chatText.chatSearchUnavailable)}</p>
+                {:else if searchRevision === undefined && !loading}
+                  <p class="ac-search-note" role="alert">{$t(chatText.chatSearchUnavailable)}</p>
+                {:else if aiResult}
+                  <AiSearch result={aiResult} onOpen={openAiSource} />
+                {/if}
+              {:else}
                 {#if searchError}<p class="ac-search-note" role="alert">{searchError}</p>{/if}
                 {#if searching}<p role="status">{$t(chatText.searchingChats)}</p>{/if}
-                {#if searchIncomplete}<p class="ac-search-note" role="status">{$t(chatText.searchIncomplete)}</p>{/if}
                 {@render historyRows(searchItems)}
               {/if}
             </nav>
@@ -1150,7 +1125,7 @@
             </details>
           {/if}
           {#if loading}<p>{$t(chatText.loadingChats)}</p>
-          {:else if !visibleThreads.length && !searching && !error && !searchError && !searchIncomplete && !aiMode}<p>{filter.trim() ? $t(chatText.noMatchingChats) : $t(chatText.noChatsYet)}</p>{/if}
+          {:else if !visibleThreads.length && !searching && !error && !searchError && !aiMode}<p>{filter.trim() ? $t(chatText.noMatchingChats) : $t(chatText.noChatsYet)}</p>{/if}
           {#if error}<p role="alert">{error}</p>{/if}
           {#if branchNotice}<AssistantNotice text={branchNotice.text} alert action={branchNotice.action} />{/if}
         </div>

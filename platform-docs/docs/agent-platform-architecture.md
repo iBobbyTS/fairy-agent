@@ -64,7 +64,7 @@ Chat、Gateway 和设备 Bridge 各自运行。虚线标出可选本地路径和
 | [`web-frontend`](../../web-frontend) | Svelte Portal、Cloudflare Worker、路由、通知 |
 | [`ios-app`](../../ios-app) | SwiftUI 壳、WKWebView、Cloudflare Access 登录 |
 | [`chat`](../../chat) | Chat UI、Host、资源与记忆来源、NAS 环境、文档解析、执行器及 DSH 基础镜像 |
-| [`memory`](../../memory) | 独立构建的 Python Memory 服务及其 Svelte 管理页 |
+| [`memory`](../../memory) | 独立构建的 Python Dream 服务及 SQLite 持久化 |
 | [`model-management`](../../model-management) | Fairy 全系统唯一的模型与搜索凭据持有者、Codex OAuth 刷新者与分发者：持有部署时写入的 provider key、Codex 登录、模型分配和搜索顺序，向 Chat、Ambient、Memory 发布只读投影。Model 面板只管理 Model access 与 Search Provider。 |
 | [`dsh-remote-host`](../../dsh-remote-host) | Mac 和 Windows 设备桥接、DSH 插件及平台安装工具 |
 | `platform-docs`、`organization` | 平台需求、架构与发布说明，以及组织入口 |
@@ -74,11 +74,11 @@ Ambient 使用 Chat 构建的固定版本 DSH 基础镜像和同一提交的执�
 
 ### 2.2 技术栈和发布边界
 
-JS/TS 组件使用各自的 npm 锁文件。Web、Chat 和 Memory 管理页使用 Svelte、TypeScript 与 Vite。DSH 插件按现有宿主的 ESM 装载方式构建。独立 Memory 保留 Python 与 SQLite。iOS 使用 XcodeGen 生成 Xcode 工程，由独立脚本构建 SideStore IPA。
+JS/TS 组件使用各自的 npm 锁文件。Web 与 Chat 使用 Svelte、TypeScript 与 Vite。DSH 插件按现有宿主的 ESM 装载方式构建。独立 Memory 保留 Python 与 SQLite。iOS 使用 XcodeGen 生成 Xcode 工程，由独立脚本构建 SideStore IPA。
 
 Gateway 与 Portal 壳由 Cloudflare Worker 发布。生产 Chat API、Chat 浏览器模块和模型设置通过各自的 NAS 绑定访问。Chat、文档与执行器、模型管理分别使用 NAS Compose 或其控制器的版本化发布。独立 Memory 使用自己的镜像和数据卷。DSH 插件由用户手动更新。参见[发布手册](release.md)。
 
-Model Management 是 Fairy 全系统唯一的模型与搜索凭据持有者、刷新者和分发者。部署时把 provider key 写入它的 DSH 凭据库并持有 Codex OAuth 凭据；它每 60 秒检查 Codex 登录，在 access token 距过期不足 20 分钟时刷新。它向 `fairy-models_chat`、`fairy-models_ambient` 和 `fairy-models_memory` 三个卷发布只读投影（文件 0600，uid 1000）：前两份包含模型目录、provider 配置、Search Provider 顺序与冷却状态以及只含短期 access token 的 `codex-auth.json`（不可用时删除），第三份只包含 Memory 的 `url`、`model` 与 `apiKey`，其中 `url` 是完整 OpenAI 兼容 chat completions 地址（OpenCode Go 为 `https://opencode.ai/inference/go/openai/v1/chat/completions`，DeepSeek 官方为 `https://api.deepseek.com/v1/chat/completions`）。Chat、Ambient 与 Memory 各自只读挂载对应卷，直连供应商；消费者拿不到 Codex refresh token，也不经过模型网关。Model Management 停机时，各服务沿用最后一次投影继续工作，Codex 能力在 access token 过期后等待它恢复。
+Model Management 是 Fairy 全系统唯一的模型与搜索凭据持有者、刷新者和分发者。部署时把 provider key 写入它的 DSH 凭据库并持有 Codex OAuth 凭据；它每 60 秒检查 Codex 登录，在 access token 距过期不足 20 分钟时刷新。它向 `fairy-models_chat`、`fairy-models_ambient` 和 `fairy-models_memory` 三个卷发布只读投影：前两份（0600，uid 1000）包含模型目录、provider 配置、Search Provider 顺序与冷却状态以及只含短期 access token 的 `codex-auth.json`（不可用时删除），第三份（0640，Memory 通过专用组只读）只发布 Dream 选用的模型、推理档位和调用所需配置，使用完整的模型端点和 API 密钥或短期 Codex 授权。Chat、Ambient 与 Memory 各自只读挂载对应卷，直连供应商；消费者拿不到 Codex refresh token，也不经过模型网关。Model Management 停机时，各服务沿用最后一次投影继续工作，Codex 能力在 access token 过期后等待它恢复。
 
 Chat 与 Ambient 在每个新轮次和每个模型步前，按全局顺序选择首个可用的 Search Provider；首选请求失败时在同一轮切到下一选项并冷却一小时，到期后下一步直接换回。Codex 登录有效时，`imagegen` 对所有 Chat 与 Ambient 模型开放并作为会话附件交付，不写工作区；`audio_understanding` 与 `video_understanding` 不开放。Chat、Ambient 与 Model Management 固定使用 DSH `0.3.0-rc.2`（Cordis ~4.2.0），运行时要求 Node `^24.22.3 || >=26.13.1`。Chat 与 Ambient 通过 `AgentToolRegistry` 按轮次设置受限工具并在步骤或轮次结束时清空（`0.3.0-rc.2` 不再按旧式 `tools.register({when})` 过滤）；`web-deepseek-api` 使用 `searchApiKeyEnv` 与 `fetchApiKeyEnv` 读取搜索凭据，`apiKeyEnv` 会被忽略。Codex 模型、Codex Search 与 `imagegen` 由 `dsh-codex` fork 提供，其中 `credentialRefresh: external`、`searchPolicy: external` 与 `imagegenOutput: attachment` 为 opt-in，默认行为保持不变；fork 导出 `refreshOpenAICodexCredential()` 与 `refresh --json` 供所有者刷新，并用 `searchEnabled()`、`searchReady()` 暴露当前搜索偏好与就绪状态。
 
@@ -86,7 +86,7 @@ Chat 与 Ambient 在每个新轮次和每个模型步前，按全局顺序选择
 
 ### 3.1 共享源码
 
-- [共享 UI](../../packages/ui/README.md) 是 Portal、Chat 和 Memory 的主题来源。构建按各组件的导出清单生成输入。
+- [共享 UI](../../packages/ui/README.md) 是 Portal 和 Chat 的主题来源。构建按各组件的导出清单生成输入。
 - [Portal–Chat 契约](../../packages/contracts/chat.ts) 定义挂载、语言及导航类型；生产者、消费者独立构建，仍需验证混版本行为。
 - Portal 注入导航能力并装载 Chat 构建的浏览器模块。Chat 自己维护会话和渲染，独立运行时使用自己的导航；各服务通过公开 API 访问同伴服务的数据。
 - 共享契约保持低依赖。产品组件通过 Portal 注入的导航完成跨界面交互；各运行时的内部类型、持久化模型和会话控制器由对应产品维护。
@@ -275,13 +275,11 @@ flowchart TD
 Chat 内部维护对其用户可见历史的搜索能力：
 
 - 普通匹配搜索使用全文索引、子串/关键词等确定性方式，不必调用 LLM。
-- AI 搜索优先评估全文 + 向量的混合检索及相关性重排；按需生成带来源的综合回答。
+- 用户主动提交 AI 搜索后，模型以授权的全局长期 Dream 辅助关键词规划，Embedding 召回候选，模型按可见原文逐字选段。两轮均不注入近期会话。只返回可定位的原文，不生成综合回答。
 - 每个结果带有可解析的 Thread、Branch 和 Message 标识，能定位原始内容。
 - 根据历史修改、分支选择、删除、归档等事件更新或失效索引；对过期来源和可见范围进行明确处理。
 
-Memory Retrieval 的输入、授权和生命周期与 Chat Search 不同。它面向经过提取的长期记忆，并向 Agent 注入相关上下文。未来可评估复用 Embedding 服务，业务索引各自保有范围与访问策略。
-
-首版不强制引入向量数据库、独立 Embedding 服务或特定模型。索引技术与资源开销留待专项设计。
+Agent 只通过 `search_chats` 进行聊天历史检索，推荐把语义召回与关键词核对结合，再用 `read_chat_excerpt` 阅读原文。聊天语义索引使用标题、用户消息与助手抽取式摘要，关键词搜索保留助手可见全文。长期 Dream 独立装配，不向 Agent 提供单独的主题检索工具。详见[统一记忆](unified-dreams.md)。
 
 ## 8. 精简事件流与完成后详情加载
 
@@ -446,7 +444,7 @@ Chat Host 必须采用字段/内容类型 allowlist 生成结果。Code 不得�
 
 分为两个独立路径：Chat 本地维护同组近期用户提问与有序待送事件；服务端 Memory 负责 Chat、Ambient 和 Code 的分层 Dream、版本、来源及依赖失效。产品保留各自的原始数据。近期消息不等待模型归纳，长期记忆接口故障不阻塞普通对话。
 
-Portal 的记忆管理通过 Chat Host 访问 Dream。独立 Python 管理页只管理旧数据，不是新记忆的第二个编辑入口。自动分类只在同一所有者的可见范围内选择上下文，不能授予工具、文件或跨用户访问权限。
+Portal 的记忆管理通过 Chat Host 访问 Dream。Memory 只提供按角色鉴权的 `/v1/dream/*` 和 `GET /health`，不发布浏览器资源。自动分类只在同一所有者的可见范围内选择上下文，不能授予工具、文件或跨用户访问权限。
 
 使用顺序、更新与撤销语义见[统一记忆](unified-dreams.md)，字段、身份和错误处理见[服务接口](dream-interface.md)。
 
@@ -466,7 +464,7 @@ Portal 的记忆管理通过 Chat Host 访问 Dream。独立 Python 管理页只
 | --- | --- |
 | Chat | Svelte + TypeScript 浏览器模块，由 Portal 按需挂载；保留独立入口 |
 | Ambient | Portal 页面入口，独立运行时待定 |
-| Memory | Portal Settings 挂载 Chat 的记忆设置；独立 Python 服务提供独立管理页 |
+| Memory | Portal Settings 挂载 Chat 的记忆设置，Chat Host 持有管理凭据 |
 | Code | 嵌入设备的 DSH Desktop UI |
 | Port Forward | 经 Worker 代理设备上的目标 Web 服务 |
 
@@ -496,13 +494,13 @@ Portal 控制顶部/底部导航、资源弹窗、返回行为、键盘与滚动
 | Gateway Worker | Cloudflare，保留 Access、代理、路由、通知接入 |
 | Chat Host 与 Chat 浏览器模块 | NAS Docker，使用带版本的镜像和独立持久化卷 |
 | Model Management | NAS Docker，持有 provider key、Codex OAuth 凭据、模型分配与 Search Provider 状态并刷新 Codex access token；向 Chat、Ambient、Memory 发布三个只读投影卷，经现有 NAS Tunnel 提供只管理 Model access 与搜索顺序的面板 |
-| 独立 Memory | Python 服务及独立管理页面，可选本地 Compose |
+| 独立 Memory | 私网 Python 服务，使用独立数据卷，直接打开 `/data/dream.sqlite3` |
 | iOS | SideStore 安装的独立 IPA，经 Cloudflare Access 打开 Portal |
 | Ambient、Connector | NAS Docker 独立项目，通过私网与 Chat 互联 |
 | NAS 接入 | Cloudflare Tunnel/VPC 提供必要的后端连接 |
 | Code / Port Forward | 每电脑自己的 Tunnel、Bridge、DSH Desktop 及配置 |
 
-生产 Gateway 通过 NAS Tunnel/VPC 代理 Chat API、实时流、Chat 浏览器模块、模型管理、Ambient 与 Connector。Chat 的会话和记忆数据由 NAS 服务持有。运行版本和可选能力见[生产台账](production.md)。
+生产 Gateway 通过 NAS Tunnel/VPC 代理 Chat API、实时流、Chat 浏览器模块、模型管理、Ambient 与 Connector。Chat 持有会话和近期上下文，Memory 持有长期记忆。运行版本和可选能力见[生产台账](production.md)。
 
 所有权威数据应有持久化存储、备份和恢复策略。数据库、卷布局、容器编排及 NAS 资源预算在各服务详细设计时确定，不让多个容器直接并发操作同一 SQLite 文件作为共享协议。
 
@@ -514,10 +512,10 @@ Portal 控制顶部/底部导航、资源弹窗、返回行为、键盘与滚动
 | `/ambient/*` | Portal SPA 的 Ambient 路由 |
 | `/code/*` | Code 设备导航 |
 | `/port-forward/*` | Port Forward 导航 |
-| `/settings/memory` | Memory 管理 UI |
+| `/#settings/memory` | Portal 中的 Chat 记忆设置 |
 | `/api/chat/*` | NAS Chat Host API/Stream |
 | `/api/ambient/*` | NAS Ambient API/Stream |
-| `/api/shared/memory/*` | NAS Memory Management API，严格限制可暴露操作 |
+| `/api/chat/memory` | Chat Host 的记忆设置 API；浏览器不直连 Dream |
 | `/api/devices/*` | 电脑设备状态与授权控制 |
 | `/devices/*` | DSH Desktop UI 代理（现有路径基础，Origin 策略待定） |
 | `/forward/*` | 端口转发代理（现有路径迁移与 Origin 策略待定） |
@@ -530,7 +528,7 @@ Portal 控制顶部/底部导航、资源弹窗、返回行为、键盘与滚动
 - 现有 Gateway 使用 Cloudflare Access。修改公网路由或资源分发方式时，回归匿名访问拦截、授权访问和已有设备入口。
 - NAS 内部服务之间使用独立的服务身份和最小权限，不复用浏览器 Cookie，也不让请求正文中的身份字段代替认证。
 - 电脑上的 Reference Client 可评估通过受限 Cloudflare Access 服务身份访问 Chat Reference；仅授予必要读取权限，不能获得完整 Chat 管理能力。
-- Code 和 Port Forward 使用各自独立于 Portal 的 Origin，分别受 Access 保护。Portal 管理 Chat、Memory 和 Model API。设备 Origin 仅提供其对应的转发内容。Gateway 向设备 Bridge 的普通 HTTP 和 WebSocket 请求附加设备密钥。
+- Code 和 Port Forward 使用各自独立于 Portal 的 Origin，分别受 Access 保护。Portal 通过 Chat API 管理记忆，通过 Model API 管理模型分配。设备 Origin 仅提供其对应的转发内容。Gateway 向设备 Bridge 的普通 HTTP 和 WebSocket 请求附加设备密钥。
 - Portal 跨 Frame 消息应校验来源、消息类型及权限；普通页面不得拥有任意跨模块命令权限。
 - 当前 Worker、Bridge 的现有密钥保管、认证注入、反向代理和通知安全机制应在重构中保留；不要将电脑本地 Host Token、Tunnel Token 或私有记录暴露给浏览器和仓库。
 
@@ -540,7 +538,7 @@ Portal 控制顶部/底部导航、资源弹窗、返回行为、键盘与滚动
 
 构建入口见 [仓库说明](../README.md)。Web、Gateway、Chat、独立 Memory、设备插件与 iOS 分别验证各自的产物，并按对应环境安排发布和回退。Git 布局迁移与运行环境中的数据、配置和凭据管理是独立操作。
 
-Gateway 和 Portal 壳变更需运行 Worker 及浏览器回归，并以 Wrangler dry run 检查打包。Chat 保留独立 Host 和浏览器构建及测试。独立 Memory 验证管理页资产和 Python HTTP 单测。设备 Bridge 检查 Mac 和 Windows 更新兼容性、插件包和原始下载路径。iOS 使用 Xcode 和 XcodeGen 构建 IPA；对登录、流式对话、设备 DSH 和 Port Forward 的实际行为，按需要安排真机验收。
+Gateway 和 Portal 壳变更需运行 Worker 及浏览器回归，并以 Wrangler dry run 检查打包。Chat 保留独立 Host 和浏览器构建及测试。独立 Memory 验证 Python HTTP 接口、角色隔离、持久化和健康检查。设备 Bridge 检查 Mac 和 Windows 更新兼容性、插件包和原始下载路径。iOS 使用 Xcode 和 XcodeGen 构建 IPA；对登录、流式对话、设备 DSH 和 Port Forward 的实际行为，按需要安排真机验收。
 
 任务委派、Code Reference、Ambient Runtime 与原生桥接由各自的后续设计和验收推进。
 
@@ -573,7 +571,7 @@ Gateway 和 Portal 壳变更需运行 Worker 及浏览器回归，并以 Wrangle
 | 精简传输，只允许完成后的事件详情加载 | 已明确；废弃实时详细模式 |
 | Code Reference 只读用户消息与 Assistant 正式回答 | 已明确；禁止思考及工具调用 |
 | Ambient → Chat 等待并提供 Thread 链接，反向交接不等最终回答 | 已明确 |
-| Memory 第一方无感使用、专用 UI、选择性共享 | 统一私人助手，按产品角色组合不同视图 |
+| Memory 第一方无感使用、Chat 设置、选择性共享 | 统一私人助手，按产品角色组合不同视图 |
 | Chat 独立 Svelte UI + TypeScript DSH Host Plugin | 可独立运行，也可通过 Portal 挂载 |
 | Chat/Ambient 原生 SPA 组合，Code iframe，Port Forward 代理 | 当前推荐架构基线 |
 | Portal / Chat 前端组合 | Portal 壳在 Worker 发布；生产 Chat 浏览器模块由 NAS 提供 |

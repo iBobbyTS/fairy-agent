@@ -16,9 +16,8 @@ import { deliveryIds, fileIdPattern, isAttachmentContext } from './files.mjs';
 
 export const QUESTION_TOOL = 'ask_user_question';
 export const SEARCH_TOOL = 'web_search';
-export const MEMORY_TOOL = 'search_memory';
 export const UPDATE_MEMORY_TOOL = 'update_memory';
-export const HISTORY_TOOL = 'search_chat_history';
+export const PREFERENCES_TOOL = 'memory_preferences';
 export const CONTINUE_SOURCE = 'agent-chat-continue';
 export const STEER_SOURCE = 'agent-chat-steering';
 
@@ -45,8 +44,6 @@ const toolDescriptions = new Map<string, [ToolActivity, string]>([
   ['imagegen', ['picture', 'Generate an image']],
   ['web_fetch', ['browse', 'Read a web page']],
   ['read', ['reading', 'Read a workspace file']],
-  [MEMORY_TOOL, ['recall', 'Search memory']],
-  [HISTORY_TOOL, ['recall', 'Search past conversations']],
   ['chat_list_project', ['fileSearch', 'List Chat projects and chats']],
   ['search_chats', ['recall', 'Search past chats']],
   ['read_chat_excerpt', ['recall', 'Read original chat messages']],
@@ -66,6 +63,7 @@ const toolDescriptions = new Map<string, [ToolActivity, string]>([
   ['git_inspect', ['repository', 'Inspect repository history or source']],
   ['http_request', ['browse', 'Read an API response']],
   [UPDATE_MEMORY_TOOL, ['recall', 'Update memory']],
+  [PREFERENCES_TOOL, ['recall', 'Memory preferences']],
   ['list_project_sources', ['fileSearch', 'Find project sources']],
   ['artifact_edit', ['writing', 'Edit a document']],
   ['list_scheduled_tasks', ['scheduled', 'List scheduled tasks']],
@@ -375,6 +373,7 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
       rows.push({ id: seq, role: 'assistant', text: data.text, time, canRegenerate: false });
     }
     if (type === 'turn/start') {
+      history.clear();
       previousAnswer = answerId;
       answerId = continuationOf = undefined;
       outcome = null;
@@ -460,7 +459,8 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
       if (data.name === SEARCH_TOOL || data.name === 'web_fetch') web.set(data.callId, data.name);
       if (data.name === PYTHON_TOOL) python.add(data.callId);
       if (data.name === NATIVE_TOOL || data.name === 'imagegen') native.add(data.callId);
-      if ([HISTORY_TOOL, 'search_chats', 'read_chat_excerpt', 'search_project'].includes(data.name)) history.add(data.callId);
+      // Older transcripts still need the recorded tool/result metadata to resolve citations.
+      if (['search_chats', 'read_chat_excerpt', 'search_project', 'search_chat_history'].includes(data.name)) history.add(data.callId);
       if (artifactTools.has(data.name)) artifactCalls.add(data.callId);
       if (scheduleTools.has(data.name)) scheduleCalls.add(data.callId);
       const display = toolDescriptions.get(data.name);
@@ -476,16 +476,16 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
       if (artifact) rows.push({ id: seq, role: 'artifact', artifact });
       const scheduled = !data.message.isError && scheduleCalls.has(data.message.source.callId) && scheduleCard(data.meta);
       if (scheduled) rows.push({ id: seq, role: 'scheduled', task: scheduled });
+      if (!data.message.isError && turnStart && history.has(data.message.source.callId)) {
+        const sources = historySources(data.meta);
+        for (const source of sources) (turnStart.sources ??= new Map()).set(source.id, source);
+      }
       const row = tools.get(data.message.source.callId);
       if (!row) continue;
       row.status = data.message.isError ? 'failed' : 'completed';
       const sourceTool = web.get(data.message.source.callId);
       if (sourceTool && !data.message.isError && turnStart) {
         collectAnswerEvidence(evidence, sourceTool, data.meta, () => textOf(data.message));
-      }
-      if (!data.message.isError && turnStart && history.has(data.message.source.callId)) {
-        const sources = historySources(data.meta);
-        for (const source of sources) (turnStart.sources ??= new Map()).set(source.id, source);
       }
       if (!data.message.isError && python.has(data.message.source.callId)) {
         const meta = data.meta;

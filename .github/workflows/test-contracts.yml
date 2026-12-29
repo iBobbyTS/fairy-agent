@@ -20,20 +20,20 @@ jobs:
           cache: npm
           cache-dependency-path: |
             chat/package-lock.json
+            connector/package-lock.json
             model-management/package-lock.json
-            memory/package-lock.json
       - run: npm ci
         working-directory: chat
+      - run: npm ci
+        working-directory: connector
       - run: npm ci
         working-directory: model-management
       - run: ln -s ../chat/node_modules ambient/node_modules
       - run: ./fairy test --contracts
       - run: npm run check:ui --workspace agent-chat
         working-directory: chat
-      - run: npm ci
-        working-directory: memory
-      - run: npm test
-        working-directory: memory
+      - run: python3 -B -m unittest discover -s tests
+        working-directory: memory/services/memory
       - run: node --test ambient/test/service.test.mjs web-frontend/tests/artifact-text.test.mjs
       - run: node --test chat/services/chat/test/delegations.test.mjs chat/services/chat/test/model-projection.test.mjs
       - run: npm test

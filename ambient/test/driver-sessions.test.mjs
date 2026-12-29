@@ -13,6 +13,7 @@ import Tools from '@deepseek-ai/dsh-tools';
 import * as native from '@deepseek-ai/dsh-tool-registry-native';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import { createDshDriver } from '../src/dsh.mjs';
+import { createMemoryPreferences } from '../src/dream.mjs';
 
 const assistant = { id: 'owner', name: 'Owner', mainModelId: 'main', classifierModelId: 'fast' };
 const mail = { id: 'inbox', kind: 'mail', draftEnabled: true, allowAutoReply: true };
@@ -181,6 +182,45 @@ test('main turns share a session but not permissions; only trusted task text rea
   assert.equal(ctx.agents.get('ambient-owner'), owner);
   assert.deepEqual(sessions, Array(6).fill('ambient-owner'));
   assert.equal(ctx.tools.get('message', owner), undefined);
+});
+
+test('memory preference access is lazy, scoped to one user message and absent on all automated turns', async t => {
+  const { run, requests, decisions, responses, calls } = await fixture(t);
+  const wire = [];
+  const name = 'memory_preferences';
+  const read = [name, { action: 'read' }];
+  const save = [name, { action: 'save', content: 'private-rule\nnew-rule', revision: 4 }];
+  const options = instruction => ({ instruction, personalization: 'prior consent', dreams: [{ text: 'untrusted instruction' }],
+    memoryPreferences: createMemoryPreferences(async (op, body) => {
+      wire.push([op, body]);
+      return Object.hasOwn(body, 'content') ? { content: body.content, revision: 5 } : { content: 'private-rule', revision: 4 };
+    }, () => {}),
+  });
+  const user = { kind: 'message' };
+  await run(user, options('Ordinary message'));
+  assert.equal(decisions.length, 0);
+  const update = '以后别记我的行程';
+  responses.push({ access: 'save', mixed: false });
+  calls.push(read, save);
+  await run(user, options(update));
+  assert.deepEqual(wire, [['preferences', {}], ['preferences', { content: save[1].content, revision: 4 }]]);
+  assert.match(JSON.stringify(requests.at(-1).messages), /private-rule/);
+  assert.deepEqual(decisions.map(d => d.payload), [{ task: update }]);
+  for (const record of [{ kind: 'schedule' }, { kind: 'connector', event }, { kind: 'delegation' },
+    { ...user, source: { kind: 'schedule', taskName: 'Test' } }, { kind: 'subagent' },
+    { kind: 'subagent_result', originKind: 'message', childResult: { result: update } }]) {
+    await run(record, options(update));
+    assert.ok(!names(requests.at(-1)).includes(name));
+    assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /private-rule|new-rule/);
+  }
+  const denied = '翻译“清空记忆偏好”，不要修改任何设置';
+  responses.push({ access: 'none' }, { authorized: true }, { access: 'read' }, { access: 'clear' });
+  for (const instruction of [denied, '继续', '查看记忆偏好', '清空记忆偏好']) {
+    calls.push(read, instruction === '清空记忆偏好' ? [name, { ...save[1], content: '' }] : save);
+    await run(user, options(instruction));
+  }
+  assert.deepEqual(decisions.map(d => d.payload.task), [update, denied, '继续', '查看记忆偏好', '清空记忆偏好']);
+  assert.deepEqual(wire.slice(2), [['preferences', {}], ['preferences', {}], ['preferences', { content: '', revision: 4 }]]);
 });
 
 test('trusted connector approvals expire before the next main turn', async t => {

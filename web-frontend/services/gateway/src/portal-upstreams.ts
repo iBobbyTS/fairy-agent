@@ -10,20 +10,18 @@ interface Upstream {
 
 export interface PortalUpstreams {
   chat: Upstream;
-  memory: Upstream;
   ambient: Upstream;
   connector: Upstream;
 }
 
 const definitions = {
   chat: {prefix: '/api/chat', module: '/__portal/chat.js'},
-  memory: {prefix: '/api/shared/memory'},
   ambient: {prefix: '/api/ambient'},
   connector: {prefix: '/api/connectors'},
 };
 const connectorCallback = /^\/api\/connectors\/(outlook|gmail|google-chat)\/callback$/;
 const legacyApiPrefixes = ['/api/devices', '/api/notifications', '/api/port-forward', '/api/platform/models'];
-const privateMemoryPath = /^\/v1\/(?:memories|retrieve)(?:\/|$)/i;
+const privateMemoryPath = /^\/(?:admin|v1\/(?:dream|memories|retrieve[^/]*))(?:\/|$)/i;
 const safePath = /^(?:\/[A-Za-z0-9._~-]+)*\/?$/;
 const chatMethods = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'];
 const requestHeaders = ['accept', 'content-type', 'last-event-id', 'range', 'if-range', 'if-match', 'if-none-match', 'if-modified-since', 'if-unmodified-since'];
@@ -64,10 +62,9 @@ export function createPortalUpstreams(env: WorkerEnv, url: URL, hasDeviceProxy: 
   const production = url.protocol === 'https:' && url.hostname === env.APP_HOST;
   const nas = production ? env.NAS_CHAT : undefined;
   const chatPrefix = local && env.PORTAL_CHAT_API_PREFIX || definitions.chat.prefix;
-  const memoryPrefix = local && env.PORTAL_MEMORY_API_PREFIX || definitions.memory.prefix;
-  const valid = !overlaps(chatPrefix, memoryPrefix) && [chatPrefix, memoryPrefix].every(prefix =>
-    /^\/api(?:\/[a-z0-9-]+)+$/.test(prefix) &&
-      ![...legacyApiPrefixes, definitions.ambient.prefix, definitions.connector.prefix].some(legacy => overlaps(prefix, legacy)));
+  const valid = /^\/api(?:\/[a-z0-9-]+)+$/.test(chatPrefix) &&
+    ![...legacyApiPrefixes, '/api/shared', definitions.ambient.prefix, definitions.connector.prefix]
+      .some(prefix => overlaps(chatPrefix, prefix));
   return {
     chat: {
       ...definitions.chat,
@@ -75,11 +72,6 @@ export function createPortalUpstreams(env: WorkerEnv, url: URL, hasDeviceProxy: 
       base: nas ? new URL('http://127.0.0.1:8781/api/chat')
         : local && valid ? upstreamBase(env.PORTAL_CHAT_UPSTREAM_BASE, url.origin) : undefined,
       binding: nas,
-    },
-    memory: {
-      ...definitions.memory,
-      prefix: valid ? memoryPrefix : definitions.memory.prefix,
-      base: local && valid ? upstreamBase(env.PORTAL_MEMORY_UPSTREAM_BASE, url.origin) : undefined,
     },
     ambient: {
       ...definitions.ambient,
@@ -100,13 +92,6 @@ export function createPortalUpstreams(env: WorkerEnv, url: URL, hasDeviceProxy: 
 
 function jsonError(status: number, code: string, headers?: Record<string, string>) {
   return Response.json({error: code}, {status, headers: {'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...headers}});
-}
-
-function memoryMethods(path: string) {
-  if (path === '/memories') return ['GET'];
-  if (/^\/memories\/[A-Za-z0-9_-]+\/disable$/.test(path)) return ['POST'];
-  if (/^\/memories\/[A-Za-z0-9_-]+$/.test(path)) return ['DELETE'];
-  return [];
 }
 
 function ambientMethods(path: string) {
@@ -172,9 +157,9 @@ export async function portalApi(request: Request, url: URL, upstreams: PortalUps
   const [name, {prefix, base, binding, token}] = entry;
   const interop = name === 'ambient' || name === 'connector';
   const path = url.pathname.slice(prefix.length);
-  const allowed = name === 'memory' ? memoryMethods(path) : name === 'ambient' ? ambientMethods(path)
+  const allowed = name === 'ambient' ? ambientMethods(path)
     : name === 'connector' ? connectorMethods(path) : chatMethods;
-  if (!allowed.length || !safePath.test(path)) return jsonError(404, 'not_found');
+  if (!allowed.length || !safePath.test(path) || privateMemoryPath.test(path)) return jsonError(404, 'not_found');
   if (!allowed.includes(request.method)) return jsonError(405, 'method_not_allowed', {allow: allowed.join(', ')});
   if (!base || (interop && !token)) return jsonError(503, 'not_configured');
 
@@ -197,8 +182,6 @@ export async function portalApi(request: Request, url: URL, upstreams: PortalUps
   const assertion = name === 'chat' && binding && request.headers.get('cf-access-jwt-assertion');
   if (assertion) headers.set('cf-access-jwt-assertion', assertion);
   headers.set('accept-encoding', 'identity');
-  // Shared validates the management Origin against the Host that fetch supplies.
-  if (name === 'memory' && !readOnly) headers.set('origin', target.origin);
   const connection = new AbortController();
   const upload = name === 'chat' && request.method === 'POST' &&
     (path === '/files' || /^\/collections\/[0-9a-f-]+\/sources$/.test(path));

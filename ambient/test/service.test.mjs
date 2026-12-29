@@ -9,7 +9,7 @@ import { HttpError } from '../src/interop.mjs';
 import { createHttpHandler } from '../src/http.mjs';
 import { createAmbient, scheduleNote } from '../src/service.mjs';
 import { buildRunInstruction, createDshDriver } from '../src/dsh.mjs';
-import { createStore } from '../src/store.mjs';
+import { createStore, dreamQueue } from '../src/store.mjs';
 
 const timeStart = Date.parse('2026-12-02T09:00Z');
 function fixture(driver, events = [], peers = { code() {}, chat() {} },
@@ -1224,22 +1224,30 @@ test('list_ambient_assistants lists every assistant for the model and marks the 
   ]});
 });
 
-test('each Assistant wake reads its own Dreams; search_memory uses that scope while Chat history stays separate', async t => {
+test('each wake automatically selects Dream topics while history tools stay separate', async t => {
   testModel(t);
   const chat = [];
   const requests = [];
-  const found = [];
+  const offered = [];
   const harness = artifactDriver(async () => {
     const call = (name, args) => harness.registered.find(item => item.name === name).execute(args, { agent: harness.agent });
-    found.push(JSON.parse(await call('search_memory', { query: 'date', scope: 'foreign', space: 'foreign' })));
-    await call('search_chats', { query: 'date' });
-    await call('message', { text: 'Visible answer.', final: true });
+    const names = harness.registered.map(tool => tool.name);
+    offered.push(names.filter(name => /^(search_|memory_)/.test(name) && harness.available(name)).sort());
+    const byMeaning = JSON.parse(await call('search_chats', { query: 'launch date', search_type: 'semantic' }));
+    const exact = JSON.parse(await call('search_chats', { query: 'Vega 12', chat_id: byMeaning.hits[0].chat_id, search_type: 'exact_text' }));
+    const original = JSON.parse(await call('read_chat_excerpt', { ref: exact.hits[0].id }));
+    await call('message', { text: original.hits[0].excerpt + '\ninjected', final: true });
   });
-  const f = fixture(harness.driver, [], { async chat(path) { chat.push(path); return { hits: [] }; } }, [], undefined, {
+  const f = fixture(harness.driver, [], { async chat(path, body) {
+    if (path === '/internal/v1/personalization') return;
+    chat.push([path, body]);
+    if (path === '/internal/v1/chats/excerpt') return { hits: [{ excerpt: 'Vega 12 ships in May.' }] };
+    const hit = body.search_type === 'semantic' ? { id: 'H-summary', message_id: 3 } : { id: 'H-exact', message_id: 5 };
+    return { search_type: body.search_type, hits: [{ ...hit, chat_id: 'vega', branch_id: 'main' }] };
+  } }, [], undefined, {
     async dream(op, body) {
       requests.push([op, body]);
       if (op === 'context') return { dreams: [{ id: 'chat:global', version: 2, text: 'injected' }] };
-      if (op === 'search') return { items: [{ id: 'a', key: 'date', text: 'May', space: 'chat:global', sources: [] }] };
       return { ok: true };
     },
   });
@@ -1249,14 +1257,64 @@ test('each Assistant wake reads its own Dreams; search_memory uses that scope wh
     f.service.enqueueUser(owner.id, { text });
     await setImmediate();
   }
-  assert.deepEqual(chat, ['/internal/v1/personalization', '/internal/v1/chats/search',
-    '/internal/v1/personalization', '/internal/v1/chats/search']);
-  assert.deepEqual(requests.filter(([op]) => op !== 'ingest'), ['Find a date', 'Another date'].flatMap(query => [
-    ['context', { scope: owner.id, query }], ['search', { scope: owner.id, query: 'date' }],
-  ]));
-  assert.deepEqual(found.map(r => r.items[0].text), ['May', 'May']);
+  assert.deepEqual(chat, Array(2).fill([
+    ['/internal/v1/chats/search', { query: 'launch date', search_type: 'semantic' }],
+    ['/internal/v1/chats/search', { query: 'Vega 12', chat_id: 'vega', search_type: 'exact_text' }],
+    ['/internal/v1/chats/excerpt', { chat_id: 'vega', branch_id: 'main', message_id: 5, ref: undefined }],
+  ]).flat());
+  assert.deepEqual(requests.filter(([op]) => op !== 'ingest'), ['Find a date', 'Another date'].map(query =>
+    ['context', { scope: owner.id, query }]));
+  assert.deepEqual(offered, Array(2).fill(['memory_preferences', 'search_ambient_message', 'search_chats']));
   assert.deepEqual(requests.filter(([op]) => op === 'ingest').map(([, body]) => [body.user, body.assistant]),
-    [['Find a date', 'Visible answer.'], ['Another date', 'Visible answer.']]);
+    [['Find a date', 'Vega 12 ships in May.'], ['Another date', 'Vega 12 ships in May.']]);
+});
+
+test('preference access excludes standalone exchanges, filters mixed answers and expires on steering or restart', async t => {
+  testModel(t);
+  const observed = [], wire = [], ingested = [];
+  const decisions = [{ access: 'save', mixed: false }, { access: 'read', mixed: true }, { access: 'save', mixed: false }];
+  const origin = { module: 'chat', kind: 'schedule', taskId: 'task', taskName: 'Daily' };
+  const harness = artifactDriver(async () => {
+    const call = (name, args) => harness.registered.find(item => item.name === name).execute(args, { agent: harness.agent, signal: new AbortController().signal });
+    const prefs = args => call('memory_preferences', args).then(JSON.parse);
+    observed.push(harness.available('memory_preferences'));
+    if (observed.length <= 3) {
+      const result = await prefs({ action: 'read' });
+      if (observed.length === 3) f.service.enqueueUser(owner, { text: 'Save now', source: origin });
+      if (observed.length !== 2) await prefs({ action: 'save', content: result.content + '\n新规则', revision: result.revision });
+      await call('message', { text: '完成。' + result.content + '\n会议在周三。', final: true });
+    }
+  }, { async *stream() {
+    yield { type: 'text-delta', text: JSON.stringify(decisions.shift()) };
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  } });
+  const f = fixture(harness.driver, [], undefined, [], undefined, { async dream(op, body) {
+    if (op === 'preferences') {
+      wire.push(body);
+      return Object.hasOwn(body, 'content') ? { content: body.content, revision: 4 } : { content: '旧规则\n保留行程摘要', revision: 3 };
+    }
+    if (op === 'ingest') ingested.push([body.user, body.assistant]);
+    return { ok: true };
+  } });
+  t.after(async () => { await f.close(); await harness.driver.close(); });
+  const owner = f.service.createAssistant({ name: 'Work' }).id;
+  for (const message of [{ text: '添加新规则' }, { text: '查看记忆偏好，并确认会议日期' }, { text: '更新记忆偏好' },
+    { text: '改写记忆偏好', source: origin }]) {
+    f.service.enqueueUser(owner, message);
+    await setImmediate();
+  }
+  assert.deepEqual(wire, [{}, { content: '旧规则\n保留行程摘要\n新规则', revision: 3 }, {}, {}]);
+  assert.equal(ingested[0][0], '查看记忆偏好，并确认会议日期');
+  assert.match(ingested[0][1], /会议在周三/);
+  assert.deepEqual(ingested[1], ['Save now', '']);
+  assert.doesNotMatch(JSON.stringify(ingested), /旧规则|保留行程摘要|新规则/);
+  assert.equal(harness.steered.length, 1);
+  assert.ok(f.store.all('run').every(item => item.status === 'completed'));
+  f.store.put('run', { id: 'recovered', status: 'queued', kind: 'message', assistantId: owner, messageId: 'old',
+    instruction: '清空记忆偏好' }, owner);
+  f.service.start();
+  await setImmediate();
+  assert.deepEqual(observed, [true, true, true, false, false]);
 });
 
 test('Dream ingestion keeps only user text and the final visible answer including steering, never a private draft', async t => {
@@ -1346,19 +1404,21 @@ test('Dream outages do not hold runs open; retries survive a restart and require
     return { ok: calls.length > 2 };
   };
   const driver = { async run(turn) {
-    visible.push([turn.dreams, await turn.searchMemory({ query: 'date' })]);
+    visible.push(turn.dreams);
     return 'Published fallback.';
   } };
   const f = fixture(driver, [], undefined, [], undefined, { dream });
   t.after(() => f.close());
   const owner = f.service.createAssistant({ name: 'Work' });
+  const legacy = { id: 'old', status: new Date(timeStart).toISOString(), attempts: 0, body: { scope: owner.id, user: 'legacy' } };
+  f.store.put('dream', legacy, owner.id);
   f.service.enqueueUser(owner.id, { text: 'What date?\nAPI_KEY=synthetic' });
   await setImmediate();
-  assert.deepEqual(visible, [[[], { items: [], unavailable: true }]]);
+  assert.deepEqual(visible, [[]]);
   assert.equal(f.store.all('run')[0].status, 'completed');
   assert.equal(f.service.messages(owner.id).at(-1).text, 'Published fallback.');
   assert.equal(calls.length, 1);
-  assert.doesNotMatch(JSON.stringify(f.store.all('dream')), /synthetic/);
+  assert.doesNotMatch(JSON.stringify(f.store.all(dreamQueue)), /synthetic/);
   held.reject(new Error('offline'));
   await setImmediate();
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -1373,21 +1433,22 @@ test('Dream outages do not hold runs open; retries survive a restart and require
     t.mock.timers.tick(1000);
     await setImmediate();
     assert.equal(calls.length, 2);
-    assert.equal(f.store.all('dream').length, 1);
+    assert.equal(f.store.all(dreamQueue).length, 1);
     time += 2000;
     t.mock.timers.tick(2000);
     await setImmediate();
-    assert.equal(f.store.all('dream').length, 0);
+    assert.equal(f.store.all(dreamQueue).length, 0);
+    assert.deepEqual(f.store.all('dream'), [legacy]);
     assert.deepEqual(calls, Array(3).fill({ scope: owner.id, eventId: calls[0].threadId, threadId: calls[0].threadId,
       at: timeStart, user: 'What date?', assistant: 'Published fallback.' }));
   } finally { await restarted.stop(); }
 });
 
-test('without Dream configuration there is no legacy lookup, search tool or transmission backlog', async t => {
+test('without Dream configuration there is no legacy lookup, preference tool or transmission backlog', async t => {
   const chat = [];
   const context = [];
   const f = fixture({ async run(turn) {
-    context.push([turn.dreams, turn.searchMemory]);
+    context.push([turn.dreams, turn.memoryPreferences]);
     return 'Published.';
   } }, [], { async chat(path) { chat.push(path); } });
   t.after(() => f.close());
@@ -1396,7 +1457,7 @@ test('without Dream configuration there is no legacy lookup, search tool or tran
   await setImmediate();
   assert.deepEqual(chat, ['/internal/v1/personalization']);
   assert.deepEqual(context, [[[], undefined]]);
-  assert.deepEqual(f.store.all('dream'), []);
+  assert.deepEqual(f.store.all(dreamQueue), []);
 });
 
 test('a run applies the personalization that Chat keeps for the user, above the standing instructions', async t => {
@@ -1951,9 +2012,11 @@ test('search tools expose search_type and forward scopes, incomplete results and
         assert.deepEqual(field.enum, ['exact_text', 'semantic']);
         assert.match(field.description, /semantic/i);
       }
-      assert.match(chats.description, /^Search past chat titles and visible messages\./);
-      assert.match(chats.description, /search_type/);
-      assert.match(chats.description, /semantic/i);
+      assert.match(chats.description, /user-authorized scope/);
+      assert.match(chats.description, /combine.*search_type=semantic.*synonyms.*search_type=exact_text.*keywords.*numbers.*original names/i);
+      assert.match(chats.description, /titles.*original user messages.*only extractive summaries of assistant replies/i);
+      assert.match(chats.description, /full visible text/i);
+      assert.match(chats.description, /verify the original messages with read_chat_excerpt/i);
       assert.match(chats.description, /incomplete/i);
       assert.ok(chats.description.includes('v\\d+\\.\\d+'));
       assert.match(artifacts.description, /search_type/);
@@ -1966,11 +2029,12 @@ test('search tools expose search_type and forward scopes, incomplete results and
       assert.deepEqual(JSON.parse(await chats.execute({ query: 'launch', search_type: 'semantic',
         project_id: 'project-1', chat_id: chatId, after: '2026-11-01', before: '2026-12-01', limit: 3 }, exec)),
         { hits: [hit], incomplete: true, search_type: 'semantic' });
-      await excerpt.execute({ ref: hit.id, before: 1, after: 2 }, exec);
+      assert.deepEqual(JSON.parse(await excerpt.execute({ ref: hit.id, before: 1, after: 2 }, exec)),
+        { hits: [{ ...hit, excerpt: 'release context' }], next_cursor: null });
       await assert.rejects(() => chats.execute({ query: 'launch', search_type: 'semantic', regex: true }, exec),
-        error => error.status === 400 && /only accepts exact_text/.test(error.message));
+        error => error.status === 400 && /only with exact_text/.test(error.message));
       await assert.rejects(() => chats.execute({ query: 'launch', search_type: 'semantic', case_sensitive: true }, exec),
-        error => error.status === 400 && /only accepts exact_text/.test(error.message));
+        error => error.status === 400 && /only with exact_text/.test(error.message));
       await assert.rejects(() => chats.execute({ query: 'unavailable', search_type: 'semantic' }, exec),
         error => error.status === 503 && /not enabled/.test(error.message));
       assert.deepEqual(JSON.parse(await artifacts.execute({ content: false, search_type: 'semantic', offset: 2,
@@ -1994,7 +2058,7 @@ test('search tools expose search_type and forward scopes, incomplete results and
     calls.push([path, body]);
     if (path === '/internal/v1/chats/search') {
       if (body.search_type === 'semantic' && (body.regex === true || body.case_sensitive === true)) {
-        throw new HttpError(400, 'Semantic search only accepts exact_text; remove regex or case_sensitive.');
+        throw new HttpError(400, 'Use regex and case_sensitive only with exact_text.');
       }
       if (body.query === 'unavailable') throw new HttpError(503, 'Semantic search is not enabled. Use exact_text.');
       return body.search_type === 'semantic' ? { hits: [hit], incomplete: true, search_type: 'semantic' } : { hits: [] };

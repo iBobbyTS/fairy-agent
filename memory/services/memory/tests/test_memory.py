@@ -1,172 +1,97 @@
 import json
-import tempfile
 import unittest
-from contextlib import closing, contextmanager
+from contextlib import closing
 from http.client import HTTPConnection
-from pathlib import Path
 from threading import Thread
+from unittest.mock import Mock
 
-from memory import CHAT_SCOPE, DEFAULT_ADMIN_ORIGIN, PRIVATE_SCOPE, MemoryServer, MemoryStore
+from dream_api import DreamAPI
+from dreams import PreferenceConflict
+from memory import MemoryServer
 
 
-TOKEN = "test-chat-credential"
-ADMIN_HOST = "127.0.0.1:8782"
+CHAT = "Bearer " + "chat" * 8
+JSON = ("Content-Type", "application/json")
+AUTH = ("Authorization", CHAT)
 
 
 class MemoryHTTPTest(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.db_path = Path(temp.name) / "memory.sqlite3"
+        self.store = Mock()
+        api = DreamAPI(self.store, {"chat": "chat" * 8})
+        server = MemoryServer(("127.0.0.1", 0), api)
+        self.port = server.server_port
+        reader = Thread(target=server.serve_forever, args=(0.01,))
+        reader.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(reader.join)
+        self.addCleanup(server.shutdown)
 
-    @contextmanager
-    def running_server(self):
-        store = MemoryStore(self.db_path)
-        with MemoryServer(("127.0.0.1", 0), store, TOKEN, DEFAULT_ADMIN_ORIGIN) as server:
-            self.port = server.server_port
-            thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
-            thread.start()
-            try:
-                yield store
-            finally:
-                server.shutdown()
-                thread.join()
-
-    def request(self, method, path, data=None, *, token=None, origin=None, host=ADMIN_HOST):
-        headers = {"Host": host}
-        if data is not None:
-            headers["Content-Type"] = "application/json"
-        if token is not None:
-            headers["Authorization"] = f"Bearer {token}"
-        if origin is not None:
-            headers["Origin"] = origin
+    def request(self, method, path, *headers, body=b""):
         with closing(HTTPConnection("127.0.0.1", self.port, timeout=3)) as connection:
-            connection.request(method, path, None if data is None else json.dumps(data), headers)
+            connection.putrequest(method, path)
+            for key, value in headers:
+                connection.putheader(key, value)
+            connection.endheaders(body)
             response = connection.getresponse()
-            body = response.read()
-            if response.getheader("Content-Type", "").startswith("application/json"):
-                body = json.loads(body)
-            return response.status, body
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            self.assertIsNone(response.getheader("Access-Control-Allow-Origin"))
+            if response.status == 401:
+                self.assertEqual(response.getheader("WWW-Authenticate"), "Bearer")
+            return response.status, json.load(response)
 
-    def save(self, content, source_ref):
-        status, item = self.request("POST", "/v1/memories", {"content": content, "sourceRef": source_ref}, token=TOKEN)
-        self.assertEqual(status, 200, item)
-        return item
+    def test_health_is_read_only_and_needs_no_credentials_or_store(self):
+        self.assertEqual(self.request("GET", "/health"), (200, {"ok": True}))
+        self.assertEqual(self.request("POST", "/health", AUTH)[0], 405)
+        self.assertEqual(self.request("GET", "/v1/dream/spaces", AUTH)[0], 405)
+        self.store.request.assert_not_called()
 
-    def retrieve(self, query):
-        status, body = self.request("POST", "/v1/retrieve", {"query": query}, token=TOKEN)
-        self.assertEqual(status, 200, body)
-        return body["items"]
+    def test_retired_routes_are_not_served_even_to_owner(self):
+        item = "/admin/memories/" + "a" * 32
+        for method, path in (
+            ("GET", "/"), ("GET", "/standalone.js"), ("GET", "/memory-ui.js"), ("GET", "/memory-ui.css"),
+            ("GET", "/admin/memories"), ("POST", item + "/disable"), ("DELETE", item),
+            ("POST", "/v1/memories"), ("POST", "/v1/retrieve"), ("POST", "/v1/retrieve/chat"),
+        ):
+            with self.subTest(method=method, path=path):
+                self.assertEqual(self.request(method, path, AUTH)[0], 404)
+        self.store.request.assert_not_called()
 
-    def test_service_identity_limits_reads_and_writes_to_chat(self):
-        with self.running_server() as store:
-            private = store.save(PRIVATE_SCOPE, "message:42", "Fixture red notebook")
-            chat = self.save("Fixture oat milk", "message:42")
-            self.assertNotEqual(chat["id"], private["id"])
-            self.assertEqual(self.retrieve("FIXTURE"), [chat])
-            self.assertEqual(self.retrieve("red notebook"), [])
+    def test_only_one_valid_authorization_header_is_accepted(self):
+        for credentials in ((), (("Authorization", "Basic other"),), (AUTH, AUTH),
+                            (AUTH, ("Authorization", "Bearer " + "code" * 8))):
+            with self.subTest(headers=len(credentials)):
+                self.assertEqual(self.request("POST", "/v1/dream/spaces", *credentials)[0], 401)
+        self.store.request.assert_not_called()
 
-            status, listing = self.request("GET", "/admin/memories")
-            self.assertEqual(status, 200)
-            self.assertCountEqual(listing["items"], [
-                dict(chat, scope=CHAT_SCOPE, enabled=True),
-                dict(private, scope=PRIVATE_SCOPE, enabled=True),
-            ])
+    def test_preferences_require_an_authenticated_post(self):
+        path = "/v1/dream/preferences"
+        self.assertEqual(self.request("GET", path, AUTH)[0], 405)
+        self.assertEqual(self.request("POST", path)[0], 401)
+        self.assertEqual(self.request("POST", path, AUTH, AUTH)[0], 401)
+        self.store.request.assert_not_called()
 
-            for path, body in (
-                ("/v1/retrieve", {"query": "fixture"}),
-                ("/v1/memories", {"content": "forged", "sourceRef": "message:43"}),
-            ):
-                with self.subTest(path=path):
-                    self.assertEqual(self.request("POST", path, body)[0], 401)
-                    self.assertEqual(self.request("POST", path, body, token="wrong")[0], 401)
-                    self.assertEqual(self.request("POST", path, dict(body, scope=PRIVATE_SCOPE), token=TOKEN)[0], 400)
-            self.assertEqual(self.request("GET", "/admin/memories")[1], listing)
+    def test_preferences_errors_never_expose_private_details(self):
+        for error, status in ((ValueError, 400), (PreferenceConflict, 409), (RuntimeError, 503)):
+            with self.subTest(error=error):
+                self.store.request.side_effect = error("private details")
+                body = b'{"content":"","revision":0}'
+                actual, response = self.request("POST", "/v1/dream/preferences", AUTH, JSON,
+                                                ("Content-Length", str(len(body))), body=body)
+                self.assertEqual(actual, status)
+                self.assertNotIn("private", str(response))
 
-    def test_disable_survives_retry_and_restart_then_delete_removes_record(self):
-        with self.running_server():
-            item = self.save("Favorite fixture", "message:1")
-            active = self.save("Second fixture", "message:2")
-            self.assertEqual(self.save("Conflicting retry", "message:1"), item)
-            self.assertEqual(self.retrieve("fixture favorite"), [item, active])
-
-            path = f"/admin/memories/{item['id']}"
-            self.assertEqual(self.request("POST", path + "/disable", origin=DEFAULT_ADMIN_ORIGIN), (204, b""))
-            self.assertEqual(self.save("Favorite fixture", "message:1"), item)
-            self.assertEqual(self.retrieve("fixture"), [active])
-
-        with self.running_server():
-            self.assertEqual(self.retrieve("fixture"), [active])
-            status, body = self.request("GET", "/admin/memories")
-            self.assertEqual(status, 200)
-            self.assertEqual(body["items"], [
-                dict(item, scope=CHAT_SCOPE, enabled=False),
-                dict(active, scope=CHAT_SCOPE, enabled=True),
-            ])
-            self.assertEqual(self.request("DELETE", path, origin=DEFAULT_ADMIN_ORIGIN), (204, b""))
-            self.assertEqual(self.request("GET", "/admin/memories")[1]["items"], [dict(active, scope=CHAT_SCOPE, enabled=True)])
-
-        with self.running_server() as store:
-            body = {"content": "Favorite fixture", "sourceRef": "message:1"}
-            self.assertEqual(self.request("POST", "/v1/memories", body, token=TOKEN)[0], 410)
-            self.assertEqual(self.retrieve("favorite"), [])
-            other_scope = store.save(PRIVATE_SCOPE, "message:1", "Same source label in another scope")
-            self.assertIsNotNone(other_scope)
-            self.assertNotEqual(self.save("Favorite fixture", "message:3")["id"], item["id"])
-
-    def test_retrieves_chinese_fragments_and_mixed_queries(self):
-        with self.running_server():
-            item = self.save("我早上喝燕麦奶，喜欢无糖OatMilk。", "message:1")
-            other = self.save("我还喝豆奶。", "message:2")
-            self.assertEqual(self.retrieve("燕麦奶"), [item])
-            self.assertEqual(self.retrieve("燕麦奶ＯａｔＭｉｌｋ"), [item])
-            self.assertEqual(self.retrieve("燕麦奶 豆奶"), [item, other])
-            self.assertEqual(self.retrieve("燕麦豆奶"), [])
-
-    def test_chat_retrieval_limits_memory_to_the_branch_and_explicit_shares(self):
-        one = "11111111-1111-1111-1111-111111111111"
-        two = "22222222-2222-2222-2222-222222222222"
-        three = "33333333-3333-3333-3333-333333333333"
-        current = f"{one}/{one}"
-        path = "/v1/retrieve/chat"
-        body = {"query": "fixture", "branch": current, "includeShared": False}
-        with self.running_server() as store:
-            mine = self.save("Fixture current", f"chat:{current}/message")
-            self.save("Fixture sibling", f"chat:{one}/{two}/message")
-            other = self.save("Fixture other thread", f"chat:{two}/{three}/message")
-            self.save("Fixture legacy unscoped", "message:1")
-            shared = self.save("Fixture shared", f"chat-shared:{two}/{three}/shared")
-            store.save(PRIVATE_SCOPE, f"chat-shared:{two}/{three}/private", "Fixture private")
-
-            self.assertEqual(self.request("POST", path, body, token=TOKEN), (200, {"items": [mine]}))
-            self.assertEqual(self.request("POST", path, dict(body, branch=f"{two}/{three}"), token=TOKEN),
-                             (200, {"items": [other]}))
-            status, result = self.request("POST", path, dict(body, includeShared=True), token=TOKEN)
-            self.assertEqual(status, 200)
-            self.assertCountEqual(result["items"], [mine, shared])
-            self.assertEqual(self.request("POST", path, dict(body, branch="*"), token=TOKEN)[0], 400)
-            self.assertEqual(self.request("POST", path, dict(body, includeShared="false"), token=TOKEN)[0], 400)
-            self.assertEqual(self.request("POST", path, body)[0], 401)
-
-    def test_management_checks_host_and_write_origin_separately_from_service_token(self):
-        with self.running_server():
-            item = self.save("Oat milk", "message:1")
-            path = f"/admin/memories/{item['id']}"
-            for method, url in (("POST", path + "/disable"), ("DELETE", path)):
-                with self.subTest(method=method):
-                    self.assertEqual(self.request(method, url, token=TOKEN)[0], 403)
-                    self.assertEqual(self.request(method, url, origin="null")[0], 403)
-                    self.assertEqual(self.request(method, url, origin="http://127.0.0.1:8000")[0], 403)
-                    self.assertEqual(self.request(method, url, origin=DEFAULT_ADMIN_ORIGIN, host="rebind.test:8782")[0], 403)
-            self.assertEqual(self.request("GET", "/admin/memories", host="rebind.test:8782")[0], 403)
-            self.assertEqual(self.request("GET", "/admin/memories", origin="http://other.test")[0], 403)
-            self.assertEqual(self.retrieve("oat"), [item])
-
-            for asset in ("/", "/standalone.js", "/memory-ui.js", "/memory-ui.css"):
-                status, body = self.request("GET", asset)
-                self.assertEqual(status, 200)
-                self.assertNotIn(TOKEN.encode(), body)
-                self.assertNotIn(b"MEMORY_SERVICE_TOKEN", body)
+    def test_json_boundaries_are_enforced_before_dispatch(self):
+        length = ("Content-Length", "2")
+        for headers, status in (
+            ((), 415), ((JSON,), 400), ((JSON, length, length), 400),
+            ((JSON, ("Content-Length", "-1")), 400),
+            ((JSON, ("Content-Length", str(320 * 1024 + 1))), 413),
+        ):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.request("POST", "/v1/dream/spaces", AUTH, *headers)[0], status)
+        self.assertEqual(self.request("POST", "/v1/dream/spaces", AUTH, JSON, length, body=b"{{")[0], 400)
+        self.store.request.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -5,16 +5,6 @@ services:
       fairy-services:
         aliases: [fairy-memory]
     environment:
-      DREAM_CHAT_TOKEN: ${DREAM_CHAT_TOKEN:-}
-      DREAM_AMBIENT_TOKEN: ${DREAM_AMBIENT_TOKEN:-}
-      DREAM_CODE_TOKEN: ${DREAM_CODE_TOKEN:-}
-      DREAM_API_KEY: ${DREAM_API_KEY:-}
-      DREAM_API_URL: ${DREAM_API_URL:-}
-      DREAM_MODEL: ${DREAM_MODEL:-}
-      DREAM_REASONING_EFFORT: ${DREAM_REASONING_EFFORT:-}
-      DREAM_EMBEDDING_URL: ${DREAM_EMBEDDING_URL:-}
-      DREAM_EMBEDDING_MODEL: ${DREAM_EMBEDDING_MODEL:-qwen3.7-text-embedding}
-      DREAM_EMBEDDING_KEY: ${DREAM_EMBEDDING_KEY:-}
       MEMORY_MODEL_PROJECTION: /run/fairy-models/models.json
     volumes:
       - fairy-models_memory:/run/fairy-models:ro

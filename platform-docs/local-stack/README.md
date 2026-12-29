@@ -37,11 +37,11 @@ platform-docs/local-stack/fairy-stack.sh features --planned --json # 用稳定 I
 
 两种查询都不会启动、重建或重启服务。`features` 读取 `colima-fairy` 的运行容器，缺少相关容器时记为未知。`--planned` 需要已初始化的本机配置，沿用启动时的凭据渲染和 Compose 覆盖，在私有临时目录生成环境文件，用占位镜像标签和 CPU 范围解析配置，不覆盖现有 env。两者都支持 `--json`，只输出配置状态和原因，不输出凭据值。
 
-**开启表示满足对应的配置条件**，不检查镜像版本、账号授权、模型分配或服务可用性。HTTP 来源项只表示 Compose 已传入来源配置；Dream 指 Memory 至少配置了一个客户端令牌；Code 委派按 Chat 和 Ambient 两端都已配置计算。
+**开启表示满足对应的配置条件**，不检查镜像版本、账号授权、模型分配或服务可用性。HTTP 来源项只表示 Compose 已传入来源配置；Dream 指 Memory 至少配置了一个客户端令牌（预览只看现有设置，不会生成首次启动的令牌）；Code 委派按 Chat 和 Ambient 两端都已配置计算。
 
 从[配置模板](../config/features.example.yaml)创建 `platform-docs/config/features.local.yaml`，在 `switches` 下设置布尔项。预览后运行 `up` 生效。以下配置只用于本机，不修改 NAS。
 
-- **语义检索**：将可信的 HTTPS `CHAT_PROJECT_EMBEDDING_URL` 和可选 `CHAT_PROJECT_EMBEDDING_MODEL` 写入 `.fairy-stack/local.env`。密钥来自根 `.env` 的开发组。启用项目资料检索后，还可分别开启 `chat.file-search`、`chat.history-search`。这些配置会向模型服务发送查询和[既有内容](../../chat/services/chat/README.md#L190)，包括旧分支；先确认隐私范围和费用。
+- **语义检索**：将可信的 HTTPS `CHAT_PROJECT_EMBEDDING_URL` 和可选 `CHAT_PROJECT_EMBEDDING_MODEL` 写入 `.fairy-stack/local.env`。密钥来自根 `.env` 的开发组。启用项目资料检索后，还可分别开启 `chat.file-search`、`chat.history-search`。这些配置会向模型服务发送查询和[既有内容](../../chat/services/chat/README.md#L190)，包括旧分支；先确认隐私范围和费用。Chat 的 AI 搜索和 Agent 的语义查找需要 `chat.history-search`。历史向量只使用标题、用户可见消息与助手摘要；首次启用新版索引会重建派生向量，未启用不影响关键词搜索。
 - **断点续传**：没有 Access 身份的本机测试需在私有 YAML 中同时指定 `chat.resumable: true` 和 `chat.local-uploads: true`。后者仅在本机叠加层生效，不接受 Shell 或旧环境文件单独开启。仅在可信本机使用，不对局域网发布端口或转发到公网。
 - **隔离执行器**：私有 YAML 显式设置 `chat.exec` 和/或 `ambient.exec` 为 `true`。首次启动会构建任务镜像，并通过 `colima ssh` 在 `fairy` 虚拟机内以 root 设置独立的临时 systemd 服务和 ext4 稀疏工作盘。每端一个槽、1 GiB 工作盘和 1 GiB 总输入上限，仅挂载本端 Unix socket。任务断网，不使用 VMM 全局转发规则；构建可联网。探针失败时中止，不回退到宿主执行。`down` 停止受管执行器并保留卷与工作盘。虚拟机重启后重新执行 `up`。
 - **Code 委派**：在 `.fairy-stack/local.env` 配置 `FAIRY_CODE_URL=http://host.lima.internal:8790` 和独立随机 `FAIRY_CODE_TOKEN`，按[本机设备格式](../../web-frontend/README.md#local-code-delegation-optional)创建 `.fairy-stack/code-devices.json`（0600）。`up` 管理 Mac 回环网关，`status` 检查进程。只转交已受信设备的 DSH 注册工作区；生产 VPC 绑定不会自动出现在本机。
@@ -51,7 +51,7 @@ platform-docs/local-stack/fairy-stack.sh features --planned --json # 用稳定 I
 
 ## 工作方式
 
-**镜像跟源码走。** `up`、`build` 和 `restart` 构建前从单仓根运行 `node tools/shared.mjs sync`，功能预览不做同步。镜像标签按组件目录里 Git 跟踪及未忽略的新文件的路径、内容和可执行位计算，和单仓提交号无关。Chat 与 Web 还计入根 `packages/ui` 的共享源码和 `packages/contracts/chat.ts`，Memory 只额外计入 `packages/ui/colors.css`。Ambient 的标签同时包含 Chat 摘要，因为它依赖 Chat 的 `dsh-base` 和执行器。
+**镜像跟源码走。** `up`、`build` 和 `restart` 构建前从单仓根运行 `node tools/shared.mjs sync`，功能预览不做同步。镜像标签按组件目录里 Git 跟踪及未忽略的新文件的路径、内容和可执行位计算，和单仓提交号无关。Chat 与 Web 还计入根 `packages/ui` 的共享源码和 `packages/contracts/chat.ts`。Memory 仅构建 Python 服务，不消费共享 UI。Ambient 的标签同时包含 Chat 摘要，因为它依赖 Chat 的 `dsh-base` 和执行器。
 
 **沿用各组件的生产 Compose 文件。** 项目名、共享网络、数据卷和健康检查与 NAS 一致。本机差异只在 `compose/*.local.yaml`：
 
@@ -60,7 +60,7 @@ platform-docs/local-stack/fairy-stack.sh features --planned --json # 用稳定 I
 - 文档解析直接在 Chat 项目内运行，不经 VMM 转发。
 - 辅助服务使用全部 CPU。
 - 去掉 NAS 的每用户线程上限（`ulimits.nproc`）。它按用户名统计整台宿主，同用户的容器会互相挤占；本机用 Compose 文件里按容器生效的 `pids_limit`。
-- 服务端口发布到宿主回环地址，供 Portal 访问。
+- 对宿主发布的端口只绑定回环地址。Portal 通过 Chat 管理记忆，不直接访问 Memory。
 
 **共享资源自动创建。** 网络 `fairy-services`、内部网络 `fairy-models`，以及 Model management 写入的卷 `fairy-models_chat`、`fairy-models_ambient` 和 `fairy-models_memory`。
 
@@ -72,7 +72,8 @@ platform-docs/local-stack/fairy-stack.sh features --planned --json # 用稳定 I
 | --- | --- |
 | <http://localhost:8780> | Portal |
 | <http://127.0.0.1:8781/api/chat> | Chat API |
-| <http://127.0.0.1:8782> | Memory 管理页 |
+| <http://localhost:8780/#settings/memory> | Portal 记忆设置（经 Chat Host） |
+| <http://127.0.0.1:8782/health> | Dream 健康检查（启用时返回 `200 {"ok":true}`） |
 | <http://127.0.0.1:8783> | Model management 管理 API（需要 `MODEL_ADMIN_TOKEN`） |
 
 ## 本机配置和密钥
@@ -81,12 +82,13 @@ platform-docs/local-stack/fairy-stack.sh features --planned --json # 用稳定 I
 
 首次运行默认生成 `<单仓根>/.fairy-stack/local.env`（权限 0600，不进 Git），已有文件缺少 `FAIRY_CHAT_CONNECTOR_TOKEN` 时补一个独立随机值供 Chat 与 Connector 共用。可用 `FAIRY_STACK_HOME` 指定本机状态目录的绝对路径。
 
-- `MODEL_ADMIN_TOKEN`、`FAIRY_INTEROP_TOKEN`、`MEMORY_SERVICE_TOKEN`、`MODEL_SERVICE_TOKEN`：自动生成的随机值。`MODEL_SERVICE_TOKEN` 供 Chat 和 Ambient 向 Model management 上报搜索供应商的冷却。
-- 新建本机设置时默认开启 [Dream](../docs/dream-interface.md)，分别生成 `DREAM_CHAT_TOKEN`、`DREAM_AMBIENT_TOKEN`、`DREAM_CODE_TOKEN`。Chat 和 Ambient 各自只收到本端令牌；Code 设备仍需单独配置，不会自动连接或读取桌面凭据。清空某端令牌即可停用该端，全部清空则关闭 Dream。已有设置文件不会自动补令牌或开启模型初始化。
+- `MODEL_ADMIN_TOKEN`、`FAIRY_INTEROP_TOKEN`、`MODEL_SERVICE_TOKEN`：自动生成的随机值。`MODEL_SERVICE_TOKEN` 供 Chat 和 Ambient 向 Model management 上报搜索供应商的冷却。
+- `up`、`build`、`restart` 对全新或完全没有 [Dream](../docs/dream-interface.md) 角色字段的设置，首次生成三个独立随机令牌 `DREAM_CHAT_TOKEN`、`DREAM_AMBIENT_TOKEN`、`DREAM_CODE_TOKEN`。已有任一字段（含空值）则不补齐、不轮换。Chat 和 Ambient 各自只收到本端令牌；Code 设备需单独配置。清空某端令牌可停用该端；要关闭 Dream，保留三行并将值清空，再执行 `up`，脚本停止 Memory、保留数据卷，其他服务照常启动。不要删除全部三行，否则下次启动将重新初始化。
 - 未保存指派时默认精确选择订阅 `openai-codex:gpt-6.3-astra`、优先 `high`。需先在 Model Management 完成 Codex 登录。已有指派（含关闭）优先；可在 Settings → Model 的 Memory 列更改模型和推理档位。原先显式 `MODEL_SEED_MEMORY_FROM_CHAT=1` 仍适用；独立部署无投影时才用 `DREAM_API_URL`、`DREAM_MODEL`、`DREAM_API_KEY`。
 - `CONNECTOR_ENCRYPTION_KEY`：自动生成。修改后 Connector 已加密的数据无法读取。
 - `MODEL_DEFAULT_PROVIDER`：Model management 首次启动时分配给 Chat 的模型来源，留空用服务默认值。之后在 Portal 的 Settings → Model 里调整。
-- `MODEL_DEFAULT_MEMORY_MODEL` 可指定完整目录 ID，优先于从 Chat 初始化；显式空值关闭初始化。开启 Dream 语义检索需在本机设置可信 `DREAM_EMBEDDING_URL`，可选 `DREAM_EMBEDDING_MODEL`（默认 `qwen3.7-text-embedding`）；本机渲染器仅配置该 URL 时向 Memory 提供开发组 Model Studio 密钥。启用后除当前合规提问外，还会发送日结时各空间的有效主题与正文，以及有较多前态时的 Chat 用户提问摘录。只有事实向量随记忆持久化；范围、更新与撤销见 [Memory 服务说明](../../memory/services/memory/README.md#current-state-and-relevance)。
+- `MODEL_DEFAULT_MEMORY_MODEL` 可指定完整目录 ID，优先于从 Chat 初始化；显式空值关闭初始化。
+- Memory 直接打开 `DREAM_DB_PATH=/data/dream.sqlite3`；文件不存在时新建空库，不读取或回填旧库。无需向 Memory 提供向量服务配置或密钥；Chat 的语义检索单独配置。
 
 本机服务启动后执行 `platform-docs/local-stack/fairy-stack.sh codex-login`，按浏览器提示完成授权。Settings → Model 管理模型权限、默认模型和搜索顺序。生产和本机各自授权，刷新令牌只保存在各自的模型管理卷里。
 
@@ -102,7 +104,7 @@ platform-docs/local-stack/fairy-stack.sh features --planned --json # 用稳定 I
 | `fairy-models_memory` | 发布给 Memory 的 Dream 模型配置 |
 | `fairy-connector_connector-data` | Connector 账户、加密凭证和轮询进度 |
 | `fairy-ambient_ambient-data` | Assistant、触发规则和运行记录 |
-| `fairy-memory_memory-data` | Memory 数据库 |
+| `fairy-memory_memory-data` | Dream 数据库（容器内 `/data/dream.sqlite3`） |
 
 `down` 和 `restart` 不删除卷。向卷里恢复数据前先停掉对应项目，否则服务会以空数据启动并覆盖刚恢复的文件。复制时用 `tar` 保留属主：
 

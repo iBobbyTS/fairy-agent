@@ -71,6 +71,19 @@ class CredentialTests(unittest.TestCase):
                 self.assertEqual(actual["OUTLOOK_CLIENT_SECRET"], "client~.test")
                 self.assertEqual(actual["CONNECTOR_ENCRYPTION_KEY"], "stable")
 
+    def test_standalone_memory_ignores_workspace_credentials(self):
+        state = self.root / "state"
+        (state / "env").mkdir(parents=True)
+        local = state / "local.env"
+        local.touch(mode=0o600)
+        local.write_text("DREAM_CHAT_TOKEN=chat\nDREAM_CODE_TOKEN=code\n"
+                         "DREAM_EMBEDDING_URL=https://example.test/obsolete\nDREAM_EMBEDDING_KEY=stale\n")
+        self.env.write_text("not an assignment\n")  # Memory has no reason to parse this file.
+        compose = credentials.ROOT / "memory/services/memory/compose.yaml"
+        with patch.object(credentials, "ROOT", self.root):
+            path = credentials.render_local(state, "memory", [], [compose])
+        self.assertEqual(credentials.read_env(path), {"DREAM_CHAT_TOKEN": "chat", "DREAM_CODE_TOKEN": "code"})
+
     def test_sync_preserves_private_settings_and_backup(self):
         original = "# retained\nCONNECTOR_ENCRYPTION_KEY=stable\nexport GOOGLE_CLIENT_SECRET=old"
         self.env.write_text(original)

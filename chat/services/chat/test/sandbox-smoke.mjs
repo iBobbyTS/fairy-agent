@@ -133,7 +133,7 @@ except OSError:
     pass
 else:
     raise AssertionError('Runtime files were writable')
-assert 'MEMORY_SERVICE_TOKEN' not in os.environ
+assert not any(name.endswith('_TOKEN') for name in os.environ)
 try:
     import socket
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:

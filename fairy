@@ -15,7 +15,7 @@ function run(cwd, program, ...argv) {
 const npm = (cwd, task, ...options) => run(cwd, "npm", "run", task, ...options);
 const shared = mode => run(".", node, "tools/shared.mjs", mode);
 const stack = "./platform-docs/local-stack/fairy-stack.sh";
-const installs = ["chat", "web-frontend", "memory", "model-management",
+const installs = ["chat", "web-frontend", "model-management",
   "model-management/web", "connector", "dsh-remote-host"];
 
 function contracts() {
@@ -47,7 +47,6 @@ if (command === "features") {
     shared("sync");
     npm("chat", "check");
     npm("web-frontend", "check:worker");
-    npm("memory", "check");
     npm("model-management/web", "check");
     npm("dsh-remote-host", "check:plugin");
     run(".", "bash", "-n", stack);
@@ -57,7 +56,6 @@ if (command === "features") {
   case "build":
     shared("sync");
     npm("chat", "build");
-    npm("memory", "build");
     npm("model-management/web", "build");
     npm("web-frontend", "build:portal", "--", "--chat", "../chat/services/chat/dist/chat-portal.js",
       "--models", "../model-management/web/dist/panel.js");
@@ -67,7 +65,8 @@ if (command === "features") {
     if (args.length) { contracts(); break; }
     npm("chat", "test"); // also rebuilds the host used by the contract tests
     run(".", node, "--test", "tools/contracts.test.mjs", "tools/shared.test.mjs");
-    for (const dir of ["ambient", "connector", "memory", "model-management", "dsh-remote-host"]) npm(dir, "test");
+    run("memory/services/memory", "python3", "-B", "-m", "unittest", "discover", "-s", "tests");
+    for (const dir of ["ambient", "connector", "model-management", "dsh-remote-host"]) npm(dir, "test");
     run("dsh-remote-host", node, "tests/device-updates.mjs", "--monorepo");
     npm("web-frontend", "test:build");
     npm("web-frontend", "test:edge-contracts");

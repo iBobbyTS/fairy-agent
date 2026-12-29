@@ -13,7 +13,7 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
-declare module '@deepseek-ai/dsh-session' {
+declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
     [DELEGATION_NOTICE]: { requestId: string; text: string };
   }

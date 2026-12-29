@@ -3,7 +3,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as yieldToIo } from 'node:timers/promises';
 import type { SessionId } from '@deepseek-ai/dsh-session';
 import type { VisibleMessage } from './chat-search.mjs';
+import { extractAnswerSummary, summaryOffsets } from './answer-summary.mjs';
 import { HttpError } from './http.mjs';
+import { safeProse } from './memory-turn.mjs';
 import {
   embeddingBatch, enableVectors, maxCosineDistance, queryVector, retryable, retryDelays, splitText,
   vectorBlob, vectorBytes, type Embed, type VectorOptions,
@@ -41,31 +43,39 @@ export function createChatSemanticIndex(options: VectorOptions & { path: string 
 }
 
 function start(db: DatabaseSync, embed: Embed, version: string, store: ThreadStore, messagesFor: MessagesFor) {
-  // Only content-addressed vectors persist. A restart must re-establish visibility from
+  // Only content-addressed vectors and sentence offsets persist. Re-establish visibility from
   // messagesFor before even a cache hit can become searchable in a particular branch.
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA secure_delete = ON;
     CREATE TABLE IF NOT EXISTS model(version TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS vectors(hash TEXT PRIMARY KEY, vector BLOB NOT NULL CHECK(length(vector) = ${vectorBytes}));
+    CREATE TABLE IF NOT EXISTS selections(answer TEXT PRIMARY KEY, offsets TEXT NOT NULL);
     CREATE TEMP TABLE chunks(
-      generation INTEGER NOT NULL, hash TEXT NOT NULL, id INTEGER, time INTEGER, role TEXT, body TEXT, excerpt TEXT
+      generation INTEGER NOT NULL, hash TEXT, id INTEGER, time INTEGER, role TEXT, body TEXT, excerpt TEXT, answer TEXT
     );
+    CREATE INDEX temp.by_answer ON chunks(answer) WHERE answer IS NOT NULL;
     CREATE INDEX temp.by_generation ON chunks(generation, id);
     CREATE INDEX temp.by_hash ON chunks(hash);
     CREATE TEMP TABLE discarded(hash TEXT PRIMARY KEY);
     CREATE TEMP TRIGGER track_discarded AFTER DELETE ON chunks BEGIN
-      INSERT OR IGNORE INTO discarded VALUES (OLD.hash);
+      INSERT OR IGNORE INTO discarded SELECT OLD.hash WHERE OLD.hash IS NOT NULL;
+      INSERT OR IGNORE INTO discarded SELECT OLD.answer WHERE OLD.answer IS NOT NULL;
     END;
   `);
-  if (db.prepare('SELECT version FROM model').get()?.version !== version) {
-    db.exec('BEGIN; DELETE FROM vectors; DELETE FROM model;');
+  // Legacy caches include assistant full-text vectors, even under the same embedding model.
+  if (db.prepare('PRAGMA user_version').get()?.user_version !== 1 ||
+      db.prepare('SELECT version FROM model').get()?.version !== version) {
+    db.exec('BEGIN; DELETE FROM vectors; DELETE FROM model; PRAGMA user_version = 1;');
     db.prepare('INSERT INTO model VALUES (?)').run(version);
     db.exec('COMMIT');
   }
   const cached = db.prepare('SELECT 1 FROM vectors WHERE hash = ?');
   const save = db.prepare('INSERT INTO vectors VALUES (?, ?)');
-  const add = db.prepare('INSERT INTO chunks VALUES (?, ?, ?, ?, ?, ?, ?)');
+  const selection = db.prepare('SELECT offsets FROM selections WHERE answer = ?');
+  const remember = db.prepare('INSERT OR REPLACE INTO selections VALUES (?, ?)');
+  const holders = db.prepare('SELECT DISTINCT generation FROM chunks WHERE answer = ?');
+  const add = db.prepare('INSERT INTO chunks VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const erase = db.prepare('DELETE FROM chunks WHERE generation = ?');
   // A title is evidence only when attached to the latest visible message inside the
   // very same date and reference bounds. Its score competes with body scores as-is.
@@ -86,6 +96,7 @@ function start(db: DatabaseSync, embed: Embed, version: string, store: ThreadSto
   const lifetime = new AbortController();
   const snapshots = new Map<string, Snapshot>();
   const bySession = new Map<SessionId, Set<string>>();
+  const proposed = new Map<SessionId, Map<string, string>>();
   const retired = new Set<number>();
   const pending = new Set<Snapshot>();
   const recent = new Set<Snapshot>();
@@ -93,18 +104,48 @@ function start(db: DatabaseSync, embed: Embed, version: string, store: ThreadSto
   let running = false;
   let backfill = true;
 
+  function acceptSelection(sessionId: SessionId, answer: string, offsets: string) {
+    remember.run(answer, offsets);
+    // Existing forks may still be using their locally extracted fallback.
+    const affected = new Set(holders.all(answer).map(row => row.generation));
+    if (!affected.size) return;
+    const sessions = new Set<SessionId>();
+    for (const other of snapshots.values()) {
+      if (other.sessionId !== sessionId && affected.has(other.generation)) sessions.add(other.sessionId);
+    }
+    for (const session of sessions) markSessionDirty(session);
+  }
+
   async function prepare(snapshot: Snapshot) {
     const { signal } = snapshot.controller;
     const rows = await messagesFor(snapshot.sessionId);
     signal.throwIfAborted();
     const missing = new Map<string, string>();
+    const incoming = proposed.get(snapshot.sessionId);
     function append(text: string, row?: VisibleMessage) {
+      // De-duplicate by the entire visible message, never by a possibly shared summary.
       const body = row ? hash(text.replace(/[\r\n\t]+/g, ' ')) : null;
+      let answer = null;
+      if (row?.role === 'assistant') {
+        const prose = safeProse(text);
+        answer = hash(prose);
+        // A late callback cannot supply text or even influence another branch until
+        // we see the exact safe answer in the originating session again.
+        const update = incoming?.get(answer);
+        if (update) {
+          incoming?.delete(answer);
+          acceptSelection(snapshot.sessionId, answer, update);
+        }
+        const offsets = update ?? selection.get(answer)?.offsets;
+        text = extractAnswerSummary(prose, text, typeof offsets === 'string' ? offsets : undefined);
+        // An unsummarizable answer can still locate a title hit. No body vector is allowed.
+        if (!text) add.run(snapshot.generation, null, row.id, row.time, row.role, body, '', answer);
+      }
       for (const chunk of splitText(text)) {
         const digest = hash(chunk);
         const excerpt = chunk.replace(/[\r\n\t]+/g, ' ').trim();
         add.run(snapshot.generation, digest, row?.id ?? null, row?.time ?? null, row?.role ?? null, body,
-          excerpt.length > 400 ? excerpt.slice(0, 400) + '…' : excerpt);
+          excerpt.length > 400 ? excerpt.slice(0, 400) + '…' : excerpt, answer);
         missing.set(digest, chunk);
       }
     }
@@ -121,6 +162,7 @@ function start(db: DatabaseSync, embed: Embed, version: string, store: ThreadSto
       }
     }
     if (count) append(snapshot.title);
+    proposed.delete(snapshot.sessionId);
     snapshot.missing = missing;
   }
 
@@ -202,7 +244,10 @@ function start(db: DatabaseSync, embed: Embed, version: string, store: ThreadSto
     // deletion can orphan only the hashes of the branches we just replaced.
     const scope = backfill ? '' : 'hash IN (SELECT hash FROM discarded) AND';
     db.exec(`DELETE FROM vectors WHERE ${scope} NOT EXISTS (SELECT 1 FROM chunks WHERE chunks.hash = vectors.hash);
+      DELETE FROM selections WHERE ${backfill ? '' : 'answer IN (SELECT hash FROM discarded) AND'}
+        NOT EXISTS (SELECT 1 FROM chunks WHERE chunks.answer = selections.answer);
       DELETE FROM discarded;`);
+    for (const id of proposed.keys()) if (!bySession.has(id)) proposed.delete(id);
     backfill = false;
   }
 
@@ -248,16 +293,29 @@ function start(db: DatabaseSync, embed: Embed, version: string, store: ThreadSto
   reconcile(true);
   if (!store.threads.length) schedule();
 
+  function markSessionDirty(sessionId: SessionId) {
+    const keys = bySession.get(sessionId);
+    if (!keys) return;
+    for (const id of [...keys]) {
+      const old = snapshots.get(id)!;
+      retire(id, old);
+      enqueue(id, old.threadId, old.sessionId, old.title, false);
+    }
+    schedule();
+  }
+
   return {
-    markSessionDirty(sessionId: SessionId) {
-      const keys = bySession.get(sessionId);
-      if (!keys) return;
-      for (const id of [...keys]) {
-        const old = snapshots.get(id)!;
-        retire(id, old);
-        enqueue(id, old.threadId, old.sessionId, old.title, false);
-      }
-      schedule();
+    markSessionDirty,
+    recordSummary(sessionId: SessionId, answer: string, summary: string) {
+      if (!bySession.has(sessionId)) return;
+      const offsets = summaryOffsets(answer, summary);
+      if (!offsets) return;
+      const digest = hash(answer);
+      if (selection.get(digest)?.offsets === offsets) return;
+      const updates = proposed.get(sessionId) ?? new Map<string, string>();
+      updates.set(digest, offsets);
+      proposed.set(sessionId, updates);
+      markSessionDirty(sessionId);
     },
     markStoreDirty: () => reconcile(),
     removeThread(threadId: string) {

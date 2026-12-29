@@ -22,7 +22,7 @@ class LocalBuildTests(unittest.TestCase):
 
     def test_component_paths_and_shared_inputs(self):
         files = ["chat/start", "connector/start", "packages/ui/colors.css",
-                 "packages/ui/layout.svelte", "packages/contracts/chat.ts"]
+                 "packages/ui/layout.svelte", "packages/contracts/chat.ts", "memory/services/memory/memory.py"]
         for name in files:
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -42,8 +42,8 @@ class LocalBuildTests(unittest.TestCase):
 
         with patch.object(subprocess, "check_output", side_effect=git):
             before = snapshot()
-            for name, affected in zip(files, [{"chat"}, {"connector"}, {"chat", "web-frontend", "memory"},
-                                              {"chat", "web-frontend"}, {"chat", "web-frontend"}]):
+            for name, affected in zip(files, [{"chat"}, {"connector"}, {"chat", "web-frontend"},
+                                              {"chat", "web-frontend"}, {"chat", "web-frontend"}, {"memory"}]):
                 (self.root / name).write_text("updated")
                 after = snapshot()
                 self.assertEqual({key for key in before if before[key] != after[key]}, affected)
@@ -98,6 +98,10 @@ python3() {
   case "$2" in
     */local_build.py) "$PYTHON" "$@" ;;
     */feature_status.py) echo preview ;;
+    */credentials.py)
+      if [ "$5" = memory ]; then
+        grep '^DREAM_' "$4/local.env" > "$4/env/memory.env"
+      fi ;;
     *) return 0 ;;
   esac
 }
@@ -114,7 +118,9 @@ docker() {
   case "$3" in
     info) echo 4 ;;
     image) echo existing ;;
-    compose) [ -z "${MODEL_ADMIN_TOKEN-}${FAIRY_INTEROP_TOKEN-}" ] ;;
+    compose)
+      [ -z "${MODEL_ADMIN_TOKEN-}${FAIRY_INTEROP_TOKEN-}" ] || return 1
+      if [ "$5" = "$HOME/memory" ]; then echo "memory compose: ${*:12}"; fi ;;
   esac
 }
 column() { cat; }
@@ -159,10 +165,10 @@ fi""")
 
     def settings(self, admin="private-admin", interop="private-interop"):
         path = self.state / "local.env"
-        self.secrets.update((admin, interop, "private-token", "private-memory", "private-model", "private-key"))
+        self.secrets.update((admin, interop, "private-token", "private-dream", "private-model", "private-key"))
         path.touch(mode=0o600)
         path.write_text(f"MODEL_ADMIN_TOKEN={admin}\nFAIRY_INTEROP_TOKEN={interop}\n"
-                        "FAIRY_CHAT_CONNECTOR_TOKEN=private-token\nMEMORY_SERVICE_TOKEN=private-memory\n"
+                        "FAIRY_CHAT_CONNECTOR_TOKEN=private-token\nDREAM_CHAT_TOKEN=private-dream\n"
                         "MODEL_SERVICE_TOKEN=private-model\nCONNECTOR_ENCRYPTION_KEY=private-key\n")
 
     def stack(self, *args, success=True, **extra):
@@ -194,6 +200,18 @@ fi""")
         self.assertIn("Starting Portal", result)
         self.assertFalse((self.root / ".fairy-stack/local.env").exists())
 
+    def test_explicitly_disabled_dream_stops_only_memory_and_keeps_volumes(self):
+        self.settings()
+        settings = self.state / "local.env"
+        disabled = settings.read_text().replace("private-dream", "") + "DREAM_AMBIENT_TOKEN=\nDREAM_CODE_TOKEN=\n"
+        settings.write_text(disabled)
+        result = self.stack("up")
+        self.assertEqual(settings.read_text(), disabled)
+        self.assertIn("memory compose: down\n", result)
+        self.assertNotIn("Starting memory", result)
+        self.assertIn("Starting chat", result)
+        self.assertIn("Starting Portal", result)
+
     def test_foreign_pid_does_not_receive_signals(self):
         self.settings()
         (self.state / "portal.pid").write_text("777")
@@ -209,6 +227,8 @@ fi""")
         result = self.stack("up")
         self.assertLess(result.index("tools/shared.mjs sync"), result.index("npm ci"))
         self.assertEqual(result.count("npm ci"), 4)
+        self.assertIn("http://127.0.0.1:8782/health", result)
+        self.assertIn("memory compose: up --detach --no-build --wait", result)
         self.assertEqual(stat.S_IMODE(self.vars.stat().st_mode), 0o600)
         self.assertEqual(self.vars.read_text(),
                          "MODEL_ADMIN_TOKEN=private-admin\nFAIRY_INTEROP_TOKEN=private-interop\n")

@@ -181,6 +181,9 @@ test('the production Chat binding coexists with device bindings and requires Acc
 
   assert.equal((await call('/api/chat/models', {})).status, 403);
   assert.equal((await call('/__portal/chat.js', {})).status, 403);
+  for (const path of [memoryPrefix + '/memories', '/__portal/memory.js', '/api/chat/v1/dream/list', '/api/chat/admin/memories']) {
+    assert.equal((await call(path)).status, 404, path);
+  }
   assert.match(await (await call('/')).text(), /\/__portal\/chat\.js/);
   assert.equal(await (await call('/__portal/chat.js')).text(), 'export {};');
   assert.deepEqual(await (await call('/api/chat/models')).json(), {models: []});
@@ -301,6 +304,8 @@ test('local API route ownership, response streaming, and restricted upstreams', 
       response.write('data: first\n\n');
     } else if (request.url === '/service/redirect') {
       response.writeHead(307, {location: '/service/threads'}).end();
+    } else if (request.url === '/private-redirect') {
+      response.writeHead(307, {location: '/v1/dream/list'}).end();
     } else if (request.url === '/service/foreign') {
       response.writeHead(307, {location: 'http://localhost:9999'}).end();
     } else if (request.url === '/service/download') {
@@ -310,25 +315,18 @@ test('local API route ownership, response streaming, and restricted upstreams', 
       response.writeHead(418, {'content-type': 'application/json'}).end('{"reason":"fixture"}');
     }
   });
-  const memory = await fixture(async (request, response) => {
-    assert.equal(request.headers.host, new URL(memory.origin).host);
-    assert.equal(request.headers.origin, request.method === 'GET' ? undefined : memory.origin);
-    const chunks = [];
-    for await (const chunk of request) chunks.push(chunk);
-    seen.push([request.method, request.url, Buffer.concat(chunks).toString()]);
-    response.writeHead(request.method === 'DELETE' ? 204 : 200, {'content-type': 'application/json'}).end('{}');
-  });
   const env = {
     APP_HOST: '127.0.0.1', PORTAL_LOCAL_PREVIEW: 'true',
     PORTAL_CHAT_UPSTREAM_BASE: chat.origin + '/service',
-    PORTAL_MEMORY_UPSTREAM_BASE: memory.origin + '/admin',
   };
   const call = (path, init, config = env, context = access) => worker.fetch(new Request(new URL(path, portal), init), config, context);
   const mutation = method => ({method, headers: {origin: portal, 'content-type': 'application/json'}, ...(method === 'POST' ? {body: '{}'} : {})});
   try {
     assert.equal((await call(chatPrefix + '/threads', undefined, env, {})).status, 403);
     assert.equal((await call('http://localhost:8780' + chatPrefix + '/threads')).status, 404);
-    for (const path of ['/v1/memories', '/v1/retrieve', '/api/unknown', memoryPrefix + '/v1/memories', memoryPrefix + '/v1/retrieve', memoryPrefix + '/%72etrieve', chatPrefix + '/%2Fthreads']) {
+    for (const path of ['/admin/memories', '/v1/memories', '/v1/retrieve', '/v1/dream/list', '/api/unknown',
+      memoryPrefix, memoryPrefix + '/v1/memories', memoryPrefix + '/v1/retrieve', memoryPrefix + '/%72etrieve',
+      chatPrefix + '/%2Fthreads', chatPrefix + '/v1/dream/update', chatPrefix + '/admin/memories']) {
       const response = await call(path, {headers: {accept: 'text/html'}});
       assert.equal(response.status, 404, path);
       assert.match(response.headers.get('content-type'), /^application\/json/);
@@ -337,13 +335,28 @@ test('local API route ownership, response streaming, and restricted upstreams', 
     assert.equal((await call(chatPrefix + '/threads', undefined, {...env, PORTAL_CHAT_UPSTREAM_BASE: 'https://upstream.example.test'})).status, 503);
     assert.equal((await call(chatPrefix + '/threads', undefined, {...env, MAC1: {}})).status, 503);
     assert.equal((await call(chatPrefix + '/threads', undefined, {...env, PORTAL_CHAT_API_PREFIX: '/api/devices'})).status, 503);
-    assert.equal((await call(memoryPrefix + '/memories', {method: 'POST', headers: {origin: portal}})).status, 405);
-    assert.equal((await call(memoryPrefix + '/memories/m1', {method: 'PATCH', headers: {origin: portal}})).status, 405);
+    for (const prefix of ['/api/shared', memoryPrefix, memoryPrefix + '/memories']) {
+      assert.equal((await call(memoryPrefix + '/memories', undefined, {...env, PORTAL_CHAT_API_PREFIX: prefix})).status, 404);
+    }
+    const retired = memoryPrefix + '/memories';
+    assert.equal((await call(retired + '?scope=chat')).status, 404);
+    assert.equal((await call(retired, mutation('POST'))).status, 404);
+    assert.equal((await call(retired + '/m1', mutation('PATCH'))).status, 404);
+    assert.equal((await call(retired + '/m1/disable', mutation('POST'))).status, 404);
+    assert.equal((await call(retired + '/m1', mutation('DELETE'))).status, 404);
+    assert.equal((await call(retired + '/m1', {method: 'DELETE'})).status, 404);
     assert.equal((await call(memoryPrefix + '/memories/m1/disable', {method: 'POST', headers: {origin: 'http://localhost:9999'}})).status, 403);
-    assert.equal((await call(memoryPrefix + '/memories/m1', {method: 'DELETE'})).status, 403);
     assert.equal((await call(memoryPrefix + '/memories', {headers: {'sec-fetch-site': 'same-site'}})).status, 403);
-    assert.equal((await call(chatPrefix + '/retrieve', undefined, {...env, PORTAL_CHAT_UPSTREAM_BASE: memory.origin + '/v1'})).status, 404);
-    assert.equal((await call(chatPrefix + '/memories', {method: 'POST', headers: {origin: portal}}, {...env, PORTAL_CHAT_UPSTREAM_BASE: memory.origin + '/v1'})).status, 404);
+    assert.equal((await call(chatPrefix + '/memory', {method: 'PATCH'})).status, 403);
+    assert.equal((await call(chatPrefix + '/memory', {method: 'PATCH', headers: {origin: 'http://localhost:9999'}})).status, 403);
+    for (const path of ['/retrieve', '/retrieve_context', '/memories', '/dream/list']) {
+      const v1 = {...env, PORTAL_CHAT_UPSTREAM_BASE: chat.origin + '/v1'};
+      assert.equal((await call(chatPrefix + path, undefined, v1)).status, 404);
+      assert.equal((await call(chatPrefix + path, mutation('POST'), v1)).status, 404);
+    }
+    for (const base of ['/admin', '/v1/dream']) {
+      assert.equal((await call(chatPrefix + '/threads', undefined, {...env, PORTAL_CHAT_UPSTREAM_BASE: chat.origin + base})).status, 503);
+    }
     assert.deepEqual(seen, []);
 
     const lan = 'http://192.168.0.50:8780';
@@ -365,15 +378,7 @@ test('local API route ownership, response streaming, and restricted upstreams', 
     assert.equal((await call('/api/port-forward/unknown', {headers}, legacyEnv)).status, 404);
     assert.equal((await call('/api/app-data', {headers}, legacyEnv)).status, 404);
 
-    const list = await call(memoryPrefix + '/memories?scope=chat');
-    assert.equal(list.status, 200);
-    assert.equal((await call(memoryPrefix + '/memories/m1/disable', mutation('POST'))).status, 200);
-    assert.equal((await call(memoryPrefix + '/memories/m1', mutation('DELETE'))).status, 204);
-    assert.deepEqual(seen, [
-      ['GET', '/admin/memories?scope=chat', ''],
-      ['POST', '/admin/memories/m1/disable', '{}'],
-      ['DELETE', '/admin/memories/m1', ''],
-    ]);
+    assert.equal((await call(chatPrefix + '/private-redirect', undefined, {...env, PORTAL_CHAT_UPSTREAM_BASE: chat.origin})).status, 502);
     const error = await call('/api/local-chat/threads', undefined, {...env, PORTAL_CHAT_API_PREFIX: '/api/local-chat'});
     assert.equal(error.status, 418);
     assert.deepEqual(await error.json(), {reason: 'fixture'});
@@ -404,10 +409,8 @@ test('local API route ownership, response streaming, and restricted upstreams', 
     for (let chunk; !(chunk = await reader.read()).done;) rest += chunk.value;
     assert.equal(rest, 'data: second\n\n');
   } finally {
-    for (const {server} of [chat, memory]) {
-      server.closeAllConnections();
-      await new Promise(resolve => server.close(resolve));
-    }
+    chat.server.closeAllConnections();
+    await new Promise(resolve => chat.server.close(resolve));
   }
   assert.equal((await call(chatPrefix + '/threads')).status, 502);
 });

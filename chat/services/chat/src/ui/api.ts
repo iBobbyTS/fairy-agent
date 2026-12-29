@@ -19,8 +19,7 @@ export type ResourceFile = ChatFile & {
 };
 export type ResourcePage = { files: ResourceFile[]; nextOffset: number | null };
 export type Highlight = { text: string; match?: true };
-export type SearchType = 'exact_text' | 'semantic';
-export type ThreadPage = { items: Thread[]; next: number | null; searchRevision: number; search_type?: SearchType; incomplete?: boolean };
+export type ThreadPage = { items: Thread[]; next: number | null; searchRevision: number };
 export type { AiSearchResult, AiSearchStep, AiSource } from '../host/ai-search.mjs';
 
 export interface Branch {
@@ -194,7 +193,7 @@ export function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : currentText(chatText.chatIsUnavailable);
 }
 
-class RequestError extends Error {
+export class RequestError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
   }
