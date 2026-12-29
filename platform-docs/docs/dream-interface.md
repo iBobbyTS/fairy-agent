@@ -7,6 +7,8 @@
 - `preferences`（仅 Chat 与 Ambient）共享一份整理偏好，不带 `scope`。`{}` 读取，`{content,revision}` 按当前非负整数版本整体替换；空串清除。读写均返回 `{content,revision}`，初始为空串和 0，内容未变不增加版本。不接收额外字段、凭据、NUL 或超过 1,200 个 Unicode 码点的文本。版本冲突返回 HTTP 409，Code 返回 403。普通日结没有写入此配置的能力。
 - 设置页经 Chat `GET /api/chat/memory/preferences` 读取；`PUT` 同路径提交 `{content,revision}`。对话工具 `memory_preferences` 仅用于当前用户明确要求的偏好读取与保存，`action=read` 或 `action=save`；保存须提供完整文本及刚读取的版本。规则与普通主题删除分开处理。
 - `ingest` 请求 `{scope,eventId,threadId,at,user,assistant,branchId?,conversationTitle?}`。Chat 的 `user` 是合规提问，`assistant` 是短答或生成摘要，失败留空。Ambient 和 Code 仍用合规原文。每侧最多 65,536 码点。可选会话标题最多 200 码点。ID 用于内部路由与幂等，不作为笔记来源。`{ok:true}` 表示持久接收。
+- `project-claim`（仅 Code）请求 `{scope,device}`，使用 `git:` 或 `local:` 加 64 位十六进制摘要的项目键和本机 UUID。中央按项目原子领取，返回 `{task:null}` 或 `{task:"32位十六进制任务号"}`。10 分钟内不重复派发；超时可重新领取。
+- `project-complete`（仅 Code）请求 `{scope,device,task,overview,navigation}`。本地生成简介及相对目录导航各 1–1200 码点，整体写入；已签收的当前任务重投仍返回 `{ok:true}`，不重写。任务已被替换或与设备、项目不匹配时返回 409。服务器不下发文件路径或可执行指令。
 - `context` 请求 `{scope,query?}`，可选 `query` 为当前合规提问（1–800 Unicode 码点，不存储；缺省仍读取本单元与 Code 对应视图，其他空间仅取 `main`），响应 `{dreams:[{id:string,version:number,text:string}]}`。按固定装配次序排列，不以应用次序裁决冲突，缺项可不返回；每次都是全量当前视图，客户端要让消失的项失效，`version` 是不透明的正安全整数，不能按大小比较。按所选正文生成视图标识，同一空间在不同提问下可能不同。模型仍见相同版本正文时可复用，压缩后重注。Chat：`code:global` → `ambient:global` → `chat:global` → `chat:unit:<scope>`（unfiled 不注末项）。Ambient：`chat:global` → `code:global` → `ambient:unit:<scope>` → `ambient:other:<scope>`。Code 仅 `code:unit:<scope>`。当前有效规则、用户明确请求/纠正高于记忆；在各端系统提示中明示。
 - `summary`（仅 Chat）请求 `{assistant}`，仅已过滤的完整正式回答（至多 65,536 码点，超出跳过），返回 `{summary:string}`，允许改写。建议三句左右而非限制句数；服务端和客户端均检查敏感内容与 320 个 UTF-16 码元硬上限；空或无效结果不使用。不允许指定模型、系统提示或工具。
 - 记忆设置可按篇名和正文筛选，不提供独立的 Agent 记忆检索。历史原文由 Chat 另行搜索。

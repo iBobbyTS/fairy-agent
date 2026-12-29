@@ -23,7 +23,7 @@ def summarize(system, payload):
         title, _, content = (user or assistant).partition("=")
         if content:
             items[title] = content
-    if items.keys() & {"项目简介", "近期目标", "目录导航"}:
+    if "近期目标" in items:
         return {"items": items, "events": []}
     return {"items": items}
 
@@ -143,9 +143,9 @@ class DreamStoreTest(unittest.TestCase):
         self.assertGreater(self.store.next_due_ms(), 253402300799998)
 
     def test_utc_day_retry_and_restart_receipts(self):
-        self.ingest("项目简介=alpha", "code", at=DAY - 1)
+        self.ingest("近期目标=alpha", "code", at=DAY - 1)
         self.ingest("近期目标=beta", "code", at=DAY)
-        self.ingest("项目简介=forged", "code", eventId="1")
+        self.ingest("近期目标=forged", "code", eventId="1")
         self.assertEqual(self.store.run_due(DAY - 1), 0)
         self.model.assert_not_called()
         self.model.side_effect = RuntimeError()
@@ -158,24 +158,24 @@ class DreamStoreTest(unittest.TestCase):
         first = self.model.call_args.args[1]
         self.assertEqual(first["date"], "1970-01-01")
         self.assertEqual(first["previous"], {})
-        self.assertEqual(turns(first), [["23:59", "项目简介=alpha", ""]])
+        self.assertEqual(turns(first), [["23:59", "近期目标=alpha", ""]])
         self.assertIn("alpha", self.context("code")[0]["text"])
-        self.ingest("项目简介=replay", "code", eventId="1")
-        self.ingest("目录导航=offline", "code", at=1)
+        self.ingest("近期目标=replay", "code", eventId="1")
+        self.ingest("近期目标=offline", "code", at=1)
         self.assertEqual(self.store.run_due(DAY + 1), 0)
         self.assertEqual(self.model.call_count, 2)
         self.assertEqual(self.store.run_due(DAY * 2), 0)
         batch = self.model.call_args.args[1]
         self.assertNotIn("date", batch)
-        self.assertEqual(turns(batch), [["1970-01-01 00:00", "目录导航=offline", ""],
+        self.assertEqual(turns(batch), [["1970-01-01 00:00", "近期目标=offline", ""],
                                         ["1970-01-02 00:00", "近期目标=beta", ""]])
-        self.assertEqual(batch["previous"], {"项目简介": "alpha"})
-        self.assertEqual({r["content"] for r in self.topics("code:unit:a")}, {"alpha", "beta", "offline"})
+        self.assertEqual(batch["previous"], {"近期目标": "alpha"})
+        self.assertEqual({r["content"] for r in self.topics("code:unit:a")}, {"beta"})
         self.run_now()
         self.assertEqual(self.model.call_count, 3)
 
     def test_distinct_units_before_globals_and_role_visibility(self):
-        self.ingest("项目简介=sample-project", "code", "p")
+        self.ingest("近期目标=sample-project", "code", "p")
         self.ingest("main=loose", scope="unfiled", thread="other")
         self.ingest("main=family", scope="a", eventId="receipt")
         self.ingest("main=bad", scope="b", eventId="receipt")
@@ -190,7 +190,7 @@ class DreamStoreTest(unittest.TestCase):
         self.run_now()
         *units, ambient, chat = self.payloads()
         self.assertCountEqual([turns(unit)[0][1] for unit in units],
-                              ["main=news", "main=family", "main=loose", "项目简介=sample-project"])
+                              ["main=news", "main=family", "main=loose", "近期目标=sample-project"])
         self.assertEqual(ambient["notebooks"], [{"main": "news"}])
         self.assertCountEqual(chat["notebooks"], [{"main": "loose"}, {"main": "family"}])
         self.assertFalse(self.topics("chat:unit:b"))
@@ -463,7 +463,7 @@ class DreamStoreTest(unittest.TestCase):
 
     def test_other_timeout_and_error_still_serve_three_current_views(self):
         for role in ("chat", "code", "ambient"):
-            title = "项目简介" if role == "code" else "main"
+            title = "近期目标" if role == "code" else "main"
             self.ingest(title + "=known " + role, role)
         self.ingest("main=visible", "ambient", "b")
         self.run_now()
@@ -534,7 +534,7 @@ class DreamStoreTest(unittest.TestCase):
         self.ingest("近期目标=two", "code")
 
         def append_once(system, payload):
-            self.ingest("项目简介=three", "code")
+            self.ingest("近期目标=three", "code")
             self.model.side_effect = summarize
             return summarize(system, payload)
 
@@ -544,8 +544,8 @@ class DreamStoreTest(unittest.TestCase):
         self.assertEqual(self.contents("code:unit:a"), {"近期目标": "two"})
         self.store = DreamStore(self.path, self.model)
         self.run_now()
-        self.assertEqual(turns(self.model.call_args.args[1]), [["00:00", "项目简介=three", ""]])
-        self.assertEqual(self.contents("code:unit:a"), {"近期目标": "two", "项目简介": "three"})
+        self.assertEqual(turns(self.model.call_args.args[1]), [["00:00", "近期目标=three", ""]])
+        self.assertEqual(self.contents("code:unit:a"), {"近期目标": "three"})
 
     def test_character_limit_rejects_whole_write(self):
         for i in range(5):
@@ -578,9 +578,13 @@ class DreamStoreTest(unittest.TestCase):
 
     def test_code_management_edits_existing_topics_and_never_exposes_navigation(self):
         now = int(time.time() * 1000)
-        self.ingest("项目简介=版面编辑器", "code", at=now - 3)
+        identity = dict(scope="a", device="a" * 36)
+        task = self.store.request("code", "project-claim", identity)["task"]
+        self.assertTrue(task)
+        self.store.request("code", "project-complete", dict(**identity, task=task,
+                           overview="版面编辑器", navigation="入口 src/layout.py"))
         self.ingest("近期目标=支持排版", "code", at=now - 2)
-        self.ingest("目录导航=src/layout.py", "code", at=now - 1, assistant="已新增批量导出。")
+        self.ingest("", "code", at=now - 1, assistant="已新增批量导出。")
 
         def with_event(system, payload):
             result = summarize(system, payload)
@@ -620,7 +624,7 @@ class DreamStoreTest(unittest.TestCase):
     def test_failure_blocks_only_the_affected_global(self):
         self.ingest("main=ok")
         self.ingest("main=broken", scope="b", thread="broken")
-        self.ingest("项目简介=ready", "code")
+        self.ingest("近期目标=ready", "code")
         self.ingest("main=daily", "ambient")
 
         def partial(system, payload):

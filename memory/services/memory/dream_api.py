@@ -184,20 +184,22 @@ class ProjectionDreamModel:
         return self.resolve()(system, payload)
 
 
-# No operation lets a client choose a producer role or supply generated snapshots.
+# Device jobs are independent of the central model and never accept a repository location.
+PROJECT = {"project-claim": {"scope", "device"},
+           "project-complete": {"scope", "device", "task", "overview", "navigation"}}
 COMMON = {"context": {"scope"}, "ingest": {"scope", "eventId", "threadId", "at", "user", "assistant"}}
 MANAGEMENT = {"summary": {"assistant"}, "move": {"threadId", "scope"}, "detach": {"threadId"}, "spaces": set(),
               "list": {"space", "query"}, "update": {"space", "action"}}
 EXTRA = {"context": {"query"}, "ingest": {"branchId", "conversationTitle"},
          "update": {"title", "id", "content"}}
-LIMIT = {"scope": 200, "query": 300, "user": 65_536, "assistant": 65_536, "conversationTitle": 200, "title": 48, "content": 1200}
+LIMIT = {"overview": 1200, "navigation": 1200, "scope": 200, "query": 300, "user": 65_536, "assistant": 65_536, "conversationTitle": 200, "title": 48, "content": 1200}
 
 
 def validate(operation, data):
     if operation == "preferences":
         validate_preferences(data)
         return
-    required = (COMMON | MANAGEMENT)[operation]
+    required = (COMMON | MANAGEMENT | PROJECT)[operation]
     if not isinstance(data, dict) or not required <= data.keys() <= required | EXTRA.get(operation, set()):
         raise ValueError("Incorrect fields")
     if operation == "update":
@@ -219,10 +221,15 @@ def validate(operation, data):
             data[field] = "会话" if CREDENTIAL.search(value) else " ".join(value.split())
         elif prompt or field in ("user", "assistant"):
             data[field] = CREDENTIAL.sub("[redacted]", value)
-        elif field != "content" and not value.isprintable():
+        elif field not in ("content", "overview", "navigation") and not value.isprintable():
             raise ValueError("Control characters")
         if not value.strip() and field not in ("user", "assistant") and not (operation == "list" and field == "query"):
             raise ValueError("Blank value")
+    if operation in PROJECT:
+        if (not re.fullmatch(r"(?:git|local):[0-9a-f]{64}", data["scope"]) or
+                not re.fullmatch(r"[0-9a-f-]{36}", data["device"]) or
+                ("task" in data and not re.fullmatch(r"[0-9a-f]{32}", data["task"]))):
+            raise ValueError("Invalid project assignment")
     if operation == "ingest" and not (data["user"].strip() or data["assistant"].strip()):
         raise ValueError("Missing evidence")
 

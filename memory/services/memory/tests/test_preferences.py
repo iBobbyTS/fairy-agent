@@ -22,8 +22,8 @@ class Preferences(unittest.TestCase):
         self.calls.append((system, payload))
         if "notebooks" in payload:
             return {"items": {"main": "归纳后的共同偏好"}}
-        if "目录导航" in system:
-            return {"items": {"项目简介": "摄影项目"}, "events": []}
+        if "已完成成果另写入 events" in system:
+            return {"items": {"近期目标": "维护摄影项目"}, "events": []}
         return {"items": {"main": "常用长焦镜头"}}
 
     def send(self, role, i, text, scope="a"):
@@ -73,7 +73,7 @@ class Preferences(unittest.TestCase):
         for system, data in self.calls:
             self.assertNotIn(POLICY, str(data))
             self.assertNotIn("memoryPreferences", data)
-            if "目录导航" in system:
+            if "已完成成果另写入 events" in system:
                 self.assertNotIn(POLICY, system)
             else:
                 self.assertTrue(system.endswith(POLICY))

@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import dream_api
-from dreams import PreferenceConflict
+from dreams import PreferenceConflict, ProjectConflict
 
 
 class RequestError(Exception):
@@ -56,6 +56,7 @@ class MemoryHandler(BaseHTTPRequestHandler):
             raise RequestError(HTTPStatus.UNAUTHORIZED, "Dream credential required")
         if not (operation in dream_api.COMMON or
                 role == "chat" and operation in dream_api.MANAGEMENT or
+                role == "code" and operation in dream_api.PROJECT or
                 operation == "preferences" and role in ("chat", "ambient")):
             raise RequestError(HTTPStatus.FORBIDDEN, "Unavailable operation")
         data = self.read_json(operation)
@@ -65,6 +66,8 @@ class MemoryHandler(BaseHTTPRequestHandler):
                 result = api.summarize(data["assistant"])
             else:
                 result = api.store.request(role, operation, data)
+        except ProjectConflict:
+            raise RequestError(HTTPStatus.CONFLICT, "Project assignment no longer current") from None
         except PreferenceConflict:
             raise RequestError(HTTPStatus.CONFLICT, "Dream preferences changed; read again") from None
         except ValueError:

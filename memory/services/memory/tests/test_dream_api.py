@@ -4,6 +4,7 @@ import os
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr
 from datetime import datetime, timedelta
 from http.client import HTTPConnection
@@ -42,6 +43,39 @@ class DreamBoundaryTest(unittest.TestCase):
             })
             result = http.getresponse()
             return result.status, json.load(result)
+
+    def test_device_only_dispatch_one_winner_and_idempotent_delivery(self):
+        store = DreamStore(self.folder / "projects", Mock(side_effect=AssertionError))
+        self.engine.request.side_effect = store.request
+        scope = "git:" + "a" * 64
+        devices = [dict(scope=scope, device=c * 36) for c in "ab"]
+        for role in ("chat", "ambient"):
+            for op in ("project-claim", "project-complete"):
+                self.assertEqual(self.send(op, role, devices[0])[0], 403)
+        for bad in (dict(scope="/private/code"), dict(root="/tmp"), dict(device="")):
+            self.assertEqual(self.send("project-claim", "code", devices[0] | bad)[0], 400)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claims = list(pool.map(lambda d: self.send("project-claim", "code", d), devices))
+        self.assertEqual([status for status, _ in claims], [200, 200])
+        (winner, task), = [(i, out["task"]) for i, (_, out) in enumerate(claims) if out["task"]]
+        self.engine.request.side_effect = DreamStore(store.path, store.generate).request
+        self.assertEqual(self.send("project-claim", "code", devices[winner]), (200, {"task": None}))
+        pages = devices[winner] | dict(task=task, overview="摄影工具", navigation="浏览入口 src/view.py")
+        def complete(**extra):
+            return self.send("project-complete", "code", pages | extra)[0]
+        self.assertEqual(complete(**devices[1-winner]), 409)
+        self.assertEqual(complete(scope="local:" + "b" * 64), 409)
+        for bad in (dict(navigation="/private/path"), dict(overview="src/view.py"), dict(overview="a"*1201),
+                    dict(overview="密码：example"), dict(source="unexpected"), dict(navigation="```js")):
+            self.assertEqual(complete(**bad), 400)
+        self.assertEqual(store.request("code", "context", {"scope": scope}), {"dreams": []})
+        self.assertEqual(complete(), 200)
+        self.assertEqual(complete(overview="重复投递不得覆盖"), 200)
+        self.assertEqual(self.send("project-claim", "code", devices[1-winner]), (200, {"task": None}))
+        self.assertIn("摄影工具", str(store.request("chat", "context", {"scope": "a"})))
+        self.assertNotIn("view.py", str(store.request("chat", "context", {"scope": "a"})))
+        self.assertIn("view.py", str(store.request("code", "context", {"scope": scope})))
+        store.generate.assert_not_called()
 
     def test_summary_is_chat_only_and_never_accepts_a_route_or_arbitrary_prompt(self):
         data = {"assistant": "A. B."}

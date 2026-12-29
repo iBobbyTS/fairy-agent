@@ -41,11 +41,18 @@ CREATE TABLE IF NOT EXISTS topics (
     id TEXT PRIMARY KEY, space TEXT, title TEXT, normalized TEXT, content TEXT, at INTEGER,
     timeline TEXT, refresh_at INTEGER, UNIQUE(space, normalized)
 );
+CREATE TABLE IF NOT EXISTS project_tasks (
+    space TEXT PRIMARY KEY, device TEXT NOT NULL, task TEXT NOT NULL, expires INTEGER
+);
 CREATE TABLE IF NOT EXISTS changes (
     id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT, child TEXT REFERENCES topics(id) ON DELETE CASCADE,
     UNIQUE(target, child)
 );
 """
+
+
+class ProjectConflict(RuntimeError):
+    """The assigned device or project task no longer matches."""
 
 
 class PreferenceConflict(RuntimeError):
@@ -350,6 +357,8 @@ class DreamStore:
     def request(self, role, operation, data):
         if role not in ("chat", "ambient", "code"):
             raise ValueError("invalid role")
+        if role == "code" and operation in ("project-claim", "project-complete"):
+            return self._project(operation, data)
         if operation == "preferences":
             if role not in ("chat", "ambient"):
                 raise ValueError("invalid operation")
@@ -388,6 +397,33 @@ class DreamStore:
         # Only wake once the new pending inputs and rollups are visible to another connection.
         self.schedule_changed.set()
         return result
+
+    def _project(self, operation, data):
+        space = "code:unit:" + data["scope"]
+        device = data["device"]
+        with self._db(write=True) as db:
+            now = int(time.time() * 1000)
+            row = db.execute("SELECT * FROM project_tasks WHERE space=?", (space,)).fetchone()
+            if operation == "project-claim":
+                # No row: first sighting or a new closed day of project activity.
+                # A NULL expiry is a completed receipt, not an expired lease.
+                if row and (row["expires"] is None or row["expires"] > now):
+                    return {"task": None}
+                task = uuid4().hex
+                db.execute("INSERT OR REPLACE INTO project_tasks VALUES (?,?,?,?)",
+                           (space, device, task, now + 600_000))
+                return {"task": task}
+            if not row or row["task"] != data["task"] or row["device"] != device:
+                raise ProjectConflict
+            if row["expires"] is not None:
+                overview = topics.validate_body(data["overview"], external=True)
+                navigation = topics.validate_body(data["navigation"])
+                if re.search(r"(?:^|[\s（(：:])(?:[A-Za-z]:[\\/]|/|\\\\|~[/\\]|\.\.[/\\])", navigation):
+                    raise ValueError("expected relative project navigation")
+                _ensure(db, space)
+                _apply(db, space, {"项目简介": overview, "目录导航": navigation}, now)
+                db.execute("UPDATE project_tasks SET expires=NULL WHERE space=?", (space,))
+            return {"ok": True}
 
     @staticmethod
     def _ingest(db, role, data):
@@ -580,7 +616,7 @@ class DreamStore:
                     for row in entries:
                         if code and row["title"] == topics.TIMELINE:
                             timeline = row["timeline"]
-                        else:
+                        elif not code or row["title"] == "近期目标":
                             previous[row["title"]] = row["content"]
                     rows, payload, final = self._fit(db, space, cutoff, watermark, system, previous, timeline, today)
                 weekly = "weeksToSummarize" in payload
@@ -607,6 +643,9 @@ class DreamStore:
                     if not rows:
                         return True
                     if final:
+                        if code:
+                            # Coalesce activity until a device has published the previous refresh.
+                            db.execute("DELETE FROM project_tasks WHERE space=? AND expires IS NULL", (space,))
                         db.execute("UPDATE spaces SET day=? WHERE id=?", (day, space))
                         return True
         except (ValueError, RuntimeError):

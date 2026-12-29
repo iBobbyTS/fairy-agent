@@ -28,10 +28,9 @@ NOTEBOOK = """main 是每份笔记的必备主篇，默认只更新 main，把�
 ROLLUP = """notebooks 是不同分组或助手更新的篇章，每个对象对应一个独立空间。综合为自己的笔记，而非逐篇照抄。
 优先记录跨场景有用的背景、偏好、约束，不要把局部要求、他人的情况或某次任务的操作权限泛化。"""
 
-CODE = """整理当前项目。items 仅有三个可选标题，不使用 main。
-项目简介：项目名、用途、边界与重要背景。近期目标：进行中但未完成的工作、进展、阻塞、剩余事项和下一步；勿把计划当成果。
-这两篇对外可见，不含路径、文件名、源码或实现细节。目录导航：仅供本项目内部使用，按模块记录相对路径、职责和关键文件入口。
-每篇至多 1,200 字，只更新变化项。已完成成果另写入 events。"""
+CODE = """只整理当前项目的近期目标和已完成成果，不生成项目简介或目录导航。
+items 唯一可选标题是「近期目标」，写进行中但未完成的工作、进展、阻塞、剩余事项和下一步。
+目标至多 1,200 字，只更新变化项。已完成成果另写入 events，勿把计划当成果。两者对外可见，不含路径、文件名、源码或实现细节。"""
 
 
 def instruction(space, preferences=""):
@@ -98,12 +97,12 @@ def validate(result, code=False, weekly=False):
     updates = {}
     for name, value in result["items"].items():
         title = validate_title(name)
-        if code and title not in CODE_TITLES:
+        if code and title != "近期目标":
             raise ValueError("unknown project section")
         if value is None:
             if code or title == "main":
                 raise ValueError("cannot remove a reserved section")
             updates[title] = None
         else:
-            updates[title] = validate_body(value, external=code and title != "目录导航")
+            updates[title] = validate_body(value, external=code)
     return updates

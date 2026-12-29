@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from dreams import DreamStore
+from dreams import DreamStore, ProjectConflict
 
 
 def ms(day):
@@ -28,12 +28,17 @@ class Projects(unittest.TestCase):
                                                  user="请继续项目", assistant=text))
 
     def first(self):
-        changes = {"项目简介": "工作台是摄影选片工具。", "近期目标": "接下来支持打印。",
-                   "目录导航": "编辑器入口位于 src/private/board.ts。"}
-        self.ingest("".join(changes.values()) + "已新增批量导出。", "one")
-        self.reply = dict(items=changes, events=[["00:00", "feature", "GUI", "批量导出"]])
+        identity = dict(scope="/private/one", device="a" * 36)
+        task = self.store.request("code", "project-claim", identity)["task"]
+        self.assertTrue(task)
+        self.store.request("code", "project-complete", dict(**identity, task=task,
+                           overview="工作台是摄影选片工具。", navigation="编辑器入口位于 src/private/board.ts。"))
+        self.ingest("已新增批量导出，下一步支持打印。", "one")
+        self.reply = dict(items={"近期目标": "接下来支持打印。"}, events=[["00:00", "feature", "GUI", "批量导出"]])
         self.assertEqual(self.store.run_due(ms("2026-04-02")), 0)
         self.assertEqual(len(self.calls), 1)  # no second Code global writer
+        self.assertEqual(self.calls[0]["previous"], {})
+        self.assertNotIn("board.ts", str(self.calls))
 
     def view(self, role, query="", scope=None):
         if not scope:
@@ -43,6 +48,37 @@ class Projects(unittest.TestCase):
 
     def manage(self):
         return self.store.request("chat", "list", dict(space="code:unit:/private/one", query=""))["items"]
+
+    def test_abandoned_task_can_be_reassigned_and_only_new_daily_activity_refreshes(self):
+        a = dict(scope="/private/one", device="a" * 36)
+        b = a | {"device": "b" * 36}
+        def claim(identity):
+            return self.store.request("code", "project-claim", identity)["task"]
+        def publish(identity, task):
+            return self.store.request("code", "project-complete", identity | dict(
+                task=task, overview="排版工具", navigation="入口 src/layout.py"))
+        first = claim(a)
+        self.clock.return_value += 599
+        self.assertIsNone(claim(b))
+        self.clock.return_value += 1
+        replacement = claim(b)
+        self.assertTrue(replacement)
+        self.assertNotEqual(first, replacement)
+        with self.assertRaises(ProjectConflict):
+            publish(a, first)
+        publish(b, replacement)
+        self.assertEqual(self.store.run_due(ms("2026-04-02")), 0)
+        self.assertIsNone(claim(a))
+        self.ingest("优化排版", "work")
+        for name in ("项目简介", "目录导航"):
+            self.reply = dict(items={name: "篡改"}, events=[])
+            self.assertEqual(self.store.run_due(ms("2026-04-03")), 1)
+            self.assertIsNone(claim(a))
+        self.reply = dict(items={"近期目标": "优化排版"}, events=[])
+        self.assertEqual(self.store.run_due(ms("2026-04-03")), 0)
+        self.assertIn("排版工具", self.view("code"))
+        self.assertTrue(claim(a))
+        self.assertIsNone(claim(b))
 
     def test_current_project_and_external_audiences(self):
         self.first()
@@ -74,6 +110,7 @@ class Projects(unittest.TestCase):
         self.ingest(progress, "progress", "2026-04-02")
         self.reply = dict(items={"近期目标": progress}, events=[])
         self.assertEqual(self.store.run_due(ms("2026-04-03")), 0)
+        self.assertEqual(self.calls[-1]["previous"], {"近期目标": "接下来支持打印。"})
         self.assertIn(progress, self.view("code"))
         self.assertIn(progress, self.view("chat"))
         timeline, = [item for item in self.manage() if item["title"] == "近期时间线"]
