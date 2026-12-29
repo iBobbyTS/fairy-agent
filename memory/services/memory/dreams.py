@@ -598,11 +598,7 @@ class DreamStore:
                         return False  # no consumption on provider or formatting failure
                 with self._db(write=True) as db:
                     if cutoff is not None:
-                        # A moved/deleted chat is no longer input to this scope. Never consume its new queue.
-                        consumed = db.executemany("DELETE FROM pending WHERE id=? AND space=?",
-                                                  ((r["id"], space) for r in rows))
-                        if consumed.rowcount != len(rows):
-                            raise ValueError("chat left scope")
+                        db.executemany("DELETE FROM pending WHERE id=?", ((r["id"],) for r in rows))
                     else:
                         db.executemany("DELETE FROM changes WHERE id=?", ((r["id"],) for r in rows))
                     _apply(db, space, updates, now_ms)

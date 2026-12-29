@@ -10,7 +10,7 @@
 - `context` 请求 `{scope,query?}`，可选 `query` 为当前合规提问（1–800 Unicode 码点，不存储；缺省仍读取本单元与 Code 对应视图，其他空间仅取 `main`），响应 `{dreams:[{id:string,version:number,text:string}]}`。按固定装配次序排列，不以应用次序裁决冲突，缺项可不返回；每次都是全量当前视图，客户端要让消失的项失效，`version` 是不透明的正安全整数，不能按大小比较。按所选正文生成视图标识，同一空间在不同提问下可能不同。模型仍见相同版本正文时可复用，压缩后重注。Chat：`code:global` → `ambient:global` → `chat:global` → `chat:unit:<scope>`（unfiled 不注末项）。Ambient：`chat:global` → `code:global` → `ambient:unit:<scope>` → `ambient:other:<scope>`。Code 仅 `code:unit:<scope>`。当前有效规则、用户明确请求/纠正高于记忆；在各端系统提示中明示。
 - `summary`（仅 Chat）请求 `{assistant}`，仅已过滤的完整正式回答（至多 65,536 码点，超出跳过），返回 `{summary:string}`，允许改写。建议三句左右而非限制句数；服务端和客户端均检查敏感内容与 320 个 UTF-16 码元硬上限；空或无效结果不使用。不允许指定模型、系统提示或工具。
 - 记忆设置可按篇名和正文筛选，不提供独立的 Agent 记忆检索。历史原文由 Chat 另行搜索。
-- `move`（仅 Chat）请求 `{threadId,scope}`，移动待处理输入；`detach`（仅 Chat）请求 `{threadId}`，清理待处理输入。已整理主题不跟随会话变化。两者返回 `{ok:true}`。
+- `move`（仅 Chat）请求 `{threadId,scope}`，移动待处理输入；`detach`（仅 Chat）请求 `{threadId}`，清理待处理输入。已读批次按读取时归属写入，已整理主题不跟随会话变化。两者返回 `{ok:true}`。
 - 用户管理：`spaces` `{}` → `{spaces:[{id,label}]}`；`list` `{space,query}` → `{items:[{id,title,content,updatedAt}]}`。最多 10 篇，不分页。`updatedAt` 为 UTC ISO 时间。Chat 和 Ambient 以 `main` 为主篇，有其他专题时即使清空主篇也保留空主篇。
 - `update`（仅 Chat）请求 `{space,action,id?,title?,content?}`；`id` 与 `title` 二选一，新增时用标题（1–48 码点）。动作 `save` 提交完整正文（1–1200 码点，每个空间总计最多 6000）；`forget` 删除选中的专题或清空主篇。返回 `{ok:true}`。对话工具只允许作用于当前组。
 - Settings 仅经已授权的 Chat API 管理：`GET /api/chat/memory?space=…&q=…`；`PATCH /api/chat/memory` 按 `space`、`id`、`action` 和保存时的 `content` 修改。不再支持旧版兼容路径或独立管理代理。

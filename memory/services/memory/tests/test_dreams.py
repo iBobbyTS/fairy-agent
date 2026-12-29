@@ -374,23 +374,44 @@ class DreamStoreTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             self.chat("move", threadId="t", scope="a")
 
-    def test_departed_threads_cannot_publish_in_the_old_scope(self):
+    def test_move_and_detach_after_read_do_not_reject_or_replay_this_batch(self):
         self.ingest("one=moved")
-        self.ingest("two=lost", thread="s")
+        self.ingest("two=removed", thread="s")
 
         def reroute(system, payload):
+            self.model.side_effect = summarize
             self.chat("move", threadId="t", scope="dest")
             self.chat("detach", threadId="s")
+            self.ingest("three=new")
             return summarize(system, payload)
 
         self.model.side_effect = reroute
-        self.assertEqual(self.store.run_due(DAY), 1)
-        self.assertFalse(self.context())
-        self.model.side_effect = summarize
+        self.assertEqual(self.store.run_due(DAY), 0)
+        self.assertEqual(self.contents(), {"main": "", "one": "moved", "two": "removed"})
         self.run_now()
-        self.assertEqual(self.contents("chat:unit:dest"), {"main": "", "one": "moved"})
-        self.assertNotIn("lost", self.context_text("lost"))
-        self.assertFalse(self.chat("list", space="chat:unit:a", query="")["items"])
+        self.assertEqual(self.contents("chat:unit:dest"), {"main": "", "three": "new"})
+
+    def test_one_thread_ten_days_with_a_missed_midnight_and_restart(self):
+        for day in range(1, 11):
+            start = int(datetime(2026, 12, day).timestamp()) * 1000
+            self.ingest(f"main=第{day}天", at=start + 10 * 3600000, assistant=f"结果{day}")
+            if day == 5:
+                self.store = DreamStore(self.path, self.model)
+                continue
+            self.model.reset_mock()
+            self.assertEqual(self.store.run_due(start + DAY), 0)
+            self.assertEqual(self.store.run_due(start + DAY), 0)
+            unit, rollup = self.payloads()
+            self.assertIn("notebooks", rollup)
+            self.assertEqual(len(unit["conversations"]), 1)
+            if day == 6:
+                self.assertNotIn("date", unit)
+                self.assertEqual(turns(unit), [[f"2026-12-0{d} 10:00", f"main=第{d}天", f"结果{d}"] for d in (5, 6)])
+            else:
+                self.assertEqual(unit["date"], f"2026-12-{day:02d}")
+                self.assertEqual(turns(unit), [["10:00", f"main=第{day}天", f"结果{day}"]])
+            with self.store._db() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM pending").fetchone()[0], 0)
 
     def test_old_values_can_return_and_unchanged_days_do_not_republish(self):
         for content, at in [("north", 10), ("south", 50), ("north", 80), ("east", 20)]:
