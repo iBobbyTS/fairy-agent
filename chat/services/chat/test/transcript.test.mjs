@@ -56,9 +56,15 @@ test('history pages preserve whole visible turns and support seeking an old mess
   assert.equal(old.before, null);
   assert.deepEqual([...old.rows, ...previous.rows, ...latest.rows], rows);
   const sought = transcriptPage(rows, starts, { message: old.rows[1].id });
+  assert.equal(sought.before, null);
   assert.ok(sought.rows.some(row => row.id === old.rows[1].id));
   const next = transcriptPage(rows, starts, { after: sought.after });
+  assert.equal(next.rows.at(0)?.text, 'Prompt 24');
   assert.ok(next.rows.every(row => row.id >= sought.after));
+  const last = transcriptPage(rows, starts, { after: next.after });
+  assert.equal(last.rows.at(0)?.text, 'Prompt 48');
+  assert.equal(last.after, null);
+  assert.deepEqual([...sought.rows, ...next.rows, ...last.rows], rows);
   assert.equal(transcriptPage(rows, starts, { after: Number.MAX_SAFE_INTEGER }).rows.length, 0);
 });
 

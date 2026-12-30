@@ -125,6 +125,8 @@ try {
   artifactDocuments[linkedDocument.id] = linkedDocument;
   const linkedFile = '9a1d0c52-3e4f-4a67-8b21-5c7d9e2f4a66';
   const linkableFile = '7c53d0e1-2f6a-4b57-9a83-13579bdf2460';
+  const notesFile = crypto.randomUUID();
+  const firstFileAt = Date.parse('2026-12-04T10:00:00Z');
   const markdownFile = '4d8a1c62-9e3f-4b7a-8c15-2f6e9a0b3d71';
   const jsonFile = 'b5e2f971-3c4d-4a68-9d10-7f1c88e5a243';
   const [voice, clip] = await Promise.all([
@@ -133,7 +135,7 @@ try {
   ]);
   const artifactFiles = {
     [linkedFile]: {title: 'brief.txt', mediaType: 'text/plain', text: 'brief from the file\n'},
-    'file-txt': {title: 'notes.txt', mediaType: 'text/plain', text: 'hello from the file\n'},
+    [notesFile]: {title: 'notes.txt', mediaType: 'text/plain', text: 'hello from the file\n'},
     'file-png': {title: 'chart.png', mediaType: 'image/png', base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='},
     'file-pdf': {title: 'report.pdf', mediaType: 'application/pdf', text: '%PDF-1.4\n'},
     'file-bin': {title: 'archive.zip', mediaType: 'application/octet-stream', text: 'PK\u0003\u0004'},
@@ -304,7 +306,7 @@ try {
         return;
       }
       // Every upload is its own file, as the service's generated IDs make them.
-      const id = 'file-up-' + fileUploads.length;
+      const id = crypto.randomUUID();
       // One that names the file it replaces is a new version of that file, which answers with the service's reasons.
       const replace = params.get('replace');
       let versions;
@@ -324,6 +326,7 @@ try {
       }
       artifactFiles[id] = {title: name, uploadedAs: name, mediaType: /\.md$/i.test(name) ? 'text/markdown' : 'text/plain',
         base64: raw.toString('base64'),
+        versionAt: firstFileAt + fileUploads.length * 60_000,
         ...(versions ? {versions, resource: versions.at(-1)} : {}),
         ...(replace && artifactFiles[replace].project ? {project: artifactFiles[replace].project} : {})};
       if (versions) versions.unshift(id);
@@ -420,7 +423,8 @@ try {
         // As the service lists them: by name, with the name the file was saved under, and without a title.
         const files = (first?.versions ?? []).map(id => {
           const {title, ...version} = artifactFile(id, artifactFiles[id]);
-          return {...version, name: title, filename: artifactFiles[id].uploadedAs ?? title};
+          return {...version, name: title, filename: artifactFiles[id].uploadedAs ?? title,
+            createdBy: id === markdownFile ? 'chat' : 'user', versionAt: artifactFiles[id].versionAt ?? firstFileAt};
         });
         response.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify({files}));
         return;
@@ -1235,10 +1239,16 @@ try {
     await desktopPanel.locator('.versions').getByRole('button', {name: /Current version/}).click();
     assert.equal(await shownTools().getByRole('button', {name: 'Version history'}).getAttribute('aria-expanded'), 'true');
     const groups = histories.get('doc-1').revisions();
-    assert.equal(await desktopPanel.locator('.versions .version').count(), groups.length);
+    const documentRows = shownTools().locator('.versions .version');
+    await shownTools().locator('.versions .version[aria-current=true]:enabled').waitFor();
+    assert.ok(groups.length > 0);
+    assert.equal(await documentRows.count(), groups.length);
     assert.equal(await desktopPanel.locator('.versions .saves').count(), groups.filter(group => group.saveCount > 1).length);
-    // Every version is listed under its name with the extension.
-    for (const name of await desktopPanel.locator('.versions .version').allInnerTexts()) assert.match(name, /^.+\.md\n/);
+    // The title has its own field. Line breaks between it and the author depend on layout.
+    assert.deepEqual(await documentRows.locator('span').allInnerTexts(),
+      groups.map(({title}) => title.endsWith('.md') ? title : title + '.md'));
+    assert.deepEqual(await documentRows.locator('small:first-of-type').allInnerTexts(),
+      groups.map(({saveCount}, index) => (index === 0 ? 'Current version · ' : '') + 'You' + (saveCount === 1 ? ' · 1 save' : '')));
     // Under the version history the tools count the chats that carry the document and unfold them, the one that carried
     // it last first. A chat opens at the message that carries the document last in it.
     const uses = () => desktopPanel.locator('aside.artifact-tools .uses');
@@ -1285,7 +1295,7 @@ try {
     await shownTools().getByText('Not used in any chat').waitFor();
     assert.deepEqual(await shownTools().locator('.tool-row').allInnerTexts(), ['Rename', 'Download', 'Copy internal link', 'Not used in any chat']);
     assert.equal(await shownTools().locator('.tool-note').innerText(), 'Size: 20 byte');
-    const fileLink = origin + '/#artifacts/file/file-txt';
+    const fileLink = origin + '/#artifacts/file/' + notesFile;
     const downloadHref = await shownTools().getByRole('link', {name: 'Download'}).getAttribute('href');
     assert.equal(await copyLink(), fileLink);
     // The name is changed in the same place. The field selects the name of the file without its extension, which a
@@ -1319,7 +1329,7 @@ try {
     assert.equal(fileDownload.suggestedFilename(), 'renamed-notes.txt');
     await desktopPanel.getByRole('button', {name: 'Close renamed-notes.txt'}).click();
     // List entries already identify the resource. Neither opening nor renaming requires a metadata probe.
-    assert.deepEqual(resourceRequests, ['PATCH /api/chat/resources/resource-file-txt', 'PATCH /api/chat/resources/resource-file-txt']);
+    assert.deepEqual(resourceRequests, Array(2).fill('PATCH /api/chat/resources/resource-' + notesFile));
     // A second file is renamed the same way. Its link is what it was before, and opens the file under its new name.
     await shelf.getByRole('button', {name: /^memo\.log/}).dblclick();
     await pane.locator('.file-text').waitFor();
@@ -1406,11 +1416,14 @@ try {
     const pinned = append('Pinned', '2026-12-04T10:01:00Z');
     const end = append('Latest', '2026-12-04T10:02:00Z');
     const restores = [];
+    const edits = [];
+    const restoredId = crypto.randomUUID();
     const requests = [];
     const path = '/api/chat/artifacts/' + id;
     await historyPage.route(url => url.pathname === path, route => {
       if (route.request().method() === 'PATCH') {
         const change = route.request().postDataJSON();
+        edits.push(change);
         const saved = history.save(change, crypto.randomUUID(), '2026-12-04T10:04:00Z');
         return route.fulfill({json: {...saved, changed: true}});
       }
@@ -1428,7 +1441,7 @@ try {
       if (restores.length === 1) {
         const saved = history.read(restores[0].revisionId);
         history.save({title: saved.title, markdown: saved.markdown, saveKind: 'restore'},
-          crypto.randomUUID(), '2026-12-04T10:03:00Z', saved.revisionId);
+          restoredId, '2026-12-04T10:03:00Z', saved.revisionId);
         return route.fulfill({status: 503, json: {}});
       }
       return route.fulfill({json: {...history.read(), replayed: true, changed: true}});
@@ -1482,6 +1495,10 @@ try {
     await source.fill('After restoring');
     await historyPage.clock.fastForward(3_100);
     await panel.locator('.status').getByText('All changes saved', {exact: false}).waitFor();
+    assert.equal(edits.length, 1);
+    assert.deepEqual(savedContent(edits[0]), {baseRevisionId: restoredId, title: 'Pinned', markdown: 'After restoring'});
+    assert.equal(edits[0].saveKind, 'auto');
+    assert.notEqual(edits[0].operationId, restores[0].operationId);
     assert.equal(history.read().markdown, 'After restoring');
     assert.deepEqual(history.revisions().map(group => group.saveCount), [1, 1, 3]);
     assert.equal(await source.isEditable(), true);
@@ -1903,10 +1920,31 @@ try {
     const holds = expected => versioned.waitForFunction(expected => [...document.querySelectorAll('.artifact-pane:not([hidden]) .cm-line')]
       .map(line => line.textContent).join('\n') === expected, expected, {polling: 100});
     const copy = async () => {
-      await tools().getByRole('status').waitFor({state: 'detached'});
+      const copied = tools().getByRole('status').filter({hasText: /^Link copied$/});
+      await copied.waitFor({state: 'detached'});
       await tools().getByRole('button', {name: 'Copy internal link'}).click();
-      await tools().getByRole('status').waitFor();
+      await copied.waitFor();
       return versioned.evaluate(() => navigator.clipboard.readText());
+    };
+    // A fresh context cannot reopen a tab left in localStorage instead of following the copied link.
+    const checkPlanLink = async (href, currentId, heading) => {
+      const opened = await browser.newPage({viewport: {width: 1100, height: 820}, locale: 'en-US'});
+      try {
+        const reads = [];
+        opened.on('response', response => {
+          const url = new URL(response.url());
+          if (url.pathname.endsWith('/content') && !url.searchParams.has('meta') && response.ok()) reads.push(url.pathname);
+        });
+        await opened.goto(href);
+        const openedPanel = opened.locator('aside.artifact-panel');
+        await openedPanel.locator('.document-body h1').waitFor();
+        assert.equal(new URL(opened.url()).hash, '#artifacts');
+        assert.deepEqual(await openedPanel.getByRole('tab').allInnerTexts(), ['plan.md']);
+        assert.deepEqual(await openedPanel.locator('.doc-block').allInnerTexts(), [heading, 'First note']);
+        assert.ok(reads.includes('/api/chat/resource-revisions/' + currentId + '/content'), JSON.stringify(reads));
+      } finally {
+        await opened.close();
+      }
     };
     const rename = async name => {
       await tools().getByRole('button', {name: 'Rename'}).click();
@@ -1954,6 +1992,7 @@ try {
       .map(tab => [tab.kind, tab.id, tab.resourceId, tab.title])), [['file', markdownFile, 'resource-' + markdownFile, 'plan.md']]);
     const link = await copy();
     assert.equal(link, origin + '/#artifacts/file/' + second);
+    await checkPlanLink(link, second, 'Plan v2');
     await versioned.goto('about:blank');
     await versioned.goto(origin + '/#artifacts');
     await panel.getByRole('tab', {name: 'plan.md'}).waitFor();
@@ -1964,13 +2003,18 @@ try {
 
     // The versions of the file are its history. One that is chosen is read alone, and is restored as a new version.
     await tools().getByRole('button', {name: 'Version history'}).click();
-    await panel.locator('.versions').getByRole('button', {name: /Version 1/}).waitFor();
-    // The list is read when it is shown: what it lists is there once its last version is.
-    await versions().nth(1).waitFor();
+    const previous = versions().nth(1);
+    await previous.waitFor();
     assert.equal(await versions().count(), 2);
-    assert.deepEqual((await versions().allInnerTexts()).map(text => text.trim().split(/\s+/).join(' ')),
-      ['plan.md Current version', 'plan.md Version 1']);
-    await panel.locator('aside.artifact-tools .versions').getByRole('button', {name: /Version 1/}).click();
+    const checkPrevious = async (maker, at) => {
+      const credit = await previous.locator('small').innerText();
+      assert.equal(credit.replace(/\s*·\s*/g, ' · '), maker + ' · ' + when(at));
+      assert.equal(await previous.locator('time').getAttribute('datetime'), new Date(at).toISOString());
+    };
+    assert.equal((await versions().first().innerText()).replace(/\s+/g, ' '), 'plan.md Current version');
+    assert.equal(await previous.locator('span').innerText(), 'plan.md');
+    await checkPrevious('Chat', firstFileAt);
+    await previous.click();
     await panel.getByText('You’re viewing an earlier version.').waitFor();
     assert.equal(await pane.locator('.document-body h1').innerText(), 'Plan');
     assert.equal(await versioned.getByRole('textbox', {name: 'Markdown content'}).count(), 0);
@@ -1984,9 +2028,13 @@ try {
     assert.equal(await pane.locator('.document-body h1').innerText(), 'Plan');
     await versions().nth(2).waitFor();
     assert.equal(await versions().count(), 3);
+    await checkPrevious('You', artifactFiles[second].versionAt);
     // The link names the version that is current, which the restored version now is. The name belongs to the file as
     // a whole: changing it writes no version, and leaves the link as it is.
-    const restoredLink = origin + '/#artifacts/file/' + third;
+    const restoredLink = await copy();
+    assert.equal(restoredLink, origin + '/#artifacts/file/' + third);
+    await checkPlanLink(restoredLink, third, 'Plan');
+    await checkPlanLink(link, third, 'Plan');
     await rename('roadmap.md');
     await panel.getByRole('tab', {name: 'roadmap.md'}).waitFor();
     assert.deepEqual(fileRenames.at(-1), ['plan.md', 'roadmap.md']);
@@ -2005,8 +2053,9 @@ try {
     assert.equal(fileVersions.length, 2);
     await rename('plan.md');
     await pane.locator('.document-body h1').waitFor();
-    // A link that names a version that was replaced opens the file as it is now, in the tab of the file.
-    await versioned.goto(origin + '/#artifacts/file/' + markdownFile);
+    // An older link also resolves to the existing tab instead of creating a duplicate.
+    await versioned.goto(link);
+    await versioned.waitForURL(origin + '/#artifacts');
     await panel.getByRole('tab', {name: 'plan.md'}).waitFor();
     assert.equal(await panel.getByRole('tab').count(), 1);
     assert.equal(await pane.locator('.document-body h1').innerText(), 'Plan');
@@ -3271,7 +3320,7 @@ try {
   await page.reload();
   await page.locator('[data-mount-status] [role="status"]').filter({hasText: /refresh/i}).waitFor();
   // A document is asked for by its ID and a file by the resource of it. Read-only multi-project files also have a resource.
-  for (const asked of ['document doc-1', 'document doc-2', 'file ' + markdownFile, 'file file-wide', 'file file-txt']) assert.ok(useRequests.includes(asked), asked);
+  for (const asked of ['document doc-1', 'document doc-2', 'file ' + markdownFile, 'file file-wide', 'file ' + notesFile]) assert.ok(useRequests.includes(asked), asked);
   assert.equal(useRequests.includes('file txt'), false);
   assert.deepEqual(errors, []);
   console.log('PASS: local Wrangler Access simulation, mounted deep links, streaming, origin isolation, API precedence, and missing asset state');

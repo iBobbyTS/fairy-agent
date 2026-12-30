@@ -9,6 +9,31 @@ permissions:
   contents: read
 
 jobs:
+  platform:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: 'python3 -m pip install --only-binary=:all: -r platform-docs/deploy/requirements.txt'
+      - name: Prepare offline Compose configuration checks
+        run: |
+          docker compose version
+          # Planned features use this context; config needs no daemon or VM.
+          docker context create colima-fairy --docker "host=unix://$RUNNER_TEMP/unused.sock"
+          mkdir -p "$RUNNER_TEMP/bin"
+          printf '%s\n' '#!/bin/sh' 'exec docker compose "$@"' > "$RUNNER_TEMP/bin/docker-compose"
+          chmod +x "$RUNNER_TEMP/bin/docker-compose"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: ./fairy sync
+      - run: python3 -B -m unittest discover -s platform-docs/local-stack -v
+      - run: python3 -B -m unittest discover -s platform-docs/deploy -v
+
   projections:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

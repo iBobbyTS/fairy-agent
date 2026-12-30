@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { createDocumentServer } from '../runtime/documents.mjs';
 import { createDocuments } from '../dist/host/documents.mjs';
 
-test('document index passes a 64 MiB PDF in bounded pieces and reuses the staged bytes', async () => {
+test('document index passes a 64 MiB PDF in bounded pieces and reuses the staged bytes', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'chat-document-stream-'));
   const socket = join(directory, 'service.sock');
   const parser = join(directory, 'parser.mjs');
@@ -41,9 +41,19 @@ test('document index passes a 64 MiB PDF in bounded pieces and reuses the staged
       const first = Buffer.alloc(1024 * 1024);
       first.write('%PDF-1.7');
       const padding = Buffer.alloc(first.length);
-      return Readable.from((function* () {
+      // Do not release the rest of the file until the server sees actual body bytes.
+      let receiver;
+      server.once('request', req => req.once('readable', () => {
+        if (req.readableLength) receiver = req.socket;
+      }));
+      return Readable.from((async function* () {
         yield first;
-        for (let sent = first.length; sent < bytes; sent += padding.length) yield padding;
+        await t.waitFor(() => assert.ok(receiver, 'Expected the PDF header before producing more bytes'));
+        for (let sent = first.length; sent < bytes; sent += padding.length) {
+          // Allow socket and stream buffering, but not unbounded read-ahead after the header.
+          assert.ok(sent + padding.length - receiver.bytesRead <= 8 * padding.length, 'PDF producer outran the receiver');
+          yield padding;
+        }
       })());
     }
     const documents = createDocuments(socket, {});

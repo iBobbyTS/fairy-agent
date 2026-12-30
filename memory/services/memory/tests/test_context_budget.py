@@ -1,4 +1,5 @@
 """Use the shipping tokenizer and model envelope, not estimated tokens per row."""
+import io
 import json
 import tempfile
 import unittest
@@ -6,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
-from dream_api import DreamModel, ProjectionDreamModel
+from dream_api import DreamAPI, DreamModel, ProjectionDreamModel, summary_instruction
 from dream_tokens import count
 from dreams import DreamStore, FRAME_TOKENS
 
@@ -88,7 +89,7 @@ class Budget(unittest.TestCase):
         self.assertEqual(len(request["notebooks"]), 75)
         self.assertTrue(all(set(row) == {"主题"} for row in request["notebooks"]))
 
-    def test_projection_shrinks_before_dispatch_and_summary_uses_same_guard(self):
+    def test_projection_shrinks_before_dispatch(self):
         path = self.folder / "route.json"
         config = dict(revision="a", url="https://test.invalid/", apiKey="test", model="test", contextWindow=8192)
         path.write_text(json.dumps(config))
@@ -98,7 +99,25 @@ class Budget(unittest.TestCase):
         with patch("dream_api.build_opener") as transport:
             with self.assertRaisesRegex(RuntimeError, "budget"):
                 projected("甲" * 150, {"space":"chat:global"})
-            model = DreamModel(config["url"], "test", "test", context_window=128)
-            with self.assertRaisesRegex(RuntimeError, "budget"):
-                model("summary", {"space":"chat:summary", "answer":"甲" * 100})
             transport.assert_not_called()
+
+    def test_summary_budget_counts_the_plain_answer_before_dispatch(self):
+        answer = '已完成审查。\n结论："尚未上线"。'
+        tokens = count(summary_instruction()) + count(answer) + FRAME_TOKENS
+        window = (tokens * 5 + 3) // 4  # Smallest window admitting this answer at 80%.
+        self.store.generate = DreamModel("https://test.invalid/", "test", "test", context_window=window)
+        api = DreamAPI(self.store, {"chat": "chat" * 8})
+        with patch("dream_api.build_opener") as transport:
+            send = transport.return_value.open
+            summary = {"summary": "尚未上线。"}
+            choice = dict(finish_reason="stop", message=dict(content=json.dumps(summary)))
+            send.return_value = io.BytesIO(json.dumps({"choices": [choice]}).encode())
+
+            with self.assertRaisesRegex(RuntimeError, "budget"):
+                api.summarize(answer + "还有补充内容。")
+            transport.assert_not_called()
+
+            self.assertEqual(api.summarize(answer), summary)
+            send.assert_called_once()
+            messages = json.loads(send.call_args.args[0].data)["messages"]
+            self.assertEqual(messages[1], {"role": "user", "content": answer})

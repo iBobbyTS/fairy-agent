@@ -163,7 +163,9 @@ test("a committed Outlook event wakes Ambient with the configured thread and mai
   const sourceId = source.id;
   const assistant = service.createAssistant({name: "Work", emailThreadCount: 2});
   store.put("message", {id: "last", role: "user", text: "Focus until noon"}, assistant.id);
-  await service.createRule(assistant.id, {type: "connector", sourceId, askWhen: "Review"});
+  const before = service.messages(assistant.id);
+  assert.equal(before.length, 1);
+  const rule = await service.createRule(assistant.id, {type: "connector", sourceId, askWhen: "Review"});
   const request = once(server, "request");
   service.start();
   const [req] = await request;
@@ -174,6 +176,10 @@ test("a committed Outlook event wakes Ambient with the configured thread and mai
   assert.deepEqual(turn.classification, {decision: "ask", summary: "previous content"});
   assert.deepEqual(turn.context.thread.map(message => message.id), ["new", "previous"]);
   assert.equal(turn.context.history[0].text, "Focus until noon");
-  assert.equal(service.messages(assistant.id).length, 1);
+  await t.waitFor(() => {
+    const run = service.runs(assistant.id, rule.id).find(item => item.id === turn.run.id);
+    assert.equal(run?.status, "completed");
+  });
+  assert.deepEqual(service.messages(assistant.id), before);
   assert.equal(store.get("config", "connector-cursor").cursor, 1);
 });

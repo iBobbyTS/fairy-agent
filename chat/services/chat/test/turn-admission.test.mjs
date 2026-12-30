@@ -374,6 +374,35 @@ test('invalid final filing cannot promote the preview or file a subsequent answe
   assert.equal((await api('collections')).length, 1);
 });
 
+test('scheduled targets must exist and match the destination type on create and edit', async t => {
+  const { id, api, restart, requests } = await host(t, () => 'Unexpected run');
+  const group = await api('collections', { kind: 'group', name: 'Field notes' });
+  const create = target => api('tasks', { name: 'Briefing', prompt: 'Review the notes', target,
+    schedule: { frequency: 'once', date: '2099-01-01', time: '10:00', timeZone: 'UTC' } });
+  const wrongKind = { kind: 'new_chat', title: 'Briefing', organization: 'project', collection_id: group.id };
+  const thread = { kind: 'thread', thread_id: id };
+  await assert.rejects(create({ ...thread, thread_id: randomUUID() }), /tasks: 404.*no longer exists/);
+  await assert.rejects(create(wrongKind), /tasks: 400.*new chat in a project/);
+  assert.deepEqual(await api('tasks'), []);
+
+  const saved = await create(thread);
+  assert.deepEqual(saved.target, { kind: 'thread', threadId: id });
+  const path = 'tasks/' + saved.id;
+  const edit = target => api(path, { target }, 'PATCH');
+  await assert.rejects(edit(wrongKind), /: 400.*new chat in a project/);
+  await api('threads/' + id, undefined, 'DELETE');
+  await assert.rejects(edit(thread), /: 404.*no longer exists/);
+  assert.deepEqual(await api('tasks'), [saved]);
+  await restart();
+  assert.deepEqual(await api('tasks'), [saved]);
+
+  const moved = await edit({ ...wrongKind, organization: 'group' });
+  assert.deepEqual(moved.target, { kind: 'new_chat', title: 'Briefing', organization: 'group', collectionId: group.id });
+  await restart();
+  assert.deepEqual(await api(path), moved);
+  assert.equal(requests.length, 0);
+});
+
 test('a scheduled turn in a resumed chat keeps the chosen model but cannot ask questions or manage tasks', async t => {
   const attempts = [
     ['ask_user_question', { questions: [{ id: 'choice', question: 'Which one?' }] }],

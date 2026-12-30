@@ -69,6 +69,7 @@ if (command === "features") {
     npm("web-frontend", "test:build");
     npm("web-frontend", "test:edge-contracts");
     run("platform-docs/deploy", "python3", "-B", "-m", "unittest", "discover");
+    run("platform-docs/local-stack", "python3", "-B", "-m", "unittest", "discover");
     break;
   case "dev": run(".", stack, "up"); break;
   case undefined: case "--help": case "help": usage(); break;

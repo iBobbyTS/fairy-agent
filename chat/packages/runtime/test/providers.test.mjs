@@ -178,11 +178,20 @@ test('imagegen sends only selected visible attachments in order and returns a sa
   assert.equal(requests.length, 3);
 });
 
-test('cancellation reaches the underlying fetch and does not become a provider failure', async t => {
+test('cancellation reaches the underlying fetch and does not become a provider failure', { timeout: 5000 }, async t => {
   const controller = new AbortController();
+  const started = Promise.withResolvers();
   const { run } = fixture(t, ({ signal }) => {
-    controller.abort();
-    signal.throwIfAborted();
+    started.resolve(signal);
+    return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
   });
-  await assert.rejects(run('web_fetch', { url }, controller.signal), { name: 'AbortError' });
+  const pending = run('web_fetch', { url }, controller.signal);
+  const signal = await started.promise;
+  assert.equal(signal.aborted, false);
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.equal(signal.aborted, true);
+  assert.equal(signal.reason, controller.signal.reason);
 });

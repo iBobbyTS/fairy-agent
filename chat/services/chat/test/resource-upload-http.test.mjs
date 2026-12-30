@@ -68,11 +68,16 @@ test('persistent upload publication resumes, stays scoped, and preserves replace
 
   const ordinary = await stage('Ordinary attachment', {}, 'test-chat');
   await uploads.close();
+  assert.equal(files.available(ordinary), false);
   uploads = createResourceUploads(directory, files, sources);
-  const first = await completed(ordinary, {});
-  assert.equal(first.revisionId, ordinary);
-  assert.deepEqual(await completed(ordinary, {}), first);
+  // A complete request also wakes publication. Observe recovery before replaying it.
+  await t.waitFor(() => assert.ok(files.available(ordinary), 'Startup must publish the pending attachment'), { timeout: 500 });
   assert.equal(await text(files.stream(ordinary)), 'Ordinary attachment');
+  const first = files.info(ordinary);
+  assert.equal(first.revisionId, ordinary);
+  const receipt = { status: 200, result: { file: first } };
+  assert.deepEqual(await uploads.complete('owner', ordinary, {}), receipt);
+  assert.deepEqual(await uploads.complete('owner', ordinary, {}), receipt);
 
   const target = { projectId: project.id };
   const initial = await stage('First version', target, 'test-project');

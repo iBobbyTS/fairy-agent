@@ -8,13 +8,19 @@ import { test } from 'node:test';
 import { createAmbientDriver } from '../src/driver.mjs';
 import { createAmbientExecution } from '../src/execution.mjs';
 
+const inputRevision = 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5';
+const outputRevision = 'be29efd4-4579-4958-9bd8-a48d64bcc23e';
+const outputResource = 'd34a115a-1d9b-4c43-8eea-65188c684efc';
+
 // A stand-in for Chat: it answers the three internal routes Ambient uses for native execution.
 function chatStub() {
   const calls = [];
-  const input = Buffer.from('library bytes');
+  const files = new Map([[inputRevision, Buffer.from('library bytes')]]);
   const server = createServer(async (req, res) => {
     calls.push({ method: req.method, url: req.url, headers: req.headers });
     if (req.url.startsWith('/internal/v1/execution/input/')) {
+      const input = files.get(req.url.split('/').at(-1));
+      if (!input) { res.writeHead(404); return res.end(); }
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(input.length) });
       return res.end(input);
     }
@@ -25,14 +31,15 @@ function chatStub() {
       res.setHeader('Content-Type', 'application/json');
       const item = JSON.parse(decodeURIComponent(req.headers['x-fairy-output']));
       if (item.name === 'stale.txt') { res.writeHead(409); return res.end('{}'); }
-      return res.end(JSON.stringify({ id: 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5', revisionId: 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5', version: 2,
-        resourceId: 'd34a115a-1d9b-4c43-8eea-65188c684efc', name: item.title ?? item.name, bytes: delivered.length }));
+      files.set(outputRevision, delivered);
+      return res.end(JSON.stringify({ id: outputRevision, revisionId: outputRevision, version: 2,
+        resourceId: outputResource, name: item.title ?? item.name, bytes: delivered.length }));
     }
     res.statusCode = 404;
     res.end('{}');
   });
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve({
-    calls,
+    calls, files,
     url: 'http://127.0.0.1:' + server.address().port,
     close: () => new Promise(done => { server.closeAllConnections(); server.close(done); }),
   })));
@@ -97,37 +104,37 @@ function brokerStub({ output = Buffer.from('made in workspace') } = {}) {
 test('run_container keeps a workspace per Assistant, reads a library input, and delivers into the library', async t => {
   const chat = await chatStub();
   t.after(() => chat.close());
-  const broker = await brokerStub();
+  const output = Buffer.from('LIBRARY BYTES');
+  const broker = await brokerStub({ output });
   t.after(() => broker.close());
   const execution = createAmbientExecution({
     env: { FAIRY_INTEROP_TOKEN: 'x'.repeat(32), CHAT_EXEC_BACKEND: 'container', CHAT_EXEC_SOCKET: broker.socket },
     chat: path => chat.url + path,
   });
-  const file = 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5';
   const turn = { assistantId: 'assistant-1', live: () => true,
-    artifactAction: async () => ({ kind: 'file', bytes: 13 }) };
-  const declared = { name: 'result.txt', title: '结果.txt', base_revision_id: file };
-  const result = await execution.tool.execute({ command: 'cat /input/source.bin > /out/result.txt',
-    inputs: [{ revision_id: file, alias: 'source.bin' }], outputs: [declared] },
+    artifactAction: async (_action, { id }) => ({ kind: 'file', bytes: chat.files.get(id).length }) };
+  const declared = { name: 'result.txt', title: '结果.txt', base_revision_id: inputRevision };
+  const result = await execution.tool.execute({ command: 'tr a-z A-Z < /input/source.bin > /out/result.txt',
+    inputs: [{ revision_id: inputRevision, alias: 'source.bin' }], outputs: [declared] },
   { signal: new AbortController().signal, callId: 'call-1' }, turn);
 
   // The command's output reaches the model, with the delivered file named by its library ID.
   assert.match(result.text, /Task stdout/);
-  assert.match(result.text, /Delivered 结果/);
-  assert.equal(result.artifacts[0].version, 2);
-  assert.equal(result.artifacts[0].title, '结果.txt');
-  assert.equal(result.fileIds.length, 1);
+  assert.ok(result.text.includes(`Delivered 结果.txt (ID ${outputRevision}).`));
+  assert.deepEqual(result.fileIds, [outputRevision]);
+  assert.deepEqual(result.artifacts, [{ resource_id: outputResource, revision_id: outputRevision,
+    version: 2, title: '结果.txt', bytes: output.length }]);
   // The input was read from the library and uploaded to the workspace under its alias, whole.
   assert.deepEqual(broker.uploads.map(item => item.alias), ['source.bin']);
   assert.equal(broker.uploads[0].bytes.toString(), 'library bytes');
-  assert.ok(chat.calls.some(call => call.url === '/internal/v1/execution/input/' + file));
+  assert.ok(chat.calls.some(call => call.url === '/internal/v1/execution/input/' + inputRevision));
   // Chat receives the exact output declaration and its producing tool.
   const delivered = chat.calls.find(call => call.url === '/internal/v1/execution/deliver');
   assert.equal(delivered.headers['x-fairy-file-name'], 'result.txt');
   assert.equal(delivered.headers['x-fairy-file-producer'], 'run_container');
   assert.equal(delivered.headers['x-fairy-file-source'], undefined);
   assert.deepEqual(JSON.parse(decodeURIComponent(delivered.headers['x-fairy-output'])), declared);
-  await assert.rejects(execution.tool.execute({ command: 'true', outputs: [{ name: 'stale.txt', base_revision_id: file }] },
+  await assert.rejects(execution.tool.execute({ command: 'true', outputs: [{ name: 'stale.txt', base_revision_id: inputRevision }] },
     { signal: new AbortController().signal, callId: 'stale' }, turn), /base_revision_id/);
   assert.equal(delivered.headers.authorization, 'Bearer ' + 'x'.repeat(32));
   // The workspace is keyed by the Assistant alone, so another Assistant has a workspace of its own.
@@ -138,8 +145,11 @@ test('run_container keeps a workspace per Assistant, reads a library input, and 
   // The second Assistant has a workspace of its own, and the first keeps its workspace across calls.
   assert.equal(broker.scopes.size, 2);
   assert.ok(broker.scopes.has(scope));
-  // The same Assistant keeps the same workspace across calls.
-  await execution.tool.execute({ command: 'true' }, { signal: new AbortController().signal, callId: 'call-3' }, turn);
+  // Reopen the published revision in the same workspace, not the file it replaced.
+  await execution.tool.execute({ command: 'cat /input/result.txt', inputs: [{ revision_id: result.fileIds[0], alias: 'result.txt' }] },
+    { signal: new AbortController().signal, callId: 'call-3' }, turn);
+  assert.equal(chat.calls.at(-1).url, '/internal/v1/execution/input/' + outputRevision);
+  assert.deepEqual(broker.uploads.at(-1), { alias: 'result.txt', bytes: output });
   assert.equal(broker.scopes.size, 2);
   assert.ok(broker.scopes.has(scope));
 });
@@ -178,12 +188,16 @@ test('the tool rejects what it will not pass to the broker before any request is
 
 test('run_python sends one step to Chat and returns its text and delivered files', async t => {
   const calls = [];
+  const created = { resource_id: outputResource, revision_id: outputRevision, title: 'out.txt', version: 1, bytes: 2 };
+  const updated = { ...created, revision_id: '51c9ad41-dfd8-457c-a44a-289e4b1a6a08', title: '结果.txt', version: 2, bytes: 3 };
   const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     calls.push({ url: req.url, token: req.headers.authorization, body: JSON.parse(Buffer.concat(chunks).toString()) });
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ text: '42', artifacts: [], fileIds: ['a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5'] }));
+    const file = calls.length === 1 ? created : updated;
+    res.end(JSON.stringify({ text: `${file === created ? '42\n' : ''}Delivered ${file.title} (ID ${file.revision_id}).`,
+      artifacts: [file], fileIds: [file.revision_id] }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(done => { server.closeAllConnections(); server.close(done); }));
@@ -191,21 +205,25 @@ test('run_python sends one step to Chat and returns its text and delivered files
     env: { FAIRY_INTEROP_TOKEN: 't'.repeat(32) }, chat: path => 'http://127.0.0.1:' + server.address().port + path,
   });
   const result = await execution.python.run(
-    { code: 'print(6 * 7)', inputs: [{ revision_id: 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5', alias: 'data.csv' }], outputs: [{ name: 'out.txt' }] },
+    { code: "print(6 * 7); open('out.txt', 'w').write(str(6 * 7))", inputs: [{ revision_id: inputRevision, alias: 'data.csv' }], outputs: [{ name: 'out.txt' }] },
     new AbortController().signal);
-  assert.equal(result.text, '42');
-  assert.equal(result.fileIds.length, 1);
+  assert.equal(result.text, `42\nDelivered out.txt (ID ${outputRevision}).`);
+  assert.deepEqual(result.fileIds, [outputRevision]);
+  assert.deepEqual(result.artifacts, [created]);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, '/internal/v1/python');
   assert.equal(calls[0].token, 'Bearer ' + 't'.repeat(32));
-  assert.deepEqual(calls[0].body.inputs, [{ id: 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5', name: 'data.csv' }]);
+  assert.deepEqual(calls[0].body.inputs, [{ id: inputRevision, name: 'data.csv' }]);
   assert.deepEqual(calls[0].body.outputs, [{ name: 'out.txt' }]);
   assert.equal(calls[0].body.source, undefined);
-  const out = { name: 'out.txt', title: '结果.txt', base_revision_id: result.fileIds[0] };
-  await execution.python.run({ code: 'generate',
-    inputs: [{ revision_id: result.fileIds[0], alias: 'data.csv' }], outputs: [out] }, new AbortController().signal);
-  assert.deepEqual(calls[1].body.inputs, calls[0].body.inputs);
-  assert.deepEqual(calls[1].body.outputs, [out]);
+  const out = { name: 'out.txt', title: '结果.txt', base_revision_id: result.artifacts[0].revision_id };
+  const next = await execution.python.run({ code: "open('out.txt', 'w').write(open('previous.txt').read() + '!')",
+    inputs: [{ revision_id: result.fileIds[0], alias: 'previous.txt' }], outputs: [out] }, new AbortController().signal);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].body.inputs, [{ id: outputRevision, name: 'previous.txt' }]);
+  assert.deepEqual(calls[1].body.outputs, [{ name: 'out.txt', title: '结果.txt', base_revision_id: outputRevision }]);
+  assert.deepEqual(next.fileIds, [updated.revision_id]);
+  assert.deepEqual(next.artifacts, [updated]);
   // A failure of the sandbox reaches the model as the reason Chat gives.
   const failing = createServer(async (req, res) => { req.resume(); res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'Python inputs can total up to 2 MiB.' })); });
   await new Promise(resolve => failing.listen(0, '127.0.0.1', resolve));

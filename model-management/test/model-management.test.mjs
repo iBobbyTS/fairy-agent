@@ -263,7 +263,8 @@ async function settingsFixture(t, beforePublish) {
   const path = join(root, 'model-assignments.json');
   const failing = new Set();
   const sources = fixtureSources({ alpha: ['one'], 'deepseek-official': ['two'] }, failing);
-  const providers = createModelProviders({}, sources);
+  sources['deepseek-official'].credentialRef = 'DEEPSEEK_API_KEY';
+  const providers = createModelProviders(keys, sources);
   const assignments = openAssignments(path, { provider: 'alpha' });
   const publish = projectionWriter({ providers, assignments, directories });
   let initialized = false;
@@ -369,7 +370,9 @@ test('search order and access edits preserve or revoke Memory through a catalogu
   assert.equal(typeof saved.assignmentRevision, 'string');
   assert.notEqual(saved.assignmentRevision, stale.assignmentRevision);
   const memory = await projection('memory');
-  assert.equal(memory.model, 'two');
+  assert.match(memory.revision, /\S/);
+  assert.deepEqual(memory, { revision: memory.revision, url: 'https://api.deepseek.com/v1/chat/completions',
+    modelId: latest.memory.defaultModel, model: 'two', contextWindow: 32_768, apiKey: keys.DEEPSEEK_API_KEY });
   await settings({ assignments: stale.assignments, assignmentRevision: stale.assignmentRevision, ...order() }, 409);
   failing.add('deepseek-official');
   providers.invalidate();
@@ -388,6 +391,7 @@ test('search order and access edits preserve or revoke Memory through a catalogu
   assert.equal(subset.assignmentRevision, saved.assignmentRevision);
   assert.deepEqual(subset.catalog.map(item => item.id), ['alpha:one']);
   assert.deepEqual((await projection('chat')).search.order, ['codex']);
+  assert.deepEqual(await projection('memory'), memory);
   broken = true;
   await settings(order(), 500);
   const pending = await settings();
@@ -847,29 +851,37 @@ test('the automatic Chat assignment survives an unavailable initial provider', a
   assert.deepEqual(ids((await read(chat)).catalog), ['alpha:one', 'alpha:two']);
 });
 
-test('a healthy catalogue that lost a model publishes the loss at startup as on any later publish', async t => {
+test('cold startup removes delisted models from existing projections using saved assignments', async t => {
   const root = await mkdtemp(join(tmpdir(), 'fairy-model-startup-'));
-  const chat = join(root, 'chat');
-  const ambient = join(root, 'ambient');
-  const memory = join(root, 'memory');
-  await Promise.all([mkdir(chat), mkdir(ambient), mkdir(memory)]);
-  const entries = ['a', 'b'].map(id => ({ id, model: id, provider: 'p' }));
-  const providers = { async current() { return { entries, unavailable: new Set() }; }, async list() { return []; },
-    async project(ids) { return ids.size ? { p: { profile: {} } } : {}; }, invalidate() {} };
-  const assignments = openAssignments(join(root, 'assignments.json'), {});
-  const publish = projectionWriter({ providers, assignments, directories: { chat, ambient, memory } });
   t.after(() => rm(root, { recursive: true, force: true }));
-  const read = async directory => (JSON.parse(await readFile(join(directory, 'models.json'), 'utf8')).catalog.models)
-    .map(({ id }) => id);
-  const selection = (...ids) => ({ models: ids, defaultModel: ids[0] ?? null });
-  update(assignments, entries, { chat: selection('a', 'b'), ambient: selection('a'), memory: empty });
-  await publish(entries);
-  assert.deepEqual({ chat: await read(chat), ambient: await read(ambient) }, { chat: ['a', 'b'], ambient: ['a'] });
-  // The provider is reachable and no longer offers one model. Only an enumeration failure keeps the last published
-  // entries, so what startup publishes for this catalogue is what any later publish gives.
-  entries.splice(0, entries.length, { id: 'b', model: 'b', provider: 'p' });
-  await publish(entries);
-  assert.deepEqual({ chat: await read(chat), ambient: await read(ambient) }, { chat: ['b'], ambient: [] });
+  const directories = { chat: join(root, 'chat'), ambient: join(root, 'ambient'), memory: join(root, 'memory') };
+  await Promise.all(Object.values(directories).map(dir => mkdir(dir)));
+  const path = join(root, 'assignments.json');
+  const catalog = async surface => {
+    const { catalog } = JSON.parse(await readFile(join(directories[surface], 'models.json'), 'utf8'));
+    return { defaultModel: catalog.defaultModel, models: catalog.models.map(entry => entry.id) };
+  };
+  const providers = createModelProviders({}, fixtureSources({ alpha: ['one', 'two'] }, new Set()));
+  const assignments = openAssignments(path, {});
+  const { entries } = await providers.current();
+  const saved = { chat: { models: ['alpha:one', 'alpha:two'], defaultModel: 'alpha:one' },
+    ambient: selection('alpha:one'), memory: empty };
+  update(assignments, entries, saved);
+  await projectionWriter({ providers, assignments, directories })(entries);
+  assert.deepEqual(await catalog('chat'), saved.chat);
+  assert.deepEqual(await catalog('ambient'), saved.ambient);
+
+  // Only the assignments and projections survive restart. The new catalogue is healthy.
+  const reopened = openAssignments(path, {});
+  const current = createModelProviders({}, fixtureSources({ alpha: ['two', 'three'] }, new Set()));
+  const { server, initialize } = modelServer({ providers: current, assignments: reopened, adminToken,
+    searchState: openSearchState(join(root, 'search.json')), checkCodex: async () => undefined,
+    publish: projectionWriter({ providers: current, assignments: reopened, directories }),
+  });
+  t.after(() => server.close());
+  await initialize();
+  assert.deepEqual(await catalog('chat'), selection('alpha:two'));
+  assert.deepEqual(await catalog('ambient'), { models: [], defaultModel: '' });
 });
 
 test('a selection that was saved but not published is published on its own and said to be pending meanwhile', async t => {

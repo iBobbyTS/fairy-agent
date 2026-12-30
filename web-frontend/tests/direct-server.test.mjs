@@ -71,21 +71,48 @@ test('LAN and VPN have separate audiences, hosts and CSP entries',async()=>{
   }
 });
 
-test('tickets are origin-, target-, nonce- and time-bound and consumed exactly once',async t=>{
-  let now = Date.now();
-  t.mock.method(Date,'now',()=>now);
-  const verifier = await ticketVerifier(publicKey,portal,direct,'code:pc1:lan');
-  const nonce = verifier.challenge();
-  const {ticket} = await (await sign(nonce)).json();
-  for (const args of [[portal,direct,'code:mac1:lan'],[direct,portal,'code:pc1:lan'],[portal,direct,'code:pc1:lan']]) {
-    const other = await ticketVerifier(publicKey,...args);
-    assert.equal(await other.redeem(ticket),undefined);
+test('a ticket requires the exact issuer, destination and target even with a live challenge', async () => {
+  for (const [field, issuer, destination, target] of [
+    ['issuer', 'https://other.example.test', direct, 'code:pc1:lan'],
+    ['destination', portal, 'https://other.direct.example.test', 'code:pc1:lan'],
+    ['target', portal, direct, 'code:mac1:lan'],
+  ]) {
+    const verifier = await ticketVerifier(publicKey, issuer, destination, target);
+    const response = await sign(verifier.challenge());
+    assert.equal(response.status, 200);
+    assert.equal(await verifier.redeem((await response.json()).ticket), undefined, field);
   }
-  assert.equal(await verifier.redeem('A'+ticket.slice(1)),undefined);
-  assert.deepEqual((await Promise.all([verifier.redeem(ticket),verifier.redeem(ticket)])).sort(),['operator',undefined]);
-  const expired = await (await sign(verifier.challenge())).json();
-  now += 30_001;
-  assert.equal(await verifier.redeem(expired.ticket),undefined);
+});
+
+test('ticket and challenge expirations are enforced independently', async t => {
+  const start = Date.now();
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  const verifier = await ticketVerifier(publicKey, portal, direct, 'code:pc1:lan');
+  const earlyNonce = verifier.challenge();
+  const lateNonce = verifier.challenge();
+  // The issuer's clock can trail the listener's. Only the ticket has expired at redemption.
+  now = start - 1_000;
+  const early = await sign(earlyNonce);
+  assert.equal(early.status, 200);
+  now = start + 1_000;
+  const late = await sign(lateNonce);
+  assert.equal(late.status, 200);
+  now = start + 29_000;
+  assert.equal(await verifier.redeem((await early.json()).ticket), undefined, 'expired ticket');
+  now = start + 30_000;
+  assert.equal(await verifier.redeem((await late.json()).ticket), undefined, 'expired challenge');
+});
+
+test('only the issuing listener can consume a challenge and only once', async () => {
+  const verifier = await ticketVerifier(publicKey, portal, direct, 'code:pc1:lan');
+  const other = await ticketVerifier(publicKey, portal, direct, 'code:pc1:lan');
+  const {ticket} = await (await sign(verifier.challenge())).json();
+  assert.equal(await other.redeem(ticket), undefined);
+  const [body, proof] = ticket.split('.');
+  const altered = (proof[0] === 'A' ? 'B' : 'A') + proof.slice(1);
+  assert.equal(await verifier.redeem(body + '.' + altered), undefined);
+  assert.deepEqual((await Promise.all([verifier.redeem(ticket), verifier.redeem(ticket)])).sort(), ['operator', undefined]);
 });
 
 test('verified HTTPS listener isolates the Portal controls, Code, WebSocket and Bridge key',async t=>{

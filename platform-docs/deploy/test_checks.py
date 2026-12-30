@@ -12,7 +12,10 @@ import nas_status as nas
 
 class CheckTests(unittest.TestCase):
     def test_candidates_share_one_commit_but_only_their_own_build_inputs(self):
+        real_capture = check.capture
         for repo, dirty, expected in [("web-frontend", "chat", []),
+                                      ("web-frontend", "packages/contracts/document-merge.ts", ["web-frontend"]),
+                                      ("chat", "packages/contracts/document-merge.ts", ["chat"]),
                                       ("web-frontend", "packages/ui/colors.css", ["web-frontend"]),
                                       ("ambient", "chat", ["chat"]),
                                       ("ambient", "tools/shared.mjs", ["chat"]),
@@ -22,11 +25,10 @@ class CheckTests(unittest.TestCase):
                 def capture(*cmd):
                     if cmd[:2] == ("git", "rev-parse"):
                         return f"{check.ROOT}\ncommit"
-                    if cmd[:3] == ("node", "tools/shared.mjs", "inputs"):
-                        return json.dumps(["packages/ui/colors.css", "tools/shared.mjs"])
                     if cmd[:2] == ("git", "status"):
                         return " M dirty" if dirty in cmd[cmd.index("--") + 1:] else ""
-                    return ""
+                    self.assertNotEqual(cmd[0], "git")
+                    return real_capture(*cmd)
                 with patch.object(check, "capture", side_effect=capture) as run, patch("builtins.print"):
                     errors = check.check_sources(args)
                 self.assertEqual(errors, ["uncommitted candidate: " + name for name in expected])

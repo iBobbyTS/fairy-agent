@@ -397,30 +397,37 @@ test('Google messages trigger the matching Assistant with provider-bound actions
 });
 
 test('shared mail tools use the trigger mailbox and respect the Ambient read permission', async t => {
-  const actions = ['list_recent_mail', 'search_mail', 'read_mails', 'read_mail_thread', 'read_mail_attachment'];
+  const actions = [
+    ['list_recent_mail', { limit: 5 }, undefined],
+    ['search_mail', { query: 'invoice' }, undefined],
+    ['read_mails', {}, 'message'],
+    ['read_mail_thread', { thread_id: 'thread' }, undefined],
+    ['read_mail_attachment', { attachment_id: 'file' }, 'message'],
+    ['read_mails', { message_ids: ['one', 'two'] }, undefined],
+  ];
   const gmail = { id: 'gmail:mail', kind: 'mail', provider: 'gmail', readEnabled: true };
   const outlook = { id: 'outlook:mail', kind: 'mail', provider: 'outlook', readEnabled: true };
   const f = fixture({
     async classify() { return { decision: 'must' }; },
     async run(turn) {
-      for (const action of actions) {
-        await assert.rejects(async () => turn.sourceAction(action, {}, null, undefined, outlook.id, undefined, 'mail'), { status: 403 });
-        await turn.sourceAction(action, { thread_id: 'thread' }, null, undefined, undefined, undefined, 'mail');
+      for (const [action, input] of actions) {
+        const read = sourceId => turn.sourceAction(action, structuredClone(input), null, undefined, sourceId, undefined, 'mail');
+        await assert.rejects(async () => read(outlook.id), { status: 403 });
+        await read();
       }
-      await turn.sourceAction('read_mails', { message_ids: ['one', 'two'] }, null, undefined, undefined, undefined, 'mail');
     },
-  }, [{ cursor: 1, id: 'event', resourceId: 'message', sourceId: gmail.id, occurredAt: '2026-12-02T09:01Z' }], undefined, [gmail, outlook]);
+  }, [{ cursor: 1, id: 'event', eventType: 'mail.received', resourceId: 'message', data: { id: 'message' },
+    sourceId: gmail.id, occurredAt: '2026-12-02T09:01Z' }], undefined, [gmail, outlook]);
   t.after(() => f.close());
   const assistant = f.service.createAssistant({ name: 'Mail assistant' });
   const rule = await f.service.createRule(assistant.id, { type: 'connector', sourceId: gmail.id, mustWhen: 'An email arrived', mustTask: 'Read mail' });
   f.advance(120_000);
   await f.service.syncEvents();
   await setImmediate();
-  const calls = f.calls.filter(call => call.path === '/internal/v1/actions');
-  assert.deepEqual(calls.map(call => call.body.action), [...actions, 'read_mails']);
-  assert.ok(calls.every(call => call.body.sourceId === gmail.id));
-  assert.deepEqual(calls.map(call => call.body.resourceId), [undefined, undefined, 'message', undefined, 'message', undefined]);
-  assert.deepEqual(calls.at(-1).body.input, { message_ids: ['one', 'two'] });
+  // Exclude the classifier's context lookup; tool calls carry their own request IDs.
+  const calls = f.calls.filter(call => call.path === '/internal/v1/actions' && call.body.requestId);
+  assert.deepEqual(calls.map(({ body: { requestId, ...body } }) => body),
+    actions.map(([action, input, resourceId]) => ({ action, input, resourceId, sourceId: gmail.id, eventId: 'event' })));
   assert.equal(f.service.runs(assistant.id, rule.id)[0].status, 'completed');
 });
 
@@ -483,7 +490,7 @@ test('Google Chat trigger filters by conversation before classification and forw
     async classify({ assistant, run }) { classified.push([assistant.name, run.event.id]); return { decision: 'must' }; },
     async run(turn) {
       await turn.sourceAction('read_chat_messages', {}, null, undefined, undefined, undefined, 'google-chat');
-      await turn.sourceAction('search_chat_messages', { query: 'ship' }, null, undefined, undefined, undefined, 'google-chat');
+      await turn.sourceAction('search_chat_messages', { query: 'ship ' + turn.assistant.name }, null, undefined, undefined, undefined, 'google-chat');
       return 'ok';
     },
   }, events, undefined, [chat, mail]);
@@ -515,12 +522,24 @@ test('Google Chat trigger filters by conversation before classification and forw
     await f.service.syncEvents();
     await setImmediate();
   }
-  assert.deepEqual(classified.filter(([owner]) => owner === 'selected'), [['selected', 'chat-2']]);
-  assert.deepEqual(classified.filter(([owner]) => owner === 'direct'), [['direct', 'chat-2'], ['direct', 'chat-3']]);
-  assert.equal(classified.filter(([owner]) => owner === 'all').length, 4);
-  assert.ok(!classified.some(([owner]) => owner === 'invalid'));
-  assert.ok(f.calls.some(({ body }) => body?.action === 'read_chat_messages' && body.resourceId === events[2].resourceId));
-  assert.ok(f.calls.filter(({ body }) => body?.action === 'search_chat_messages').every(({ body }) => body.resourceId === undefined));
+  const expected = [['all', 'chat-0'], ['all', 'chat-1'], ['all', 'chat-2'], ['all', 'chat-3'],
+    ['direct', 'chat-2'], ['direct', 'chat-3'], ['selected', 'chat-2']];
+  // Different assistants can run concurrently; each still processes its events in order.
+  assert.deepEqual(classified.sort(([a], [b]) => a.localeCompare(b)), expected);
+  const actions = f.calls.filter(call => call.path === '/internal/v1/actions').map(call => call.body);
+  const reads = actions.filter(body => body.action === 'read_chat_messages');
+  const searches = actions.filter(body => body.action === 'search_chat_messages');
+  assert.equal(reads.length, expected.length);
+  assert.equal(searches.length, expected.length);
+  for (const event of events) {
+    const owners = expected.filter(([, id]) => id === event.id).map(([name]) => name);
+    const messages = reads.filter(body => body.eventId === event.id);
+    assert.deepEqual(messages.map(body => [body.sourceId, body.resourceId]), owners.map(() => [chat.id, event.resourceId]));
+    const queries = searches.filter(body => body.eventId === event.id).sort((a, b) => a.input.query.localeCompare(b.input.query));
+    assert.deepEqual(queries.map(body => [body.sourceId, body.resourceId, body.input]),
+      owners.sort().map(name => [chat.id, undefined, { query: 'ship ' + name }]));
+  }
+  assert.deepEqual(f.store.all('run').map(run => run.status), expected.map(() => 'completed'));
 });
 
 // Tool tests select a model through the environment instead of the model projection.

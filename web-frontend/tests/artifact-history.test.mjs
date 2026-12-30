@@ -108,14 +108,14 @@ test('a comparison reads both exact bodies, including changes of title alone', a
   assert.deepEqual([renamed.before.title, renamed.after.title], ['Before', 'Final']);
 });
 
-test('ordinary file history retains its own endpoint, names and ordinals', async t => {
+test('ordinary file history retains the endpoint, names, authors, times and ordinals', async t => {
   t.mock.method(globalThis, 'fetch', async url => {
     assert.equal(url, '/api/chat/resources/' + id + '/revisions');
     return Response.json({files: [{id: last, resourceId: id, revisionId: last, previewKind: 'text', name: 'file.md', versionAt: 5000, createdBy: 'chat'},
-      {id: middle, resourceId: id, revisionId: middle, previewKind: 'text', name: 'old.md'}]});
+      {id: middle, resourceId: id, revisionId: middle, previewKind: 'text', name: 'old.md', versionAt: 1000, createdBy: 'user'}]});
   });
   assert.deepEqual(await fileText.versions({id}), [
     {revisionId: last, title: 'file.md', ordinal: 2, at: 5000, maker: 'chat'},
-    {revisionId: middle, title: 'old.md', ordinal: 1},
+    {revisionId: middle, title: 'old.md', ordinal: 1, at: 1000, maker: 'user'},
   ]);
 });

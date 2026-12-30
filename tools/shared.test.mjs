@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
 import {copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync} from "node:fs";
-import {join} from "node:path";
+import {join, posix} from "node:path";
 import {tmpdir} from "node:os";
 import test from "node:test";
 
@@ -25,11 +25,14 @@ test("clean component checkout, drift detection, idempotence and no symlink writ
   };
   const output = join(dir, "chat/packages/ui/colors.css");
   const source = join(dir, "packages/ui/colors.css");
-  const inputs = JSON.parse(run("inputs", 0, "chat"));
-  assert(inputs.includes("tools/shared.mjs"));
-  assert(inputs.includes("packages/ui/colors.css"));
-  assert(inputs.includes("packages/contracts/chat.ts"));
-  assert(!inputs.includes("packages/ui/README.md"));
+  for (const app of ["chat", "web-frontend"]) {
+    const expected = new Set(["tools/shared.mjs"]);
+    for (const pkg of ["ui", "contracts"]) {
+      const manifest = JSON.parse(readFileSync(join(dir, app, "packages", pkg, "package.json"), "utf8"));
+      for (const file of Object.values(manifest.exports)) expected.add(posix.join("packages", pkg, file));
+    }
+    assert.deepEqual(JSON.parse(run("inputs", 0, app)).sort(), [...expected].sort(), app);
+  }
   assert.throws(() => statSync(output), {code: "ENOENT"});
   run("check", 1);
   run("sync", 0, "chat");

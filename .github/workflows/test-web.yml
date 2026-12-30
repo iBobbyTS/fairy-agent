@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - web-frontend/**
+      - dsh-remote-host/**
       - packages/**
       - tools/shared.mjs
       - .github/workflows/test-web.yml
@@ -12,6 +13,7 @@ on:
     branches: [main]
     paths:
       - web-frontend/**
+      - dsh-remote-host/**
       - packages/**
       - tools/shared.mjs
       - .github/workflows/test-web.yml
@@ -41,5 +43,10 @@ jobs:
       - run: npm run test:build
       - run: npx --no-install playwright install --with-deps chromium
       - run: npm run test:browser
-      - run: npm run test:devices
+      - name: Device contracts (pinned baseline)
+        run: npm run test:devices
+      - name: Device contracts (current checkout)
+        env:
+          DSH_REMOTE_HOST_ROOT: ${{ github.workspace }}/dsh-remote-host
+        run: npm run test:devices
       - run: npm run deploy -- --dry-run

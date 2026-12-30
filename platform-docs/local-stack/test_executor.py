@@ -9,6 +9,8 @@ import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
+import yaml
+
 import executor_vm as vm
 
 
@@ -21,12 +23,18 @@ class ExecutorTest(unittest.TestCase):
     def test_consumers_get_only_their_own_socket_and_default_off(self):
         for name in ("chat", "ambient"):
             flag = name.upper() + "_EXEC_ENABLED"
+            overlay = HERE / "compose" / f"{name}-executor.local.yaml"
+            expected = {"type": "bind", "source": f"/run/fairy-executor/{name}",
+                        "read_only": True, "target": "/run/chat-executor"}
+            # Compose may omit false defaults in JSON. The overlay must explicitly forbid path creation.
+            volumes = yaml.safe_load(overlay.read_text())["services"][name]["volumes"]
+            self.assertEqual(volumes, [{**expected, "bind": {"create_host_path": False}}])
             for enabled in (None, "1"):
                 env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]}
                 if enabled:
                     env[flag] = enabled
                 command = ["docker-compose", "--env-file", "/dev/null", "-f", "-",
-                           "-f", HERE / "compose" / f"{name}-executor.local.yaml", "config", "--format", "json"]
+                           "-f", overlay, "config", "--format", "json"]
                 base = {"services": {name: {"image": "test"}}}
                 result = subprocess.check_output(command, env=env, text=True, input=json.dumps(base))
                 services = json.loads(result)["services"]
@@ -34,10 +42,9 @@ class ExecutorTest(unittest.TestCase):
                 service = services[name]
                 self.assertEqual(service["environment"], {flag: enabled or "0", "CHAT_EXEC_BACKEND": "container",
                                                           "CHAT_EXEC_SOCKET": "/run/chat-executor/executor.sock"})
-                self.assertEqual(service["volumes"], [{
-                    "type": "bind", "source": f"/run/fairy-executor/{name}", "read_only": True,
-                    "target": "/run/chat-executor", "bind": {"create_host_path": False},
-                }])
+                mount, = service["volumes"]
+                self.assertIs(mount["bind"].get("create_host_path", False), False)
+                self.assertEqual({key: value for key, value in mount.items() if key != "bind"}, expected)
                 self.assertNotIn("privileged", service)
                 self.assertNotIn("ports", service)
 

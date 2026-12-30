@@ -180,9 +180,17 @@ test('Gmail compose authorization and automatic sending remain independent', asy
     const drafted = await connector.runAction({ ...input, action: 'create_mail_draft' });
     assert.equal(drafted.status, 'drafted');
     await connector.runAction({ ...input, action: 'create_mail_draft' });
-    await assert.rejects(connector.runAction({ ...input, action: 'send_mail', eventId: 'unknown' }), { status: 403 });
+    const send = { ...input, action: 'send_mail', requestId: 'send-reply' };
+    await assert.rejects(connector.runAction(send), { status: 403 });
     assert.deepEqual(writes, ['drafts']);
     assert.equal(connector.sources()[0].allowAutoReply, false);
+
+    connector.patchAccount(gmail.id, { consumer: 'ambient', permissions: { mailSend: true } });
+    await assert.rejects(connector.runAction({ ...send, requestId: 'wrong-event', eventId: 'unknown' }), { status: 403 });
+    assert.deepEqual(writes, ['drafts']);
+    // A permission refusal must not consume the request ID. The same reply now succeeds.
+    assert.equal((await connector.runAction(send)).status, 'accepted');
+    assert.deepEqual(writes, ['drafts', 'messages/send']);
   } finally {
     store.db.close();
   }

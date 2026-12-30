@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
@@ -71,7 +72,7 @@ function fixture(path, { wrapped = false, busy = false } = {}) {
     requestId: 'request-1', instruction: 'Check the parser tests.',
   };
   return {
-    body, messages, sessions,
+    body, messages, sessions, handler: route.handler,
     call: (input) => invoke(route.handler, input),
     list: () => invoke(route.handler, { headers: { 'x-fairy-local-dispatch': secret } }),
     status: (id = body.requestId) => invoke(route.handler, { headers: { 'x-fairy-local-dispatch': secret }, url: `${pluginPath}?requestId=${id}` }),
@@ -139,7 +140,7 @@ test('Code tracks the correlated turn, records approval waits, and persists dupl
   assert.equal((await reload.status(failed.requestId)).data.state, 'failed');
 });
 
-test('Bridge only forwards to an authenticated DSH host and overwrites browser-supplied headers', async (t) => {
+test('Bridge delivers instructions to the authenticated plugin and returns its correlated receipts', { timeout: 10000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'fairy-bridge-delegation-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const registry = join(directory, 'registry.json');
@@ -147,41 +148,66 @@ test('Bridge only forwards to an authenticated DSH host and overwrites browser-s
   const previous = Object.fromEntries(Object.keys(changes).map((key) => [key, process.env[key]]));
   Object.assign(process.env, changes);
   t.after(() => { for (const [key, value] of Object.entries(previous)) if (value === undefined) delete process.env[key]; else process.env[key] = value; });
+  const plugin = fixture(join(directory, 'delegations.json'));
+  const forwarded = [];
+  const host = http.createServer((req, res) => {
+    if (req.url === '/?token=fixture') {
+      res.writeHead(303, { 'set-cookie': 'dsh-auth-test=local; HttpOnly' }).end();
+      return;
+    }
+    forwarded.push({ method: req.method, url: req.url, headers: req.headers });
+    res.setHeader('set-cookie', 'never return me to the caller');
+    return plugin.handler(req, res);
+  });
+  host.listen(0, '127.0.0.1');
+  await once(host, 'listening');
+  t.after(() => host.close());
+  const { port } = host.address();
+  const origin = `http://127.0.0.1:${port}`;
+  // Capture only the public listener; use real HTTP for authentication and dispatch.
   let bridgeHandler;
   t.mock.method(http, 'createServer', (handler) => {
     bridgeHandler = handler;
     return { on() {}, listen() {} };
-  });
-  t.mock.method(globalThis, 'fetch', async (url) => {
-    assert.equal(String(url), 'http://127.0.0.1:8123/?token=fixture');
-    return new Response(null, { status: 303, headers: { 'set-cookie': 'dsh-auth-test=local; HttpOnly' } });
-  });
-  const forwarded = [];
-  t.mock.method(http, 'request', (options, callback) => {
-    forwarded.push(options);
-    if (!options.path.startsWith(pluginPath)) throw Error('Unexpected local route');
-    const outgoing = new Writable({ write(_chunk, _encoding, next) { next(); } });
-    outgoing.once('finish', () => callback(Object.assign(Readable.from(['{"state":"accepted"}']), {
-      headers: { 'content-type': 'application/json', 'set-cookie': 'never return me to the caller' }, statusCode: 200,
-    })));
-    return outgoing;
   });
   await import('../integrations/dsh/mac/bridge.mjs');
   const path = '/bridge/delegations';
   const headers = { 'x-dsh-bridge-key': 'bridge-secret', 'x-fairy-local-dispatch': 'user-value', cookie: 'user-cookie', origin: 'https://fairy.example' };
   assert.equal((await invoke(bridgeHandler, { url: path })).status, 403);
   assert.equal((await invoke(bridgeHandler, { url: path, headers })).status, 503);
-  const snapshot = { url: 'http://127.0.0.1:8123/?token=fixture', port: 8123 };
+  const snapshot = { url: `${origin}/?token=fixture`, port };
   await writeFile(registry, JSON.stringify(snapshot), { mode: 0o600 });
   assert.equal((await invoke(bridgeHandler, { url: path, headers })).status, 422);
   await writeFile(registry, JSON.stringify({ ...snapshot, delegationKey: secret }), { mode: 0o600 });
-  const result = await invoke(bridgeHandler, { url: `${path}?requestId=example&unused=1`, headers });
+  const { body, messages } = plugin;
+  const { requestId, instruction, target: { sessionId } } = body;
+  const submitted = await invoke(bridgeHandler, {
+    method: 'POST', url: path, headers: { ...headers, 'content-type': 'application/json' }, body,
+  });
+  assert.equal(submitted.status, 202);
+  assert.equal(submitted.headers['set-cookie'], undefined);
+  assert.deepEqual(submitted.data, { requestId, sessionId, state: 'accepted' });
+  assert.equal(messages.length, 1);
+  const [{ id, message }] = messages;
+  assert.equal(id, sessionId);
+  assert.equal(message.role, 'user');
+  assert.deepEqual(message.content, [{ type: 'text', text: `Fairy chat delegated this task (${requestId}).\n\n${instruction}` }]);
+
+  plugin.event(sessionId, 'user/message', { id: message.id });
+  plugin.event(sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } });
+  const result = await invoke(bridgeHandler, { url: `${path}?requestId=${requestId}&unused=1`, headers });
   assert.equal(result.status, 200);
   assert.equal(result.headers['set-cookie'], undefined);
-  assert.deepEqual(result.data, { state: 'accepted' });
-  assert.equal(forwarded.length, 1);
-  assert.deepEqual(forwarded[0].headers, {
-    host: '127.0.0.1:8123', cookie: 'dsh-auth-test=local', origin: 'http://127.0.0.1:8123', 'x-fairy-local-dispatch': secret,
-  });
-  assert.equal(forwarded[0].path, `${pluginPath}?requestId=example`);
+  assert.deepEqual(result.data, { requestId, sessionId, state: 'completed' });
+  assert.deepEqual(forwarded.map(({ method, url }) => [method, url]), [
+    ['POST', pluginPath], ['GET', `${pluginPath}?requestId=${requestId}`],
+  ]);
+  for (const { method, headers: received } of forwarded) {
+    // Exclude only transport framing added by Node, not application headers.
+    const { connection, 'transfer-encoding': encoding, 'content-length': length, ...sent } = received;
+    assert.deepEqual(sent, {
+      host: `127.0.0.1:${port}`, cookie: 'dsh-auth-test=local', origin, 'x-fairy-local-dispatch': secret,
+      ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+    });
+  }
 });

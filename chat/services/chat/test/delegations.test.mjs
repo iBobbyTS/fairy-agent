@@ -111,11 +111,8 @@ test('Chat queues both destinations, acknowledges completion in the origin, and 
     { FAIRY_INTEROP_TOKEN: 'secret', FAIRY_AMBIENT_URL: 'http://ambient', FAIRY_CODE_URL: 'https://portal', FAIRY_CODE_TOKEN: 'code-secret' },
     async (url, options) => {
       const task = JSON.parse(options.body);
-      seen.push(task);
-      if (url.hostname === 'portal') {
-        assert.equal(options.headers.get('Authorization'), 'Bearer code-secret');
-        return Response.json({ error: 'device_offline' }, { status: 503 });
-      }
+      seen.push({ requestId: task.requestId, url: url.href, method: options.method, auth: options.headers.get('Authorization') });
+      if (url.hostname === 'portal') return Response.json({ error: 'device_offline' }, { status: 503 });
       return Response.json({ requestId: task.requestId, state: 'completed', href: '/#ambient/work' });
     });
   const a = adapter.enqueue(source, ambient, 'Summarize the weekly plan');
@@ -125,8 +122,15 @@ test('Chat queues both destinations, acknowledges completion in the origin, and 
   assert.deepEqual(adapter.enqueue(source, code, 'Summarize test status'), b);
   const cancel = adapter.start();
   t.after(cancel);
-  await eventually(() => notices.length === 1);
+  await eventually(() => notices.length === 1 && seen.length >= 2);
+  // Transport exceptions are retried. Check credentials here, outside that catch.
   assert.equal(seen.length, 2);
+  assert.deepEqual(seen.find(call => call.requestId === a.requestId), {
+    requestId: a.requestId, url: 'http://ambient/internal/v1/delegations', method: 'POST', auth: 'Bearer secret',
+  });
+  assert.deepEqual(seen.find(call => call.requestId === b.requestId), {
+    requestId: b.requestId, url: 'https://portal/internal/v1/delegations', method: 'POST', auth: 'Bearer code-secret',
+  });
   assert.equal(adapter.get(b.requestId, source).state, 'queued');
   assert.equal(adapter.get(b.requestId, { ...source, branchId: 'other' }), undefined);
   assert.match(notices[0].text, /#ambient\/work/);

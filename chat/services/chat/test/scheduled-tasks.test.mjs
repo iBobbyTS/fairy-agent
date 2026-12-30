@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createScheduledTasks, nextScheduledTime, ScheduledTaskError } from '../dist/host/scheduled-tasks.mjs';
+import { createScheduledTasks, nextScheduledTime } from '../dist/host/scheduled-tasks.mjs';
 import { scheduledTaskTools } from '../dist/host/scheduled-task-tools.mjs';
 
 const UTC = 'UTC';
@@ -70,25 +70,16 @@ test('a task saved from a conversation takes effect at once, and a retried creat
   assert.notEqual(again.card.id, first.id);
 });
 
-test('a target names where each run happens and is checked when the task is saved', t => {
-  const collections = new Map([['project-1', 'project'], ['group-1', 'group']]);
-  const threads = new Set(['chat-1']);
-  const tasks = createScheduledTasks(workspace(t), async () => ({ status: 'completed' }), () => start, target => {
-    if (target.kind === 'thread' && !threads.has(target.threadId)) throw new ScheduledTaskError(404, 'The chat of this task no longer exists.');
-    if (target.kind === 'new_chat' && target.collectionId !== null && collections.get(target.collectionId) !== target.organization) {
-      throw new ScheduledTaskError(400, 'File each new chat in a ' + target.organization + '.');
-    }
-    return target;
-  });
-  assert.throws(() => tasks.create({ ...input, target: { kind: 'thread', thread_id: 'missing' } }), { status: 404, message: /no longer exists/ });
+test('task targets are normalized before resolution and retained on unrelated edits', t => {
+  const resolve = t.mock.fn(target => target);
+  const tasks = createScheduledTasks(workspace(t), async () => ({ status: 'completed' }), () => start, resolve);
   assert.throws(() => tasks.create({ ...input, target: { kind: 'new_chat', title: 'Brief', organization: 'project' } }), /Choose the project/);
-  assert.throws(() => tasks.create({ ...input, target: { kind: 'new_chat', title: 'Brief', organization: 'project', collection_id: 'group-1' } }),
-    /File each new chat in a project/);
   assert.throws(() => tasks.create({ ...input, target: { kind: 'new_chat', organization: 'none' } }), /chat title/);
   assert.throws(() => tasks.create({ ...input, target: { kind: 'new_chat', title: 'Brief' } }), /group, a project, or none/);
   assert.throws(() => tasks.create({ ...input, target: { kind: 'ambient' } }), /Choose the existing chat or the Ambient assistant/);
   assert.throws(() => tasks.create({ ...input, target: { kind: 'mail' } }), /Choose the existing chat or the Ambient assistant/);
   assert.throws(() => tasks.create({ ...input, target: 'ambient' }), /Choose where the task runs/);
+  assert.equal(resolve.mock.callCount(), 0);
   const filed = tasks.create({ ...input, target: { kind: 'new_chat', title: 'Brief', organization: 'group', collection_id: 'group-1' } });
   assert.deepEqual(filed.target, { kind: 'new_chat', title: 'Brief', organization: 'group', collectionId: 'group-1' });
   const existing = tasks.create({ ...input, target: { kind: 'thread', thread_id: 'chat-1' } });
@@ -99,12 +90,12 @@ test('a target names where each run happens and is checked when the task is save
   assert.throws(() => tasks.create({ ...input, pending: true }), { status: 400 });
   assert.throws(() => tasks.update(existing.id, { pendingEdit: { prompt: 'Replace' } }), { status: 400 });
   assert.deepEqual(tasks.get(existing.id), existing);
-  // An edit moves a task to another target at once, after the same checks.
-  threads.delete('chat-1');
-  assert.throws(() => tasks.update(existing.id, { target: { kind: 'thread', thread_id: 'chat-1' } }), /no longer exists/);
-  assert.deepEqual(tasks.update(existing.id, { target: { kind: 'ambient', assistant_id: 'ambient-2' } }).target,
-    { kind: 'ambient', assistantId: 'ambient-2' });
+  const edited = tasks.update(existing.id, { target: { kind: 'ambient', assistant_id: 'ambient-2' } });
+  assert.deepEqual(edited.target, { kind: 'ambient', assistantId: 'ambient-2' });
   assert.deepEqual(tasks.update(filed.id, { prompt: 'Shorter.' }).target, filed.target, 'an edit keeps the target it does not name');
+  assert.deepEqual(resolve.mock.calls.map(call => call.arguments), [
+    [filed.target], [existing.target], [ambient.target], [edited.target, existing.target],
+  ]);
 });
 
 test('an edit replaces a task at once and pauses or resumes it', async t => {

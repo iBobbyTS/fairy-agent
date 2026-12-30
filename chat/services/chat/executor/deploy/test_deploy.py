@@ -103,19 +103,33 @@ class NasBundle(unittest.TestCase):
             root = Path(temp)
             config = root / "config.json"
             bundle = root / "config"
-            images = {name: "sha256:" + "a" * 64 for name in nas.SERVICES}
+            images = {"chat": "sha256:" + "a" * 64, "sandbox": "sha256:" + "b" * 64,
+                      "documents": "sha256:" + "c" * 64}
             common.save_json(config, {"release": "candidate", "imageIds": images})
             with patch.object(sys, "argv", ["assemble.py", "nas", str(bundle), str(config)]):
                 assemble.assemble()
-            inspect.return_value = images["chat"]
+            local = {f"agent-nas/{name}:candidate": digest for name, digest in images.items()}
+            inspect.side_effect = local.__getitem__
             with patch.object(nas, "rollout") as rollout:
                 nas.apply(root, root, bundle)
                 rollout.assert_called_once()
-            inspect.reset_mock()
-            (bundle / "SHA256SUMS").unlink()
-            with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
-                nas.apply(root, root, bundle)
-            inspect.assert_not_called()
+                self.assertCountEqual(inspect.call_args_list, [call(tag) for tag in local])
+                self.assertEqual(rollout.call_args.args[3], images)
+
+                for tag in list(local):
+                    with self.subTest(tag=tag), patch.dict(local, {tag: "sha256:" + "f" * 64}):
+                        rollout.reset_mock()
+                        with self.assertRaisesRegex(ValueError, f"Preload the verified release image {tag}"):
+                            nas.apply(root, root, bundle)
+                        rollout.assert_not_called()
+
+                rollout.reset_mock()
+                inspect.reset_mock()
+                (bundle / "SHA256SUMS").unlink()
+                with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+                    nas.apply(root, root, bundle)
+                inspect.assert_not_called()
+                rollout.assert_not_called()
 
     def test_configuration_manifest_binds_the_client_tls_files(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(nas, "nas_image_id") as inspect:
@@ -974,16 +988,28 @@ class NasRollbackTarget(unittest.TestCase):
             source.mkdir()
             for name in nas.COMPOSE[:2]:
                 (source / name).write_text(name)
-            files = stack.enter_context(patch.object(common, "fsync_file"))
-            tree_directories = stack.enter_context(patch.object(common, "fsync_directory"))
-            directories = stack.enter_context(patch.object(nas, "fsync_directory"))
+            pointer = state / "previous"
+            synced = []
+
+            def write(path, data, mode=0o600):
+                common.atomic(path, data, mode)
+                if path == pointer:
+                    synced.append(pointer)
+
+            stack.enter_context(patch.object(common, "fsync_file", side_effect=synced.append))
+            stack.enter_context(patch.object(common, "fsync_directory", side_effect=synced.append))
+            stack.enter_context(patch.object(nas, "fsync_directory", side_effect=synced.append))
+            stack.enter_context(patch.object(nas, "atomic", side_effect=write))
             saved = nas.publish_previous(state, source, self.images("previous"))
-            self.assertEqual((state / "previous").read_text().strip(), str(saved))
-            self.assertEqual({Path(item.args[0]).name for item in files.call_args_list},
-                             {nas.COMPOSE[0], nas.COMPOSE[1], "images.json", "SHA256SUMS"})
-            self.assertEqual([Path(item.args[0]) for item in tree_directories.call_args_list], [saved])
-            self.assertEqual({Path(item.args[0]) for item in directories.call_args_list},
-                             {saved.parent, state})
+            self.assertEqual(pointer.read_text().strip(), str(saved))
+            files = [saved / name for name in (*nas.COMPOSE[:2], "images.json", "SHA256SUMS")]
+            self.assertCountEqual(synced[:len(files)], files)
+            self.assertEqual(synced[len(files):], [saved, saved.parent, pointer, state])
+
+            with patch.object(common, "fsync_directory", side_effect=OSError("snapshot sync failed")):
+                with self.assertRaisesRegex(OSError, "snapshot sync failed"):
+                    nas.publish_previous(state, source, self.images("candidate-1"))
+            self.assertEqual(pointer.read_text().strip(), str(saved))
 
     def test_publish_previous_refuses_a_bad_snapshot_without_moving_the_pointer(self):
         with tempfile.TemporaryDirectory() as temp:
