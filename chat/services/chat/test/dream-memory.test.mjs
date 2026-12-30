@@ -737,6 +737,41 @@ test('cancellation releases the question in order without waiting for an uncoope
   assert.equal(sent.length, 2);
 });
 
+test('a committed or manual filing survives an interrupted release without leaking blocked inputs', async t => {
+  const { store, create, path } = fixture(t);
+  const group = store.createCollection('group', 'Cameras', '');
+  const sent = [];
+  const open = () => dreamJournal(path, store, { async deliver(item) { sent.push(item); } }, () => 500);
+  const journal = open();
+  store.onFilingChange = journal.changed;
+  create('other');
+  for (const id of ['auto', 'manual', 'deleted', 'private']) {
+    store.save({ id, title: id, branches: [], membership: { source: 'pending', collectionId: null } });
+    assert.ok(journal.captureFiling(id, () => {
+      if (id === 'private') return;
+      journal.ingest(event(id, 1, 'first'));
+      journal.ingest(event(id, 2, 'second'), 'pending summary');
+    }));
+  }
+  store.file('auto', { id: group.id });
+  store.assign('manual', group.id);
+  store.deleteThread('deleted');
+  journal.ingest(event('other', 1, 'independent'));
+  await journal.flush();
+  assert.deepEqual(sent.filter(d => d.operation === 'ingest').map(d => d.data.user), ['independent']);
+  await journal.close();
+  sent.length = 0;
+  const resumed = open();
+  t.after(() => resumed.close());
+  await resumed.flush();
+  assert.equal(store.get('private').membership.source, 'auto');
+  assert.equal(store.get('manual').membership.source, 'manual');
+  assert.deepEqual(sent.filter(d => d.operation === 'ingest').map(d => [d.data.threadId, d.data.user, d.data.scope]), [
+    ['auto', 'first', group.id], ['auto', 'second', group.id],
+    ['manual', 'first', group.id], ['manual', 'second', group.id],
+  ]);
+});
+
 test('a pending summary survives restart as just a durable question without replaying the request', async t => {
   const { create, store, path } = fixture(t);
   create('chat');

@@ -146,6 +146,66 @@ test('waiting on the classifier never occupies the main session and stale decisi
   assert.equal(service.runs(owner.id, rule.id)[0].status, 'skipped');
 });
 
+for (const outcome of ['completed', 'failed', 'interrupted']) {
+  test(`background run (${outcome}) keeps its delivered notification searchable after restart`, async t => {
+    const source = { id: 'work:calendar', kind: 'calendar' };
+    const notice = 'The Orchid meeting moved.';
+    const runs = [];
+    const histories = [];
+    const driver = {
+      async classify({ context }) { histories.push(context.history); return { decision: 'ignore' }; },
+      async run({ run, notify, signal }) {
+        runs.push(run.id);
+        assert.deepEqual(notify(notice), { delivered: true });
+        if (outcome === 'interrupted') await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        if (outcome === 'failed') throw new Error('after delivery');
+        return 'Done';
+      },
+    };
+    const { service, owner, store } = setup(t, driver, { now: () => at, logger: { warn() {} } });
+    const rule = await service.createRule(owner.id, { type: 'schedule', schedule, task: 'report' });
+    const run = service.manualRun(owner.id, rule.id);
+    await turn();
+    await service.stop();
+    assert.equal(store.get('run', run.id).status, outcome === 'interrupted' ? 'running' : outcome);
+
+    const event = { id: 'meeting', sourceId: source.id, cursor: 1, occurredAt: new Date(at + 1).toISOString() };
+    const restarted = createAmbient({ store, driver, now: () => at, connector: async path => {
+      if (path.endsWith('/sources')) return { sources: [source] };
+      return { events: [event], cursor: 1 };
+    } });
+    try {
+      restarted.start();
+      await restarted.createRule(owner.id, { type: 'connector', sourceId: source.id, askWhen: 'Check' });
+      await turn();
+      assert.deepEqual(runs, [run.id]);
+      assert.equal(store.get('run', run.id).status, outcome === 'completed' ? 'completed' : 'failed');
+      assert.deepEqual(restarted.messages(owner.id).map(m => [m.text, m.pending]), [[notice, undefined]]);
+      assert.deepEqual(restarted.searchMessages({ query: 'Orchid' }).hits.map(hit => hit.text), [notice]);
+      assert.deepEqual(histories.map(history => history.map(m => m.text)), [[notice]]);
+    } finally { await restarted.stop(); }
+  });
+}
+
+test('recovery settles only the delivered connector notice, not a draft or an empty placeholder', async t => {
+  const { service, store, owner } = setup(t, { run: assert.fail });
+  for (const id of ['delivered', 'empty', 'silent']) {
+    store.put('run', { id, assistantId: owner.id, kind: 'connector', status: 'running' }, owner.id);
+    if (id === 'silent') continue;
+    const key = createHash('sha256').update(JSON.stringify(['notification', id, 'connector'])).digest('hex');
+    store.put('message', { id: key, role: 'assistant', text: id === 'empty' ? '' : 'Meeting notice',
+      pending: true, runId: id }, owner.id);
+  }
+  store.put('message', { id: 'draft', role: 'assistant', text: 'Meeting draft', pending: true, runId: 'delivered' }, owner.id);
+  service.start();
+  await turn();
+  assert.deepEqual(service.messages(owner.id).map(m => [m.text, m.pending]), [
+    ['Meeting notice', undefined], ['', true], ['Meeting draft', true],
+  ]);
+  assert.deepEqual(service.searchMessages({ query: 'Meeting' }).hits.map(hit => hit.text), ['Meeting notice']);
+  assert.equal(store.byStatus('run', 'failed').length, 3);
+});
+
 test('an interrupted child reports failure to the main session without replaying the original task', async t => {
   const calls = [];
   const { service, store, owner } = setup(t, { async run({ run }) { calls.push(run); return 'Handled'; } });

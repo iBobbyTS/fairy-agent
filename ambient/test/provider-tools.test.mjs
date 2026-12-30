@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ToolArgsError, ToolContextUnavailableError, createRuntime, createUserMessage, defineTool } from '../../chat/packages/runtime/index.mjs';
-import { access, mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { providerTools, registerProviderTools } from '../src/provider-tools.mjs';
 import { searchProviders } from '../src/search-providers.mjs';
 
-async function providerContext(t) {
+async function providerContext(t, options = {}) {
   const home = await mkdtemp(join(tmpdir(), 'ambient-provider-tools-'));
   t.after(() => rm(home, { recursive: true, force: true }));
-  const ctx = createRuntime();
+  const ctx = createRuntime({ codexAuthPath: join(home, 'codex-auth.json'), ...options });
   t.after(() => ctx.dispose());
   const policy = {
     order: ['codex', 'deepseek'], cooldownMs: 3_600_000,
@@ -54,6 +54,40 @@ test('local validation and context errors keep their text and never mark a searc
   }
   await assert.rejects(access(join(home, 'ambient-search-providers.json')), { code: 'ENOENT' });
   assert.deepEqual(reports, []);
+});
+
+test('expired local Codex auth skips cooldown, but a dispatched HTTP 401 starts it', async t => {
+  const { ctx, home, policy } = await providerContext(t, { providerTools: true });
+  const auth = expires => writeFile(join(home, 'codex-auth.json'), JSON.stringify({
+    version: 1, credential: { type: 'oauth', access: 'fixture', accountId: 'account', expires },
+  }));
+  const requests = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 401 }));
+  const reports = [];
+  const now = Date.now();
+  const cooldowns = searchProviders(home, { url: 'http://model.invalid', token: 'test', now: () => now,
+    request: async (_, init) => { reports.push(JSON.parse(init.body)); return new Response(); } });
+  t.after(() => cooldowns.close());
+  const providers = registerProviderTools(ctx, cooldowns, undefined, () => policy);
+  const { agent } = await ctx.agents.create({
+    sessionId: 'expired-auth', agentOptions: { provider: 'synthetic', model: 'text-only' }, setup: providers.setup,
+  });
+  const search = () => ctx.tools.get('web_run', agent).execute({ search_query: [{ q: 'test' }] },
+    { agent, signal: new AbortController().signal });
+  await auth(now + 60_000);
+  await providers.begin(agent);
+  await auth(now - 1);
+  await assert.rejects(search(), { code: 'TOOL_CONTEXT_UNAVAILABLE' });
+  assert.equal(requests.mock.callCount(), 0);
+  assert.deepEqual(reports, []);
+  await assert.rejects(access(join(home, 'ambient-search-providers.json')), { code: 'ENOENT' });
+
+  await auth(now + 60_000);
+  await providers.begin(agent);
+  assert.ok(ctx.tools.get('web_run', agent));
+  await assert.rejects(search(), /HTTP 401\nTry again with web_search/);
+  assert.equal(requests.mock.callCount(), 1);
+  assert.deepEqual(reports, [{ provider: 'codex', until: now + policy.cooldownMs }]);
+  assert.equal(cooldowns.select(policy), 'deepseek');
 });
 
 test('a Codex token replaced during a tool call changes the next step and failure hint without a new turn', async t => {

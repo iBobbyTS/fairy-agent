@@ -124,7 +124,11 @@ async function readCodex(response, limit) {
 }
 
 async function codex(ctx, signal, tool, instructions, content) {
-  const { access, accountId } = await ctx.openAICodex.credential();
+  // A sign-in can expire after tool selection. No provider request has been sent yet.
+  const { access, accountId } = await ctx.openAICodex.credential().catch(error => {
+    if (error?.code !== 'AUTH') throw error;
+    throw new ToolContextUnavailableError(error.message, { cause: error });
+  });
   const web = tool.type === 'web_search';
   const response = await post(CODEX_URL, {
     Authorization: `Bearer ${access}`, 'ChatGPT-Account-Id': accountId,

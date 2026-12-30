@@ -15,7 +15,7 @@ import { Readable } from 'node:stream';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { createUserMessage, type LlmAttemptId, type ContentBlock, type UserMessage } from '../../../../packages/runtime/llm.mjs';
-import { buildForkSeed, SessionId, SessionLogOffset, type SessionEvent } from '../../../../packages/runtime/session.mjs';
+import { buildForkSeed, SessionId, SessionLogOffset } from '../../../../packages/runtime/session.mjs';
 import { defineTool, type ToolDefinition, AgentToolRegistry } from '../../../../packages/runtime/tools.mjs';
 import { convertTimeTool } from './convert-time.mjs';
 import { calculateTool } from './calculate.mjs';
@@ -778,7 +778,9 @@ export function configureChat(ctx: FairyRuntime) {
     return thread.membership?.source === 'pending' && hint && store.collections.some(c => c.id === hint)
       ? hint : chatScope(thread);
   }
+  let memoryRevision = 0;
   function invalidateDreams() {
+    memoryRevision++;
     for (const state of states.values()) {
       state.previewMemory = undefined;
       state.dream?.invalidate();
@@ -1270,25 +1272,28 @@ export function configureChat(ctx: FairyRuntime) {
   // Finish outside the user turn. The answer is already durable and visible; only the next
   // submission for this thread needs to wait for its memory destination.
   async function fileAnswer(state: BranchState, threadId: string, preview: string, query: string | undefined,
-    dream: BranchState['dream'], finish: () => void) {
+    dream: BranchState['dream'], previewRevision: number) {
     const { id, session } = state.agent;
     try {
+      // Never re-send a captured answer prefix after its memory has been withdrawn.
+      if (previewRevision !== memoryRevision) filing.end(id);
       const filed = await filing.file(threadId, id);
       if (!filed || closing.signal.aborted) return;
       notify(state);
       const scope = chatScope(filed);
       if (scope === preview) return;
+      const readRevision = memoryRevision;
       await dream?.refresh(scope, closing.signal);
-      if (closing.signal.aborted || store.get(threadId)?.membership !== filed.membership) return;
+      if (closing.signal.aborted || readRevision !== memoryRevision || store.get(threadId)?.membership !== filed.membership) return;
       const recent = journal.recent(filed, query);
-      state.previewMemory = { scope: preview, before: session.seq };
+      // A late filing must not restore protection for a withdrawn preview.
+      if (previewRevision === memoryRevision) state.previewMemory = { scope: preview, before: session.seq };
       appendFilingMemory(session, scope, dream?.current(scope)?.items ?? [], recent);
       await ctx.sessions.flush(session);
     } finally {
       try {
-        if (!closing.signal.aborted && store.get(threadId)) finish();
+        if (!closing.signal.aborted && store.get(threadId)) journal.finishFiling(threadId);
       } finally {
-        summaries.end(id);
         filingJobs.delete(threadId);
       }
     }
@@ -1454,7 +1459,7 @@ export function configureChat(ctx: FairyRuntime) {
     notify(state);
     void (async () => {
       let holdQueued = false;
-      let deferredEnd: SessionEvent<'turn/end'> | undefined;
+      let ownsFiling = false;
       let backgroundFiling = false;
       try {
         const previousFiling = filingJobs.get(threadId);
@@ -1469,6 +1474,7 @@ export function configureChat(ctx: FairyRuntime) {
         state.memoryContext = !delegationId ? { threadId, previewId,
           query: scheduled || continuation ? undefined : memoryQuery(textOf(message)) } : undefined;
         const scope = memoryScope(getThread(threadId), state);
+        const previewRevision = memoryRevision;
         if (!delegationId && memory) state.dream = dreamTurn(memory, scheduled ? undefined : message);
         const dreams = state.dream?.refresh(scope, controller.signal);
         const refs = frozenReferences(message.content);
@@ -1530,18 +1536,19 @@ export function configureChat(ctx: FairyRuntime) {
           summaries.begin(state.agent.id, state.agent.session));
         if (journalEvent) {
           state.captureMemory = event => {
-            if (pending && event.type === 'turn/end' && event.data.reason.kind === 'completed') deferredEnd = event;
-            else journalEvent(event);
+            if (pending && event.type === 'turn/end' && event.data.reason.kind === 'completed' &&
+                store.get(threadId)?.membership?.source === 'pending') {
+              ownsFiling = journal.captureFiling(threadId, () => journalEvent(event));
+            } else journalEvent(event);
           };
         }
         state.agent.followup(projected);
         for (const id of ids) queueChatFile(files.info(id));
         await state.agent.whenIdle();
         await ctx.sessions.flush(state.agent.session);
-        const end = deferredEnd;
-        if (end && journalEvent && !controller.signal.aborted) {
+        if (ownsFiling && !controller.signal.aborted && !closing.signal.aborted) {
           backgroundFiling = true;
-          const job = fileAnswer(state, threadId, scope, state.memoryContext?.query, state.dream, () => journalEvent(end))
+          const job = fileAnswer(state, threadId, scope, state.memoryContext?.query, state.dream, previewRevision)
             .catch(() => console.warn('[agent-chat] Could not complete first-answer filing.'));
           filingJobs.set(threadId, job);
         }
@@ -1565,9 +1572,10 @@ export function configureChat(ctx: FairyRuntime) {
         state.dream = undefined;
         state.recent = undefined;
         state.captureMemory = undefined;
+        summaries.end(state.agent.id);
         if (!backgroundFiling) {
           filing.end(state.agent.id);
-          summaries.end(state.agent.id);
+          if (ownsFiling && !closing.signal.aborted && store.get(threadId)) journal.finishFiling(threadId);
         }
         state.memoryContext = undefined;
         state.memoryWrite = undefined;

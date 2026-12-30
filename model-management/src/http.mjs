@@ -152,7 +152,10 @@ export function modelServer({ providers, assignments, searchState, publish, chec
       if (stopped) return;
       nextCheckAt = checkCodex.nextCheckAt;
       await mutate(async () => {
-        if (providers.updateCodex(document) || initial) await publishConfiguration();
+        if (providers.updateCodex(document) || initial) {
+          settled = false;
+          await publishConfiguration();
+        }
       });
     } finally {
       codexRunning = false;
@@ -193,7 +196,7 @@ export function modelServer({ providers, assignments, searchState, publish, chec
       if (!authorizeService(req.headers.authorization)) throw new HttpError(401, 'Search service authentication required.');
       const input = await readBody(req);
       return mutate(async () => {
-        searchState.mark(input);
+        if (searchState.mark(input)) settled = false;
         return { search: await publishConfiguration() };
       });
     }
@@ -212,6 +215,9 @@ export function modelServer({ providers, assignments, searchState, publish, chec
           } else if (Object.keys(input).length !== 1 || input.retryPublish !== true) {
             throw new HttpError(400, 'Use model assignments, search order or a publication retry.');
           }
+          // GET and health checks do not wait for the mutation queue. Mark successful
+          // saves pending before yielding to the writer, not only after a failure.
+          if (input.retryPublish !== true) settled = false;
           await publishConfiguration(snapshot);
           return settings();
         });

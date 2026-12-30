@@ -1528,6 +1528,98 @@ try {
     await writing.close();
   }
 
+  // A module switch or closing the Chat sheet must keep the writer alive until both saves finish.
+  // Shortening the final paragraph is an edit, even when the new text is a prefix of the old one.
+  for (const exit of ['tab', 'hash', 'sheet']) for (const refused of [false, true]) {
+    const mobile = exit === 'sheet';
+    const leaving = await browser.newPage({locale: 'en-US', ...(mobile
+      ? {viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true}
+      : {viewport: {width: 1100, height: 820}})});
+    const first = Promise.withResolvers();
+    const second = Promise.withResolvers();
+    try {
+      await installChatPanel(leaving);
+      await leaving.clock.install();
+      const doc = {...linkedDocument, markdown: mobile ? 'abcdef\n' : 'abcdef'};
+      const changes = [];
+      await leaving.route('**/api/chat/artifacts/' + doc.id, async route => {
+        if (route.request().method() === 'GET') return route.fulfill({json: doc});
+        const change = route.request().postDataJSON();
+        changes.push(change);
+        if (changes.length === 1) {
+          await first.promise;
+          if (refused) return route.fulfill({status: 503, json: {}});
+        } else await second.promise;
+        Object.assign(doc, {revisionId: 'saved-' + changes.length, markdown: change.markdown, changed: true});
+        return route.fulfill({json: doc});
+      });
+      const openSheet = () => leaving.evaluate(id => document.dispatchEvent(
+        new CustomEvent('fairy:open-artifact', {detail: {kind: 'document', id}})), doc.id);
+      await leaving.goto(origin + (mobile ? '/#chat' : '/#artifacts/document/' + doc.id));
+      if (mobile) {
+        await leaving.locator('.ac-conversation').filter({hasText: 'Chat fixture'}).waitFor();
+        await openSheet();
+      }
+      const panel = leaving.locator(mobile ? 'dialog.artifact-panel-mobile' : 'aside.artifact-panel');
+      const body = panel.locator('.document-body');
+      const source = body.locator('.doc-source');
+      const patch = () => leaving.waitForRequest(request => request.method() === 'PATCH' && request.url().endsWith(doc.id));
+      await body.getByText('abcdef').click();
+      await source.fill('abc');
+      await panel.locator('.status').getByText('Unsaved changes').waitFor();
+      const sent = patch();
+      await leaving.clock.fastForward(3_100);
+      assert.equal((await sent).postDataJSON().markdown, 'abc');
+      await panel.locator('.status').getByText('Saving…').waitFor();
+      await source.fill('ab');
+      if (mobile) await leaving.clock.fastForward(3_100);
+      else await source.press('Control+s');
+      if (exit === 'hash') {
+        await leaving.evaluate(() => new Promise(resolve => {
+          window.addEventListener('hashchange', () => resolve(), {once: true});
+          location.hash = '#chat';
+        }));
+      } else if (exit === 'tab') {
+        // A later tab click supersedes the earlier request while the editor is still saving.
+        await leaving.locator('.tab[data-tab=settings]').click();
+        await leaving.locator('.tab[data-tab=chat]').click();
+      } else if (refused) await leaving.keyboard.press('Escape');
+      else await panel.locator('.artifact-panel-header').getByRole('button', {name: 'Close', exact: true}).click();
+      assert.ok(await panel.isVisible());
+      assert.equal(changes.length, 1);
+      const queued = !refused && patch();
+      first.resolve();
+      if (refused) {
+        await panel.getByText('Could not save your changes. They are still in the editor.').waitFor();
+        assert.equal(await source.count() ? await source.inputValue() : await body.innerText(), 'ab');
+        assert.equal(changes.length, 1);
+        assert.equal(new URL(leaving.url()).hash, mobile ? '#chat' : '#artifacts');
+        if (mobile) await panel.getByRole('button', {name: 'Cancel', exact: true}).click();
+        second.resolve();
+        await panel.getByRole('button', {name: 'Try again'}).click();
+        await panel.locator('.status').getByText('All changes saved', {exact: false}).waitFor();
+        assert.deepEqual(changes[1], changes[0]);
+        assert.equal(changes[2].baseRevisionId, 'saved-2');
+        assert.equal(doc.markdown, 'ab');
+      } else {
+        await queued;
+        assert.ok(await panel.isVisible());
+        assert.deepEqual(changes.map(({baseRevisionId, markdown}) => [baseRevisionId, markdown]),
+          [['rev-3', 'abc'], ['saved-1', 'ab']]);
+        second.resolve();
+        await panel.waitFor({state: 'detached'});
+        assert.equal(new URL(leaving.url()).hash, '#chat');
+        if (mobile) await openSheet();
+        else await leaving.locator('.tab[data-tab=artifacts]').click();
+        await body.getByText('ab', {exact: true}).waitFor();
+      }
+    } finally {
+      first.resolve();
+      second.resolve();
+      await leaving.close();
+    }
+  }
+
   // The first POST committed but lost its response. A retry must recover its ID, then PATCH newer input.
   const creating = await browser.newPage({viewport: {width: 1200, height: 820}, locale: 'en-US'});
   try {
@@ -2236,7 +2328,19 @@ try {
     assert.ok(ambientReads - readsAtOpen <= 4 && gaps.every(gap => gap >= 2000),
       JSON.stringify({ambientReads, readsAtOpen, gaps}));
     assert.equal(await reply.locator('strong[data-probe="kept"]').count(), 1);
+    // Entering settings or changing assistants removes this panel even though the module stays Ambient.
+    await panelAmbient.route('**/api/chat/artifacts/doc-2', route => route.request().method() === 'PATCH'
+      ? route.fulfill({status: 422, json: {}}) : route.continue());
+    await ambientPanel.locator('.document-body .doc-block').first().click();
+    await ambientPanel.locator('.doc-source').fill('Keep this draft');
+    await panelAmbient.locator('.assistant-pane a[href="#ambient/a1/settings"]').click();
+    await ambientPanel.getByText('Could not save your changes. They are still in the editor.').waitFor();
+    await panelAmbient.waitForFunction(() => location.hash === '#ambient/a1');
+    await panelAmbient.evaluate(() => { location.hash = '#ambient/a2'; });
+    await panelAmbient.waitForFunction(() => location.hash === '#ambient/a1');
+    await ambientPanel.getByText('Keep this draft', {exact: true}).waitFor();
     await ambientPanel.getByRole('button', {name: 'Close Backlog'}).click();
+    await ambientPanel.getByRole('button', {name: 'Discard changes'}).click();
     await ambientPanel.waitFor({state: 'detached'});
     await panelAmbient.locator('.assistant-list').waitFor();
     await panelAmbient.waitForTimeout(3000);

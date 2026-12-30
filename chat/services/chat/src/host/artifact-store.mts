@@ -40,7 +40,7 @@ export function titleOf(value: unknown) {
 }
 
 export function markdownOf(value: unknown) {
-  if (typeof value !== 'string') throw new HttpError(400, 'Enter Markdown text.');
+  if (typeof value !== 'string' || !value.isWellFormed()) throw new HttpError(400, 'Enter valid Unicode Markdown text.');
   if (Buffer.byteLength(value) > maxMarkdownBytes) throw new HttpError(413, 'Markdown documents can be up to 256 KiB.');
   return value;
 }

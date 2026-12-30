@@ -156,13 +156,8 @@
   let forwardUnavailableDevices = $derived(forwardUnavailableIds
     .map(id => devices.find(device => device.id === id)?.label ?? id));
 
-  function replaceRoute(hash: string) {
-    history.replaceState(null, '', hash);
-    route();
-  }
-
-  function selectTab(id: Tab | 'more') {
-    replaceRoute('#' + id);
+  async function selectTab(id: Tab | 'more') {
+    if (!await route('#' + id)) return;
     if (id === 'chat') chatView?.dispatch('show-list');
   }
 
@@ -394,14 +389,14 @@
 
   async function editArtifact(edit: ArtifactEdit) {
     if (tab !== 'ambient' && tab !== 'chat') {
-      replaceRoute(lastConversation);
+      if (!await route(lastConversation)) return;
       await tick();
     }
     if (tab === 'ambient' && assistantId && assistantSettings === undefined) {
       document.dispatchEvent(new CustomEvent('fairy:edit-artifact', {detail:edit}));
     } else {
       if (tab !== 'chat') {
-        replaceRoute('#chat');
+        if (!await route('#chat')) return;
         await tick();
       }
       chatView?.editArtifact(edit);
@@ -602,7 +597,24 @@
     location.assign(service.url);
   }
 
-  function route() {
+  // Buttons request a replacement; browser history and links have changed the hash already.
+  // Do not unmount a panel until all of its document writes have settled. A newer navigation
+  // or artifact selection supersedes a slow one, including any focus change on failure.
+  async function route(replace?: string) {
+    const hash = replace ?? location.hash;
+    const request = ++artifactRequest;
+    const panel = artifactPanel;
+    const [module, assistant, page] = hash.slice(1).split('/');
+    const leavingPanel = module !== tab || (tab === 'ambient' && (assistant !== assistantId || page === 'settings'));
+    if (panel && leavingPanel) {
+      const previous = tab === 'artifacts' ? '#artifacts' : lastConversation;
+      await panel.settleDocuments();
+      if (request !== artifactRequest || panel !== artifactPanel || !panel.canLeave()) {
+        if (!replace && location.hash === hash) history.replaceState(history.state, '', previous);
+        return false;
+      }
+    }
+    if (replace) history.replaceState(null, '', replace);
     if (location.hash === '#settings/connectors') {
       history.replaceState(history.state, '', '#connectors/microsoft');
     }
@@ -634,6 +646,7 @@
     showFrame(Boolean(targetSession));
     if (tab === 'code') void sync();
     if (tab === 'port-forward') void loadForward();
+    return true;
   }
 
   $effect(() => { document.title = heading + ' · Fairy'; });
@@ -641,7 +654,7 @@
   // A computer has no More page. Its address, which a link from a phone carries, opens Code there, as it does when the
   // window is widened while More is open.
   $effect(() => {
-    if (desktop && tab === 'more') untrack(() => replaceRoute('#code'));
+    if (desktop && tab === 'more') untrack(() => route('#code'));
   });
 
   onMount(() => {
@@ -674,7 +687,8 @@
     viewport?.addEventListener('resize', queueViewport);
     viewport?.addEventListener('scroll', queueViewport);
     window.addEventListener('resize', queueViewport);
-    window.addEventListener('hashchange', route);
+    const hashChanged = () => route();
+    window.addEventListener('hashchange', hashChanged);
     document.addEventListener('visibilitychange', syncVisible);
     document.addEventListener('fairy:open-artifact', openArtifactEvent);
     document.addEventListener('fairy:pin-artifact', pinArtifactEvent);
@@ -691,7 +705,7 @@
       viewport?.removeEventListener('resize', queueViewport);
       viewport?.removeEventListener('scroll', queueViewport);
       window.removeEventListener('resize', queueViewport);
-      window.removeEventListener('hashchange', route);
+      window.removeEventListener('hashchange', hashChanged);
       document.removeEventListener('visibilitychange', syncVisible);
       document.removeEventListener('fairy:open-artifact', openArtifactEvent);
       document.removeEventListener('fairy:pin-artifact', pinArtifactEvent);
@@ -766,7 +780,7 @@
       </section>
       <section class="view" data-view="ambient" hidden={tab !== 'ambient' || Boolean(current)}>
         <Ambient active={tab === 'ambient'} {assistantId} {desktop} panelOpen={desktop && panelVisible} settings={assistantSettings}
-          onSelect={id => replaceRoute('#ambient' + (id ? '/' + encodeURIComponent(id) : ''))}
+          onSelect={id => route('#ambient' + (id ? '/' + encodeURIComponent(id) : ''))}
           onTitle={title => assistantTitle = title} />
       </section>
       {#if tab === 'artifacts'}
@@ -837,7 +851,7 @@
       {/if}
       <section id="detail" aria-label={t('deviceDetails')} hidden={!current}>
         <header class="device-detail-bar" class:routed={hasDirect}>
-          <button type="button" class="icon-btn" id="back" aria-label={t('backToDevices')} onclick={() => replaceRoute('#code')}><Icon name="back" /></button>
+          <button type="button" class="icon-btn" id="back" aria-label={t('backToDevices')} onclick={() => route('#code')}><Icon name="back" /></button>
           <h1 id="title" title={heading}>{heading}</h1>
           {#if selected?.route}
             <div class="route-info">

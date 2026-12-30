@@ -437,13 +437,18 @@
     else onClose();
   }
 
+  // A panel may be waiting on other documents while this one receives more input.
+  export function readyToLeave() {
+    return alive && !dirty && !writing && !composing && !conflict && error !== 'saveError' && error !== 'restoreError';
+  }
+
   // A new preview must not evict a pending or failed draft. The user can still retry or discard it.
   export async function canReplace(): Promise<boolean> {
     flush();
     await settle();
     if (!alive || writing || composing || conflict || error === 'saveError' || error === 'restoreError') return false;
     if (dirty && !historical && !await persist()) return false;
-    return alive && !dirty && !writing && !composing && !conflict;
+    return readyToLeave();
   }
 
   // A card can name another exact save of an already open document. Its old head may no longer be current.

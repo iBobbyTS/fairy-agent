@@ -92,6 +92,17 @@ test('what is written replaces the block and keeps the document apart around it'
   }
 });
 
+test('shortening the last block to a non-empty prefix is an edit', () => {
+  for (const prefix of ['', 'Intro.\n\n']) {
+    for (const ending of ['', '\n']) {
+      const source = prefix + 'abcdef' + ending;
+      const last = markdownBlocks(source).at(-1);
+      assert.equal(replaceBlock(source, last, 'abc'), prefix + 'abc');
+      assert.equal(replaceBlock(source, last, 'abcdef'), source);
+    }
+  }
+});
+
 test('a block that is emptied leaves, and its neighbours keep one blank line between them', () => {
   const source = 'First.\n\n- a\n- b\n\nLast.';
   const [, list] = markdownBlocks(source);

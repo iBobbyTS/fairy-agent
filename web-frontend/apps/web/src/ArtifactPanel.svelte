@@ -38,6 +38,7 @@
   type Editor = {
     requestClose: () => void;
     canReplace?: () => Promise<boolean>;
+    readyToLeave?: () => boolean;
     openRevision?: (revisionId?: string) => Promise<boolean>;
   };
   let editors = $state<Record<string, Editor>>({});
@@ -152,6 +153,24 @@
     return !creating || !creatingEditor || creatingEditor.canReplace();
   }
 
+  // A module switch unmounts every tab, not just the one on screen. Wait for their writers
+  // together, then check again in case the user typed while another document was saving.
+  export function settleDocuments() {
+    const documents = targets.filter(target => target.kind === 'document');
+    return Promise.all([creatingEditor?.canReplace(),
+      ...documents.map(target => editors[artifactTabKey(target)]?.canReplace?.())]);
+  }
+
+  export function canLeave() {
+    if (creatingEditor && !creatingEditor.readyToLeave()) return false;
+    const blocked = targets.find(target => target.kind === 'document' && editors[artifactTabKey(target)]?.readyToLeave?.() === false);
+    if (!blocked) return true;
+    picking = false;
+    if (creating) onCloseCreating();
+    onSelect(blocked);
+    return false;
+  }
+
   function close(target: ArtifactTarget) {
     const key = artifactTabKey(target);
     const index = targets.findIndex(item => artifactTabKey(item) === key);
@@ -176,8 +195,9 @@
     if (creating) closeCreating();
   }
 
-  // Leaving the artifact page on a phone closes the open artifact like a tab, so an editor can ask about unsaved changes first.
+  // Both phone layouts must let the editor finish saving or ask about an unsaved draft.
   function leave() {
+    picking = false;
     const editor = current && editors[artifactTabKey(current)];
     if (creating && creatingEditor) closeCreating();
     else if (creating) onCloseCreating();
@@ -290,7 +310,7 @@
   </section>
 {:else}
   <dialog class="artifact-panel-mobile" bind:this={dialog} aria-labelledby="artifact-panel-heading"
-    oncancel={event => { event.preventDefault(); onCloseAll(); }}>
+    oncancel={event => { event.preventDefault(); leave(); }}>
     <header class="artifact-panel-header">
       <h2 id="artifact-panel-heading" title={picking ? t('pickArtifact') : creating ? creatingLabel : targetTitle(current)}>
         {picking ? t('pickArtifact') : creating ? creatingLabel : targetTitle(current)}
@@ -300,7 +320,7 @@
         onclick={() => picking = !picking}><Icon name={picking ? 'close' : 'add'} /></button>
       {@render toolsButton(true)}
       <button type="button" class="panel-action" aria-label={t('close')} title={t('close')}
-        onclick={onCloseAll}><Icon name="close" /></button>
+        onclick={leave}><Icon name="close" /></button>
     </header>
     {@render body()}
   </dialog>

@@ -191,6 +191,44 @@ test('startup drains pages immediately and preserves independent provider Retry-
   assert.deepEqual(delays(), []);
 });
 
+test('restoring Ambient read permissions respects provider backoff across restart', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'connector-backoff-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, 'accounts.sqlite');
+  const f = fixture(t, path);
+  const { delays, tick } = clock(t, f);
+  const outlook = await f.outlook();
+  const gmail = await f.link('gmail');
+  const chat = await f.link('google-chat');
+  const throttle = () => { throw new ProviderError(429, 'throttled', 7 * minute); };
+  f.graph.page = f.google.page = throttle;
+  f.connector.startPolling();
+  await tick();
+  const requests = ['calendar', 'mail', 'profile', 'spaces'];
+  assert.deepEqual(f.calls.splice(0).sort(), requests);
+  await tick(minute);
+  for (const enabled of [false, true]) {
+    f.connector.patchAccount(outlook.id, { permissions: { mailRead: enabled, calendarRead: enabled } });
+    f.connector.patchAccount(gmail.id, { permissions: { mailRead: enabled } });
+    f.connector.patchAccount(chat.id, { permissions: { chatRead: enabled } });
+    assert.deepEqual(delays(), enabled ? [6 * minute, 6 * minute] : []);
+  }
+  await f.connector.stop();
+  f.store.db.close();
+  const store = openStore(path, f.key);
+  const restarted = createConnector({ store, now: f.now, graph: f.graph, google: f.google });
+  try {
+    restarted.startPolling();
+    await tick(6 * minute - 1);
+    assert.deepEqual(f.calls, []);
+    await tick(1);
+    assert.deepEqual(f.calls.sort(), requests);
+  } finally {
+    await restarted.stop();
+    store.db.close();
+  }
+});
+
 test('in-flight refresh of the schedule cannot overlap or lose a reauthorization, and stop drains without another pass', async t => {
   const f = fixture(t);
   const { delays, tick } = clock(t, f);

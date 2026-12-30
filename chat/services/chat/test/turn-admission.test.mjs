@@ -27,7 +27,7 @@ async function host(t, respond) {
   const outbound = t.mock.fn(() => { throw new Error('Unexpected outbound request'); });
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     if (memory && url.startsWith('https://memory.invalid/v1/dream/')) {
-      return Response.json(memory(url.split('/').at(-1), JSON.parse(options.body)));
+      return Response.json(await memory(url.split('/').at(-1), JSON.parse(options.body)));
     }
     return outbound();
   });
@@ -170,6 +170,82 @@ test('a memory-only hint is invisible; filing appends to the final answer prefix
   await restart();
   assert.equal((await snapshot()).collectionId, photo.id);
   assert.equal(decisions.length, 2);
+});
+
+for (const stage of ['filing', 'refresh', 'filed']) {
+  test(`forget during ${stage} cannot restore withdrawn memory in the next request`, async t => {
+    const release = Promise.withResolvers();
+    let blocked = false, forgotten = false, delivered = false;
+    const marker = 'Pine meadow trail';
+    const { api, post, requests, idle, snapshot, events } = await host(t, {
+      answer: () => 'Use a polarizer.',
+      async classify(req) {
+        if (!req.purpose) return { title: 'Lens', group: { name: 'Hiking' } };
+        if (stage === 'filing') { blocked = true; await release.promise; }
+        return { name: 'Cameras' };
+      },
+      async memory(operation, data) {
+        if (operation === 'spaces') return { spaces: [{ id: 'chat:global', label: 'Global' }] };
+        if (operation === 'update' && data.action === 'forget') forgotten = true;
+        if (operation === 'ingest') delivered = true;
+        if (operation !== 'context') return { ok: true };
+        const dreams = forgotten ? [] : [{ id: 'chat:global', version: 1, text: marker }];
+        if (stage === 'refresh' && data.scope === cameras.id) { blocked = true; await release.promise; }
+        return { dreams };
+      },
+    });
+    await api('collections', { kind: 'group', name: 'Hiking' });
+    const cameras = await api('collections', { kind: 'group', name: 'Cameras' });
+    await post('messages', { text: 'How do I remove window reflections?', ...selection });
+    await idle();
+    await t.waitFor(() => assert.ok(stage === 'filed' ? delivered : blocked));
+    assert.ok(JSON.stringify(requests[0].messages).includes(marker));
+    const count = events.length;
+    const result = await api('memory', { space: 'chat:global', id: 'trail', action: 'forget' }, 'PATCH');
+    assert.equal(result.ok, true);
+    assert.ok(forgotten);
+    release.resolve();
+    await post('messages', { text: 'Which diameter?', ...selection });
+    await idle();
+    assert.equal((await snapshot()).collectionId, cameras.id);
+    assert.equal(requests.length, 2);
+    assert.ok(!JSON.stringify(requests[1].messages).includes(marker));
+    assert.ok(!events.slice(count).some(e => e.type === 'user/message' && JSON.stringify(e.data).includes(marker)));
+  });
+}
+
+test('restarting during filing delivers the first question once without classifying a later turn', async t => {
+  const release = Promise.withResolvers(), ingested = [];
+  let filings = 0;
+  const { api, post, restart, idle, snapshot } = await host(t, {
+    answer: (_, n) => n === 1 ? 'A portrait lens.' : 'Read the novel.',
+    async classify(req) {
+      if (!req.purpose) return { title: 'Lens', group: { name: 'Cameras' } };
+      filings++;
+      await release.promise;
+      return { name: 'Cameras' };
+    },
+    memory(op, data) {
+      if (op === 'ingest') ingested.push([data.user, data.scope]);
+      return op === 'context' ? { dreams: [] } : { ok: true };
+    },
+  });
+  await api('collections', { kind: 'group', name: 'Cameras' });
+  await post('messages', { text: 'Choose a lens.', ...selection });
+  await idle();
+  await t.waitFor(() => assert.equal(filings, 1));
+  assert.deepEqual(ingested, []);
+  await restart();
+  release.resolve();
+  assert.match(JSON.stringify(await snapshot()), /A portrait lens/);
+  await t.waitFor(() => assert.deepEqual(ingested, [['Choose a lens.', 'unfiled']]));
+  await restart();
+  await post('messages', { text: 'Recommend a book.', ...selection });
+  await idle();
+  await t.waitFor(() => assert.equal(ingested.length, 2));
+  assert.deepEqual(ingested[1], ['Recommend a book.', 'unfiled']);
+  assert.equal(filings, 1);
+  assert.equal((await snapshot()).collectionId, null);
 });
 
 test('only a completed answer can create a group, and manual unfiling wins while classification is running', async t => {

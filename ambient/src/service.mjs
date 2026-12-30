@@ -946,16 +946,18 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       if (!closed) {
         const reason = error instanceof HttpError || error?.expected === true ? error.message : 'The Ambient task failed. Review the rule or model configuration before retrying.';
         if (child) return returnChild(run, { error: reason });
-        runState(run, 'failed', { error: reason });
-        recordAnswer(reply);
-        if (conversation || (replyRequired && !reply)) {
-          if (live) settle({ text: reason, error: true });
-          else putMessage(run.assistantId, 'assistant', reason, { runId: run.id, error: true });
-          live = null;
-        } else if (store.get('message', notificationId)) {
-          // Background failures get no error text, but must not leave the in-progress message open.
-          settle();
-        }
+        store.atomic(() => {
+          runState(run, 'failed', { error: reason });
+          recordAnswer(reply);
+          if (conversation || (replyRequired && !reply)) {
+            if (live) settle({ text: reason, error: true });
+            else putMessage(run.assistantId, 'assistant', reason, { runId: run.id, error: true });
+            live = null;
+          } else if (store.get('message', notificationId)) {
+            // Background failures get no error text, but must not leave the in-progress message open.
+            settle();
+          }
+        });
         logger.warn('Ambient task failed for ' + run.id + ' (' + error?.name + ')');
       }
     }
@@ -1029,11 +1031,15 @@ export function createAmbient({ store, driver, connector, peers, dream, attachme
       else store.atomic(() => {
         const error = 'Interrupted by a service restart. Check any actions already taken before retrying.';
         runState(run, 'failed', { error });
-        if (run.phase !== 'subagent_result' || run.kind !== 'message') return;
+        // A background message is already visible once delivered. Settle only that notification, never a draft.
+        if (run.kind !== 'schedule' && run.kind !== 'connector' && run.phase !== 'subagent_result') return;
         const key = notificationKey(run);
         const sent = store.get('message', key);
-        if (!sent) putMessage(run.assistantId, 'assistant', error, { runId: run.id, error: true }, key);
-        else if (sent.pending) store.put('message', { ...sent, pending: undefined }, run.assistantId);
+        if (sent?.pending && sent.text?.trim()) {
+          store.put('message', { ...sent, pending: undefined }, run.assistantId);
+        } else if (!sent && run.phase === 'subagent_result' && run.kind === 'message') {
+          putMessage(run.assistantId, 'assistant', error, { runId: run.id, error: true }, key);
+        }
       });
     }
     const startup = now();

@@ -229,7 +229,12 @@ test('browser and Ambient share the artifact collection without sharing containe
   assert.equal(visible.items[0].id, first.id);
   assert.equal((await (await request(api + '?assistantId=' + assistantId)).json()).items[0].id, first.id);
   assert.equal((await (await request(api + '?assistantId=' + randomUUID())).json()).items.length, 0);
-  const browserSave = await request(path, { baseRevisionId: first.revisionId, markdown: '# Launch\n\nReady for review.' }, { method: 'PATCH' });
+  const operationId = randomUUID();
+  assert.equal((await request(api, { title: 'Invalid', markdown: 'A\ud800B', operationId })).status, 400);
+  const invalidEdit = { baseRevisionId: first.revisionId, markdown: 'A\udc00B', operationId };
+  assert.equal((await request(path, invalidEdit, { method: 'PATCH' })).status, 400);
+  assert.equal((await (await request(path)).json()).revisionId, first.revisionId);
+  const browserSave = await request(path, { baseRevisionId: first.revisionId, markdown: '# Launch\n\nReady for review.', operationId }, { method: 'PATCH' });
   assert.equal(browserSave.status, 200);
   const second = await browserSave.json();
   assert.equal(second.createdBy, 'user');

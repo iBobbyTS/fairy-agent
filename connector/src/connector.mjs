@@ -305,7 +305,9 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
           .run(Number(mailSend), Number(mailRead), Number(mailDraft), Number(calendarRead), Number(calendarWrite), id);
         for (const [kind, enabled] of [['mail', mailRead], ['calendar', calendarRead]]) {
           if (enabled && !readAllowed(value, kind)) {
-            db.prepare('UPDATE source_sync SET next_poll = ?, error = NULL WHERE account_id = ? AND kind = ?').run(now(), id, kind);
+            // A failed source already has a retry deadline. Only healthy sources resume immediately.
+            db.prepare(`UPDATE source_sync SET next_poll = ? WHERE account_id = ? AND kind = ?
+              AND error IS NULL`).run(now(), id, kind);
           }
         }
       }

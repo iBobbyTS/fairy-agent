@@ -236,7 +236,7 @@ test('native Fairy manager authenticates writes, distributes scoped files, and r
   for (const secret of secrets) assert.equal(run.logs().includes(secret), false, 'logs exposed a key');
 });
 
-test('search order and access edits preserve or revoke Memory through a catalogue outage', async t => {
+async function settingsFixture(t, beforePublish) {
   const root = await mkdtemp(join(tmpdir(), 'fairy-search-order-'));
   const directories = { chat: join(root, 'chat'), ambient: join(root, 'ambient'), memory: join(root, 'memory') };
   await Promise.all(Object.values(directories).map(dir => mkdir(dir)));
@@ -246,12 +246,13 @@ test('search order and access edits preserve or revoke Memory through a catalogu
   const providers = createModelProviders({}, sources);
   const assignments = openAssignments(path, { provider: 'alpha' });
   const publish = projectionWriter({ providers, assignments, directories });
-  let broken = false;
+  let initialized = false;
   const { server, initialize } = modelServer({ providers, assignments, adminToken, serviceToken,
     searchState: openSearchState(join(root, 'search.json')), reportError() {},
     publish: async (...args) => {
-      if (broken) throw Error('publication failed');
+      if (initialized) await beforePublish();
       await publish(...args);
+      initialized = true;
     },
   });
   t.after(async () => {
@@ -264,6 +265,7 @@ test('search order and access edits preserve or revoke Memory through a catalogu
   await once(server, 'listening');
   async function settings(body, status = 200, token = adminToken, type = 'application/json') {
     const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/settings`, {
+      signal: AbortSignal.timeout(5000),
       method: body ? 'PATCH' : 'GET', headers: { 'content-type': type,
         ...(token && { authorization: 'Bearer ' + token }) }, body: JSON.stringify(body),
     });
@@ -273,6 +275,51 @@ test('search order and access edits preserve or revoke Memory through a catalogu
   }
   const projection = async name => JSON.parse(await readFile(join(directories[name], 'models.json'), 'utf8'));
   const order = (...order) => ({ searchProviders: { order } });
+  return { path, failing, providers, settings, projection, order, server };
+}
+
+test('saved settings remain pending for concurrent readers until publication completes', async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { path, settings, projection, order, server } = await settingsFixture(t, async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  const health = async () => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/health`, { signal: AbortSignal.timeout(5000) });
+    await response.body.cancel();
+    return response.status;
+  };
+  await settings(order('unknown'), 400);
+  const original = await settings();
+  assert.equal(original.applied, true);
+  assert.equal(await health(), 200);
+
+  const saving = settings(order('deepseek'));
+  try {
+    await Promise.race([entered.promise, saving]);
+    assert.deepEqual(openAssignments(path, {}).order(), ['deepseek']);
+    const pending = await settings();
+    assert.deepEqual(pending.searchProviders.order, ['deepseek']);
+    assert.equal(pending.applied, false);
+    assert.equal(await health(), 503);
+    for (const app of ['chat', 'ambient']) {
+      assert.deepEqual((await projection(app)).search.order, original.searchProviders.order);
+    }
+  } finally {
+    release.resolve();
+    await saving;
+  }
+  assert.equal((await settings()).applied, true);
+  assert.equal(await health(), 200);
+  for (const app of ['chat', 'ambient']) assert.deepEqual((await projection(app)).search.order, ['deepseek']);
+});
+
+test('search order and access edits preserve or revoke Memory through a catalogue outage', async t => {
+  let broken = false;
+  const { path, failing, providers, settings, projection, order } = await settingsFixture(t, () => {
+    if (broken) throw Error('publication failed');
+  });
   const stale = await settings();
   const latest = { chat: selection('deepseek-official:two'), ambient: selection('alpha:one'), memory: selection('deepseek-official:two') };
   const saved = await settings({ assignments: latest, assignmentRevision: stale.assignmentRevision });
@@ -398,8 +445,9 @@ test('expired marks drop out on read and cannot displace a newer deadline', asyn
   const read = () => state.current(['codex'], { codex: true }).providers.codex.unavailableUntil;
   assert.equal(read(), null);
   const until = Date.now() + 600_000;
-  state.mark({ provider: 'codex', until });
-  state.mark({ provider: 'codex', until: 1 });
+  assert.equal(state.mark({ provider: 'codex', until }), true);
+  assert.equal(state.mark({ provider: 'codex', until }), false);
+  assert.equal(state.mark({ provider: 'codex', until: 1 }), false);
   assert.equal(read(), until);
 });
 

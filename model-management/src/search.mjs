@@ -38,11 +38,12 @@ export function openSearchState(path) {
       }
       const now = Date.now();
       prune(now);
-      if (deadline <= (until[provider] ?? now)) return;
+      if (deadline <= (until[provider] ?? now)) return false;
       const next = { ...until, [provider]: deadline };
       writeFileSync(path + '.new', JSON.stringify(next), { mode: 0o600 });
       renameSync(path + '.new', path);
       until = next;
+      return true;
     },
     current(order, { codex, deepseek }) {
       prune(Date.now());

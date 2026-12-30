@@ -83,6 +83,7 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
     CREATE INDEX IF NOT EXISTS recent_at ON recent(at);
     CREATE INDEX IF NOT EXISTS recent_branch ON recent(branch, message);
     CREATE TABLE IF NOT EXISTS topic_origins (thread TEXT PRIMARY KEY, scope TEXT);
+    CREATE TABLE IF NOT EXISTS first_filings (thread TEXT PRIMARY KEY, after_seq INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS summary_deliveries (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT, body TEXT,
       attempts INTEGER DEFAULT 0, due INTEGER DEFAULT 0, waiting INTEGER DEFAULT 0);
     CREATE INDEX IF NOT EXISTS summary_thread_order ON summary_deliveries(thread, seq);
@@ -102,7 +103,9 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
   const release = db.prepare(`UPDATE summary_deliveries SET waiting = 0,
     body = json_set(body, '$.data.assistant', ?) WHERE seq = ? AND waiting = 1`);
   // A later item with due = 0 is blocked by a deferred head and must not wake the worker.
-  const head = `waiting = 0 AND NOT EXISTS (SELECT 1 FROM summary_deliveries WHERE thread = item.thread AND seq < item.seq)`;
+  const head = `waiting = 0
+    AND NOT EXISTS (SELECT 1 FROM first_filings WHERE thread = item.thread AND item.seq > after_seq)
+    AND NOT EXISTS (SELECT 1 FROM summary_deliveries WHERE thread = item.thread AND seq < item.seq)`;
   const pending = db.prepare(`SELECT seq, body, attempts FROM summary_deliveries AS item WHERE due <= ? AND ${head} ORDER BY seq LIMIT 1`);
   const next = db.prepare(`SELECT min(due) AS due FROM summary_deliveries AS item WHERE ${head}`);
   const sent = db.prepare('DELETE FROM summary_deliveries WHERE seq = ?');
@@ -133,6 +136,8 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
   const arm = deadline(() => void flush(), now);
 
   function transaction<T>(work: () => T) {
+    // The first completed turn can enqueue several messages under one filing barrier.
+    if (db.isTransaction) return work();
     db.exec('BEGIN IMMEDIATE');
     try { const result = work(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
@@ -171,6 +176,7 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
   function changed(threadId: string, thread?: Thread) {
     transaction(() => {
       if (!thread) {
+        db.prepare('DELETE FROM first_filings WHERE thread = ?').run(threadId);
         db.prepare('DELETE FROM recent WHERE thread = ?').run(threadId);
         db.prepare('DELETE FROM summary_deliveries WHERE thread = ?').run(threadId);
         if (db.prepare('DELETE FROM topic_origins WHERE thread = ?').run(threadId).changes || client) {
@@ -186,6 +192,33 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
     });
     if (started) void flush();
   }
+
+  // Session events are already durable when observed. Checkpoint the sanitized inputs, not
+  // the model request. Keep delivery blocked independently of the optional answer summary.
+  function captureFiling(threadId: string, capture: () => void) {
+    return transaction(() => {
+      const claim = db.prepare(`INSERT OR IGNORE INTO first_filings(thread, after_seq)
+        SELECT ?, coalesce(max(seq), 0) FROM summary_deliveries`).run(threadId);
+      capture();
+      return claim.changes === 1;
+    });
+  }
+  function finishFiling(threadId: string) {
+    // A restart cannot safely repeat an in-flight model call. Keep a committed or manual
+    // choice; only a still-pending thread falls back to a final unfiled placement.
+    const thread = store.file(threadId) ?? store.get(threadId);
+    if (!thread) return changed(threadId);
+    transaction(() => {
+      const scope = chatScope(thread);
+      const routed = db.prepare(`UPDATE summary_deliveries SET body = json_set(body, '$.data.scope', ?)
+        WHERE thread = ? AND seq > (SELECT after_seq FROM first_filings WHERE thread = ?)
+          AND json_extract(body, '$.operation') = 'ingest'`).run(scope, threadId, threadId);
+      if (routed.changes) remember.run(threadId, scope);
+      db.prepare('DELETE FROM first_filings WHERE thread = ?').run(threadId);
+    });
+    if (started) void flush();
+  }
+  for (const row of db.prepare('SELECT thread FROM first_filings').all()) finishFiling(String(row.thread));
   // Repair the crash window between committing the thread index and scheduling move/detach.
   expired.run(now() - fortnight);
   for (const row of db.prepare('SELECT thread, scope FROM topic_origins UNION SELECT DISTINCT thread, NULL FROM recent WHERE thread NOT IN (SELECT thread FROM topic_origins)').all()) {
@@ -197,7 +230,7 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
   // Restore routing first, then release questions whose optional summary was interrupted.
   db.exec('UPDATE summary_deliveries SET waiting = 0 WHERE waiting = 1');
   return {
-    changed, flush,
+    changed, flush, captureFiling, finishFiling,
     start() {
       if (client && !controller.signal.aborted) {
         started = true;

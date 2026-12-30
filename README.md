@@ -11,10 +11,10 @@
 ./fairy check             # 共享输入、类型、设备插件、Chat Docker 上下文
 ./fairy test --contracts  # 重新编译 Chat Host，验证 MM → Chat、Ambient 和共享生成器
 ./fairy build             # 构建 Chat、模型面板、Portal 及本机模块
-./fairy test              # 组件与平台离线测试；不含浏览器、真机及生产
+./fairy test              # 组件与平台离线测试；含可选 Chat 浏览器用例，不含 Portal 端到端、真机及生产
 ```
 
-`./fairy sync` 从 [packages](packages/ui/README.md) 生成 Chat 和 Web 显式导出的共享源码。进入组件运行底层脚本或直接准备 Docker 上下文前先同步；`node tools/shared.mjs check` 只读检查。[Memory](memory/services/memory/README.md) 是纯 Python 服务，`./fairy test` 直接运行其单元测试，不需要 npm 构建。浏览器验证见 [Web](web-frontend/README.md)，iOS 仍走[原生构建入口](ios-app/apps/ios/README.md)。
+`./fairy sync` 从 [packages](packages/ui/README.md) 生成 Chat 和 Web 显式导出的共享源码。进入组件运行底层脚本或直接准备 Docker 上下文前先同步；`node tools/shared.mjs check` 只读检查。[Memory](memory/services/memory/README.md) 是纯 Python 服务，`./fairy test` 直接运行其单元测试，不需要 npm 构建。Chat 测试会尝试启动本机 Chrome、Chromium 或 WebKit，未安装时相关用例可能跳过；核对测试结果中的跳过项。Portal 浏览器验证另见 [Web](web-frontend/README.md)，iOS 仍走[原生构建入口](ios-app/apps/ios/README.md)。
 
 [Chat](chat/README.md) 和 [Ambient](ambient/README.md) 在各自的 Node 进程内加载 [Fairy 运行时](chat/packages/runtime/index.mjs)，共用 Chat 锁定的运行时依赖和执行客户端。两者的 `FAIRY_HOME`、数据卷和模型投影各自独立。[模型管理](model-management/README.md) 单独运行，负责凭据刷新和投影。只有设备端 Code 插件依赖 DSH Desktop。
 

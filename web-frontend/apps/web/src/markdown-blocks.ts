@@ -130,7 +130,7 @@ export function replaceBlock(
   markdown: string, block: Pick<MarkdownBlock, 'start' | 'end' | 'trailing'>, draft: string,
 ): string {
   // A block that is left as it was found leaves the document as it was.
-  if (draft.trim() && markdown.startsWith(draft + block.trailing, block.start)) return markdown;
+  if (draft.trim() && markdown.slice(block.start, block.end) === draft + block.trailing) return markdown;
   const before = markdown.slice(0, block.start);
   const after = markdown.slice(block.end);
   if (draft.trim()) {

@@ -250,7 +250,8 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
       else db.prepare('UPDATE accounts SET allow_mail_read = ?, allow_reply = ?, allow_gmail_draft = ? WHERE id = ?')
         .run(Number(flags.mailRead ?? flags.chatRead), Number(flags.mailSend ?? false), Number(flags.mailDraft ?? false), id);
       if (client === 'ambient' && !readEnabled(value) && (flags.mailRead ?? flags.chatRead)) {
-        db.prepare('UPDATE google_sync SET next_poll = ?, error = NULL WHERE account_id = ?').run(now(), id);
+        // Preserve a failed source’s retry deadline even when Ambient reading was switched off.
+        db.prepare('UPDATE google_sync SET next_poll = ? WHERE account_id = ? AND error IS NULL').run(now(), id);
       } else if (interval !== value.poll_minutes) {
         db.prepare(`UPDATE google_sync SET next_poll = last_sync + ? WHERE account_id = ?
           AND last_sync IS NOT NULL AND error IS NULL AND next_poll > ?`).run(interval * minute, id, now());
