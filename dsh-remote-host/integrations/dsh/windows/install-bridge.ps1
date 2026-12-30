@@ -4,7 +4,7 @@
   Installs the per-device DSH bridge on Windows as a logon task.
 
 .DESCRIPTION
-  Replaces mac/install-launch-agent.sh on Windows. There is no launchd socket activation
+  Replaces integrations/dsh/mac/install-launch-agent.sh on Windows. There is no launchd socket activation
   here, so the bridge runs resident from logon and is restarted on failure; it still binds
   only to 127.0.0.1 and never opens a public port.
 
@@ -38,13 +38,13 @@
 
 .PARAMETER ManagedUpdates
   Enroll the bridge in automatic main-branch updates. The Desktop plugin remains
-  independently installed. Migration replaces the listener once.
+  independently installed. Reinstalling the task restarts the listener.
 
 .PARAMETER Uninstall
   Unregister the scheduled task. Key and registry files are kept on purpose.
 
 .EXAMPLE
-  .\windows\install-bridge.ps1 -DashboardHost dsh.ibobby.app
+  .\integrations\dsh\windows\install-bridge.ps1 -DashboardHost dsh.ibobby.app
 #>
 [CmdletBinding()]
 param(
@@ -63,7 +63,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ($env:OS -ne 'Windows_NT') {
-  throw 'This installer requires Windows. On macOS use ./mac/install-launch-agent.sh.'
+  throw 'This installer requires Windows. On macOS use ./integrations/dsh/mac/install-launch-agent.sh.'
 }
 
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -99,10 +99,8 @@ $keyFile = Join-Path $RegistryDir 'bridge.key'
 $configPath = Join-Path $RegistryDir 'bridge.config.json'
 $launcher = Join-Path $PSScriptRoot 'run-bridge.mjs'
 if (-not (Test-Path -LiteralPath $launcher)) { throw "Missing launcher script: $launcher" }
-$legacyLauncher = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\windows\run-bridge.mjs'))
 $managedLauncher = Join-Path $RegistryDir 'bridge-updates\supervisor.mjs'
-$legacyManagedLauncher = Join-Path $RegistryDir 'updates\supervisor.mjs'
-$useManagedUpdates = $ManagedUpdates -or (Test-Path -LiteralPath $managedLauncher) -or (Test-Path -LiteralPath $legacyManagedLauncher)
+$useManagedUpdates = $ManagedUpdates -or (Test-Path -LiteralPath $managedLauncher)
 if ($useManagedUpdates) {
   $git = (Get-Command git -ErrorAction Stop).Source
 }
@@ -213,7 +211,7 @@ if ($DryRun) {
   # Only processes running our own launcher are touched, then the port must be free.
   foreach ($listener in Get-NetTCPConnection -LocalPort $BridgePort -State Listen -ErrorAction SilentlyContinue) {
     $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProcess)" -ErrorAction SilentlyContinue
-    if ($null -ne $process -and ($process.CommandLine -like "*$launcher*" -or $process.CommandLine -like "*$legacyLauncher*" -or $process.CommandLine -like "*$managedLauncher*" -or $process.CommandLine -like "*$legacyManagedLauncher*")) {
+    if ($null -ne $process -and ($process.CommandLine -like "*$launcher*" -or $process.CommandLine -like "*$managedLauncher*")) {
       Stop-Process -Id $listener.OwningProcess -Force -ErrorAction SilentlyContinue
     }
   }
@@ -257,4 +255,4 @@ Write-Host 'Copy its CONTENT into the Worker secret (BRIDGE_KEY_MAC1 or BRIDGE_K
 Write-Host '  npx wrangler secret put BRIDGE_KEY_MAC1'
 Write-Host "Point the Tunnel application and the Workers VPC Service at 127.0.0.1:$BridgePort."
 Write-Host 'Desktop must run in this same logged-in session; the bridge survives sleep/lock.'
-Write-Host "Uninstall: .\windows\install-bridge.ps1 -Uninstall"
+Write-Host "Uninstall: .\integrations\dsh\windows\install-bridge.ps1 -Uninstall"

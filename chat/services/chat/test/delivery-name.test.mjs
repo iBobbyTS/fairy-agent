@@ -1,3 +1,5 @@
+import { buffer } from 'node:stream/consumers';
+import { createResourceCatalog } from '../dist/host/resource-catalog.mjs';
 import assert from 'node:assert/strict';
 import { LocalAttachmentStore } from '../../../packages/runtime/attachments.mjs';
 import { createFiles } from '../dist/host/files.mjs';
@@ -11,7 +13,9 @@ import { createServer } from 'node:http';
 test('execution display names survive reloading without changing immutable file paths',async t=>{
   const home=await mkdtemp(join(tmpdir(),'delivery-'));
   const store=new LocalAttachmentStore({home});
-  const open=()=>createFiles(join(home,'files'),store);
+  const catalog = createResourceCatalog(':memory:');
+  t.after(() => catalog.close());
+  const open=()=>createFiles(join(home,'files'),store,catalog);
   const files=open();
   const publisher=executionPublisher(files,{revisions:()=>({files:[{}]}),replaceable() {}});
   const sample=Buffer.from('delivery sample');
@@ -29,6 +33,6 @@ test('execution display names survive reloading without changing immutable file 
     assert.equal(res.status,200,title);
     assert.ok(res.headers.get('content-disposition').includes(encodeURIComponent(title)));
     assert.deepEqual(Buffer.from(await res.arrayBuffer()),data);
-    assert.deepEqual(await open().read(saved.id),data);
+    assert.deepEqual(await buffer(open().stream(saved.id)),data);
   }
 });

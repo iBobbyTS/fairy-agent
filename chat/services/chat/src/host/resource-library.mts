@@ -66,7 +66,7 @@ export function createResourceLibrary(options: {
       ...file,
       filename: file.name,
       previewKind: previewKind(file),
-      name: (file.resourceId && catalog.management(file.resourceId)?.name) || file.name,
+      name: catalog.management(file.resourceId)?.name ?? file.name,
       ...index.status(file.id),
       projectId, projectIds: active(file.id), at, threadId, branchId, messageId, location, excerpt,
       downloadUrl: path, previewUrl: path + '?preview' + (page ? '#page=' + page : ''),
@@ -78,7 +78,7 @@ export function createResourceLibrary(options: {
       const ordinary = files.available(file.id);
       if (!ordinary && (!active(file.id).length || !projects.retained.available(file.id))) return;
       const original = (ordinary ? files : projects.retained).info(file.id);
-      const title = original.resourceId ? catalog.management(original.resourceId)?.name : undefined;
+      const title = catalog.management(original.resourceId)?.name;
       index.queue(original, { title: title ?? original.name, content, semantic: semantic || !ordinary });
     },
     async sharedFiles(signal: AbortSignal, threadId?: string) {
@@ -100,9 +100,9 @@ export function createResourceLibrary(options: {
       const listed: Entry[] = [];
       for (const entry of byId.values()) {
         const resourceId = entry.file.resourceId;
-        const at = resourceId ? placed.get(resourceId) : undefined;
+        const at = placed.get(resourceId);
         if (at === undefined) {
-          if (resourceId) placed.set(resourceId, listed.length);
+          placed.set(resourceId, listed.length);
           listed.push(entry);
           continue;
         }
@@ -144,7 +144,7 @@ export function createResourceLibrary(options: {
       const kind = previewKind(file);
       if (kind === 'image' || kind === 'audio' || kind === 'video') {
         if (!documents) return { nextOffset: null, unavailable: 'Media reader unavailable. Use run_container with ffmpeg.' };
-        const sample = await documents.media({ file, read: () => source.read(id), stream: () => source.stream(id) },
+        const sample = await documents.media({ file, stream: () => source.stream(id) },
           kind, location, signal, imageModel, inlineImage);
         authorizeRevision(id);
         return sample;
@@ -153,14 +153,14 @@ export function createResourceLibrary(options: {
         if (!documents) return { nextOffset: null, unavailable: 'Document text preview is unavailable. Use the original file.' };
         if (Object.values(location).some(value => value !== undefined)) {
           // The offset continues the text of the page that was asked for.
-          const page = await documents.read({ file, read: () => source.read(id), stream: () => source.stream(id) },
+          const page = await documents.read({ file, stream: () => source.stream(id) },
             { ...location, offset }, signal, imageModel, inlineImage);
           authorizeRevision(id);
           return page;
         }
         const cursor = Math.floor(offset / documentBatchSpan);
         const position = offset % documentBatchSpan;
-        const batch = await documents.index(file, () => source.read(id), signal, { cursor }, () => source.stream(id)).catch(error => {
+        const batch = await documents.index(file, () => source.stream(id), signal, { cursor }).catch(error => {
           signal.throwIfAborted();
           throw new HttpError(422, error instanceof Error && error.message.startsWith('Document processing accepts')
             ? error.message : 'Document text preview is unavailable. Use the original file.');
@@ -202,14 +202,14 @@ export function createResourceLibrary(options: {
       const byId = new Map(list.map(entry => [entry.file.id, entry]));
       const items = query
         ? (await index.search([...byId.values()].map(({ file }) => ({
-            ...file, name: (file.resourceId && catalog.management(file.resourceId)?.name) || file.name,
+            ...file, name: catalog.management(file.resourceId)?.name ?? file.name,
           })), query, offset + 31, signal, 'exact_text', { distinctFiles: true, keywords: true })).flatMap(hit => {
             const entry = byId.get(hit.id);
             return entry && !catalog.removed(hit.id) && (!entry.projectId || active(hit.id).includes(entry.projectId))
               ? [shape(entry, hit.location, hit.excerpt)] : [];
           })
         : [...byId.values()].map(entry => shape(entry));
-      const unique = [...new Map(items.map(file => [file.revisionId ?? file.id, file] as const).reverse()).values()].reverse();
+      const unique = [...new Map(items.map(file => [file.revisionId, file] as const).reverse()).values()].reverse();
       return { files: unique.slice(offset, offset + 30), nextOffset: unique.length > offset + 30 ? offset + 30 : null };
     },
     revisions(id: string) {
@@ -219,11 +219,8 @@ export function createResourceLibrary(options: {
             (!files.available(revision.revisionId) && !projects.retained.available(revision.revisionId))) return [];
         return [{
           ...shape({ file: backing(revision.revisionId).info(revision.revisionId), projectId: active(revision.revisionId)[0] }),
-          // Who made this version of the file, and when, so the versions read as one timeline across the
-          // user, Chat and Ambient. A version recorded before this was kept states neither.
-          ...(revision.createdBy && { createdBy: revision.createdBy }),
+          createdBy: revision.createdBy, versionAt: revision.createdAt,
           ...(revision.producer && { producer: revision.producer }),
-          ...(revision.createdAt && { versionAt: revision.createdAt }),
         }];
       }) };
     },
@@ -287,7 +284,7 @@ export function createResourceLibrary(options: {
       const projectId = active(revisionId)[0];
       if (!files.available(revisionId) && !projectId) throw rejected();
       const file = backing(revisionId).info(revisionId);
-      const title = file.resourceId && catalog.management(file.resourceId)?.name;
+      const title = catalog.management(file.resourceId)?.name;
       if (index.status(revisionId).indexError) index.queue(file, { retry: true, ...(title && { title }) });
       return shape({ file, projectId });
     },
@@ -297,7 +294,7 @@ export function createResourceLibrary(options: {
       const file = source.info(revisionId);
       const authorize = () => { if (!revisionAccessible(revisionId, revision.resourceId)) throw rejected(); };
       if (preview && documents && previewKind(file) === 'office') {
-        return documents.preview(req, res, file, () => source.read(revisionId), authorize, () => source.stream(revisionId));
+        return documents.preview(req, res, file, () => source.stream(revisionId), authorize);
       }
       return source.serve(req, res, revisionId, preview, authorize);
     },

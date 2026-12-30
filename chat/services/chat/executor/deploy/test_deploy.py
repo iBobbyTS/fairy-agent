@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import call, patch
 
+import assemble
 import backup
 import build_nas
 import common
@@ -19,9 +20,21 @@ import nas
 CHAT = Path(__file__).resolve().parents[2]
 
 
+def sign_snapshot(directory):
+    (directory / "SHA256SUMS").write_text("".join(
+        f"{common.hash_file(directory / n)}  {n}\n" for n in nas.COMPOSE if (directory / n).is_file()))
+
+
 class NasBundle(unittest.TestCase):
     def test_docker_sources_include_ui_exports_and_executor(self):
         build_nas.check_context()
+        dockerfile = CHAT / "Dockerfile"
+        original = Path.read_text
+        def omit_merge(path):
+            source = original(path)
+            return source.replace(" packages/contracts/document-merge.ts", "") if path == dockerfile else source
+        with patch.object(Path, "read_text", omit_merge), self.assertRaisesRegex(ValueError, "document-merge.ts"):
+            build_nas.check_context()
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             for name in ("packages/ui", "packages/contracts", "services/chat/executor"):
@@ -47,7 +60,8 @@ class NasBundle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
             target = Path(temp) / "bundle"
             source = "a" * 40
-            stack.enter_context(patch.object(build_nas, "output", side_effect=[source, ""]))
+            capture = stack.enter_context(patch.object(build_nas, "output", side_effect=[
+                source, json.dumps(["tools/shared.mjs", "packages/ui/colors.css"]), ""]))
             stack.enter_context(patch.object(build_nas, "target_image"))
             commands = stack.enter_context(patch.object(build_nas, "run", side_effect=simulate))
             save = stack.enter_context(patch.object(build_nas, "save_archive"))
@@ -56,6 +70,8 @@ class NasBundle(unittest.TestCase):
             save.assert_not_called()
             sync, *builds, check = commands.call_args_list
             root = CHAT.parent.parent
+            self.assertEqual(capture.call_args, call("git", "-C", root.parent, "status", "--porcelain", "--",
+                                                     "chat", "tools/shared.mjs", "packages/ui/colors.css"))
             self.assertEqual(sync, call("node", "tools/shared.mjs", "sync", "chat", cwd=root.parent))
             self.assertEqual(check, call("node", "tools/shared.mjs", "check", "chat", cwd=root.parent))
             self.assertEqual([command.args[command.args.index("--target") + 1] for command in builds],
@@ -66,7 +82,7 @@ class NasBundle(unittest.TestCase):
                 self.assertIn(CHAT / "Dockerfile", command.args)
                 self.assertIn(f"org.opencontainers.image.revision={source}", command.args)
 
-    def test_missing_overlay_in_new_manifest_fails_but_original_bundle_can_be_verified(self):
+    def test_missing_overlay_is_rejected_even_if_manifest_matches(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
             for name in nas.BUILD_FILES:
@@ -74,10 +90,47 @@ class NasBundle(unittest.TestCase):
             manifest = path / "SHA256SUMS"
             manifest.write_text("".join(f"{common.hash_file(path / n)}  {n}\n" for n in nas.BUILD_FILES))
             (path / nas.INTEROP).unlink()
-            with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+            with self.assertRaisesRegex(ValueError, "integrity check"):
                 build_nas.check(path)
             manifest.write_text("".join(f"{common.hash_file(path / n)}  {n}\n" for n in nas.BUILD_FILES if n != nas.INTEROP))
-            common.verify_manifest(path, nas.bundle_files(path))
+            with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+                build_nas.check(path)
+            with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+                nas.apply(path, path, path)
+
+    def test_configuration_bundles_require_complete_checksums_before_image_inspection(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(nas, "nas_image_id") as inspect:
+            root = Path(temp)
+            config = root / "config.json"
+            bundle = root / "config"
+            images = {name: "sha256:" + "a" * 64 for name in nas.SERVICES}
+            common.save_json(config, {"release": "candidate", "imageIds": images})
+            with patch.object(sys, "argv", ["assemble.py", "nas", str(bundle), str(config)]):
+                assemble.assemble()
+            inspect.return_value = images["chat"]
+            with patch.object(nas, "rollout") as rollout:
+                nas.apply(root, root, bundle)
+                rollout.assert_called_once()
+            inspect.reset_mock()
+            (bundle / "SHA256SUMS").unlink()
+            with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+                nas.apply(root, root, bundle)
+            inspect.assert_not_called()
+
+    def test_configuration_manifest_binds_the_client_tls_files(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(nas, "nas_image_id") as inspect:
+            root = Path(temp)
+            config, bundle, tls = root / "config.json", root / "bundle", root / "client"
+            tls.mkdir()
+            for name in nas.TLS_FILES:
+                (tls / name).write_text("fixture")
+            common.save_json(config, {"vmmUrl": "https://vm:8443"})
+            with patch.object(sys, "argv", ["assemble.py", "nas", str(bundle), str(config), "--tls", str(tls)]):
+                assemble.assemble()
+            (bundle / "tls/chat.pem").write_text("changed")
+            with self.assertRaisesRegex(ValueError, "integrity check failed for tls/chat.pem"):
+                nas.apply(root, root, bundle)
+            inspect.assert_not_called()
 
     def test_classic_and_containerd_stores_identify_the_same_image_config(self):
         config = "sha256:" + "a" * 64
@@ -113,7 +166,7 @@ class NasBundle(unittest.TestCase):
 
 
 class NasConfiguration(unittest.TestCase):
-    def test_migrate_merged_network_render_and_restore_without_copying_secrets(self):
+    def test_separate_network_render_and_restore_without_copying_secrets(self):
         with tempfile.TemporaryDirectory() as temp:
             project = Path(temp).resolve()
             candidate = project / "candidate"
@@ -127,7 +180,7 @@ class NasConfiguration(unittest.TestCase):
                 (CHAT / nas.COMPOSE[1]).read_text(), "next"))
             (candidate / nas.COMPOSE[2]).write_text(nas.sync_connector_template(
                 (CHAT / nas.COMPOSE[2]).read_text(), "https://vm:8443", "/private/client", "https://pool:8444"))
-            nas.prepare_interop(project, CHAT, candidate, {"networks": {"fairy-services": {}}})
+            nas.prepare_interop(project, CHAT, candidate, None)
             with patch.dict(os.environ, {"FAIRY_INTEROP_TOKEN": "wrong"}), patch.object(nas, "DOCKER", "docker"):
                 data = nas.render_config(project, candidate)
             with patch.object(nas, "output", return_value="bridge"):
@@ -168,6 +221,8 @@ class NasConfiguration(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unique FAIRY"):
                 nas.prepare_interop(project, CHAT, project, None)
             env.write_text("FAIRY_INTEROP_TOKEN=a\nFAIRY_CHAT_CONNECTOR_TOKEN=b\n")
+            with self.assertRaisesRegex(ValueError, "merged network"):
+                nas.prepare_interop(project, CHAT, project, {"networks": {"fairy-services": {}}})
             with self.assertRaisesRegex(ValueError, "requires a release"):
                 nas.prepare_interop(project, project, project, None)
 
@@ -352,6 +407,7 @@ class NasConfiguration(unittest.TestCase):
             for name in nas.COMPOSE[:2]:
                 (project / name).write_text("failed release")
                 (previous / name).write_text("saved release")
+            sign_snapshot(previous)
             for name in (".env", ".env.tunnel"):
                 (project / name).touch()
             stack.enter_context(patch.object(nas.sys, "argv", ["nas.py", "rollback", temp]))
@@ -783,6 +839,7 @@ class NasRollbackTarget(unittest.TestCase):
             saved.mkdir(parents=True)
             for name in nas.COMPOSE[:2]:
                 (saved / name).write_text(f"previous {name}")
+            sign_snapshot(saved)
             common.save_json(saved / "images.json", self.images("previous"))
             (state / "previous").write_text(str(saved) + "\n")
             stack.enter_context(patch.object(nas.sys, "argv", ["nas.py", "rollback", str(project)]))
@@ -842,6 +899,7 @@ class NasRollbackTarget(unittest.TestCase):
                     release.mkdir(parents=True)
                     for name in nas.COMPOSE[:2]:
                         (release / name).write_text(f"{saved} {name}")
+                    sign_snapshot(release)
                     common.save_json(release / "images.json", self.images(saved))
                     (state / "previous").write_text(str(release))
                 # The candidate is on disk while the previous release keeps running.
@@ -903,6 +961,7 @@ class NasRollbackTarget(unittest.TestCase):
         directory.mkdir(parents=True)
         for name in nas.COMPOSE[:2]:
             (directory / name).write_text(f"{release} {name}")
+        sign_snapshot(directory)
         if inventory:
             common.save_json(directory / "images.json", self.images(release))
         return directory
@@ -921,7 +980,7 @@ class NasRollbackTarget(unittest.TestCase):
             saved = nas.publish_previous(state, source, self.images("previous"))
             self.assertEqual((state / "previous").read_text().strip(), str(saved))
             self.assertEqual({Path(item.args[0]).name for item in files.call_args_list},
-                             {nas.COMPOSE[0], nas.COMPOSE[1], "images.json"})
+                             {nas.COMPOSE[0], nas.COMPOSE[1], "images.json", "SHA256SUMS"})
             self.assertEqual([Path(item.args[0]) for item in tree_directories.call_args_list], [saved])
             self.assertEqual({Path(item.args[0]) for item in directories.call_args_list},
                              {saved.parent, state})
@@ -984,13 +1043,28 @@ class NasRollbackTarget(unittest.TestCase):
             cutover.assert_not_called()
             self.assertEqual((project / nas.COMPOSE[0]).read_text(), "installed")
 
+    def test_standalone_snapshot_requires_manifest_and_rejects_merged_configuration(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp).resolve()
+            saved = self.release_tree(state)
+            (state / "previous").write_text(str(saved))
+            (saved / "SHA256SUMS").unlink()
+            with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+                nas.previous_release(state)
+            (saved / nas.COMPOSE[1]).write_text("networks: {fairy-services: {}}")
+            sign_snapshot(saved)
+            with self.assertRaisesRegex(ValueError, "Merged"):
+                nas.previous_release(state)
+            self.assertEqual((state / "previous").read_text(), str(saved))
+
     def test_rollback_refuses_a_symlinked_or_corrupt_image_inventory(self):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp).resolve() / "state"
             state.mkdir()
             saved = self.release_tree(state, inventory=False)
             (state / "previous").write_text(str(saved) + "\n")
-            self.assertEqual(nas.previous_release(state), (saved, None))
+            with self.assertRaisesRegex(ValueError, "Missing or unexpected images.json"):
+                nas.previous_release(state)
             (saved / "images.json").symlink_to(saved / nas.COMPOSE[0])
             with self.assertRaisesRegex(ValueError, "unexpected images.json"):
                 nas.previous_release(state)
@@ -1019,6 +1093,7 @@ class NasRollbackTarget(unittest.TestCase):
                 nas.main()
             cutover.assert_not_called()
             (saved / nas.COMPOSE[1]).write_text("saved")
+            sign_snapshot(saved)
             common.save_json(saved / "images.json", {"chat": "sha256:" + "a" * 64})
             with self.assertRaisesRegex(ValueError, "Invalid rollback image inventory"):
                 nas.main()

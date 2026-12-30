@@ -1,6 +1,6 @@
 # Fairy · LAN、VPN 与云端访问
 
-设置和 Code 共用一个连接偏好，沿用旧版保存的选择。自动模式为每个目标（NAS、Mac、PC）独立选择 LAN → VPN → 云端；一个目标不可达不影响其他目标。LAN 不依赖 VPN，两种私网模式仍需联网进行 Portal Access 认证。VPN 不保证底层链路无中继。
+设置和 Code 共用一个连接偏好，无法识别的已存偏好必须手动重选，选择前不会尝试任何路径。自动模式为每个目标（NAS、Mac、PC）独立选择 LAN → VPN → 云端；一个目标不可达不影响其他目标。LAN 不依赖 VPN，两种私网模式仍需联网进行 Portal Access 认证。VPN 不保证底层链路无中继。
 
 ## NAS 业务请求（可选，默认不启用）
 
@@ -35,7 +35,7 @@ npm run direct:local
 
 打开终端打印的一次性链接（两分钟内使用，不要转发），选择对应电脑。Windows 默认 `pc1`，macOS 默认 `mac1`。回环 Portal 在 `127.0.0.1:8780`，设备入口在 `127.0.0.1:8791`，与占用同一端口的开发预览不可同时运行。按 Ctrl+C 停止。首次兑换后，在同一个浏览器可以直接重新打开 `http://127.0.0.1:8780/#code`，最长 8 小时，重启服务需要新链接。
 
-这是 Code 专用本地验收入口，使用真实 Portal 构建、真实设备和临时签名密钥，不使用公网 Access、VPC、通知或其他后端。仅此入口允许双端 HTTP 回环；本机进程及同主机其他端口应受信（Cookie 不隔离端口）。不要做端口转发或发布到 LAN。常规 `dev:portal` 的模拟 Access 无签发权限。默认读取 `~/.dsh-cloudflare/bridge.key`，Bridge 固定回环；非默认配置使用 `FAIRY_BRIDGE_KEY_FILE` 与 `FAIRY_BRIDGE_PORT`。
+这是使用 LAN 路由的 Code 专用本地验收入口，使用真实 Portal 构建、真实设备和临时签名密钥，不使用公网 Access、VPC、通知或其他后端。仅此入口允许双端 HTTP 回环；本机进程及同主机其他端口应受信（Cookie 不隔离端口）。不要做端口转发或发布到 LAN。常规 `dev:portal` 的模拟 Access 无签发权限。默认读取 `~/.dsh-cloudflare/bridge.key`，Bridge 固定回环；非默认配置使用 `FAIRY_BRIDGE_KEY_FILE` 与 `FAIRY_BRIDGE_PORT`。
 
 自动验证（先停止上述本机预览，Chrome 已安装）：
 
@@ -66,7 +66,7 @@ node tests/direct-local.mjs
 
 ## 路由与授权边界
 
-- 仅初始挑战不可达才尝试下一条路径；明确的 HTTP 错误、票据签发或兑换失败、已打开页面的刷新失败都不会触发降级。浏览器可能把网络权限拒绝、CORS 和网络中断都报告为不可达。选择仅 LAN、仅 VPN 或仅云端时不尝试其他路径。旧版仅私网偏好不会放行云端。旧单入口的 `code:pc1` 和未设置 `FAIRY_DIRECT_ROUTE` 的设备仍能配对，但不能与同一设备的新格式混用。
+- 仅初始挑战不可达才尝试下一条路径；明确的 HTTP 错误、票据签发或兑换失败、已打开页面的刷新失败都不会触发降级。浏览器可能把网络权限拒绝、CORS 和网络中断都报告为不可达。选择仅 LAN、仅 VPN 或仅云端时不尝试其他路径。设备目标必须带 `:lan` 或 `:vpn` 后缀，监听端必须显式配置匹配的 `FAIRY_DIRECT_ROUTE`。
 - 浏览器向设备请求挑战值，Portal Worker 通过 Access 验证受众与身份后，为指定目标、入口、主体和挑战签发 30 秒单次票据。私网入口验证签名并消费挑战，签发 15 分钟 HttpOnly、Secure、SameSite=Strict、仅本主机的 Cookie。活跃 Portal 重新签发续期；没有续期时到期关闭 WebSocket。Access 撤权不保证立即断开已有本地会话，独立标签页需保留 Portal 以续期。
 - 设备状态、启动、会话列表、历史、页面、插件、文件与 WebSocket 共用所选路径。Bridge Key 仅由服务端注入。浏览器不能借此访问 `/bridge/*`、Port Forward 或委派控制接口。通知仍由 Cloudflare 独立轮询并推送，通知元数据仍会经过 Tunnel。
-- 下线时先移除相应 Worker 直连目录项，再关闭对应监听器；已有客户端可手动选云端。已保存的仅直连策略不会静默回退。
+- 下线时先移除相应 Worker 直连目录项，再关闭对应监听器；已有客户端可手动选云端。已保存的仅 LAN 或仅 VPN 策略不会静默回退。

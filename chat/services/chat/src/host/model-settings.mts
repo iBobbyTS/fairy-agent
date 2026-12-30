@@ -121,16 +121,11 @@ export function loadModelSettings(
     return { models, defaultModel: models.find(entry => entry.id === selection.defaultModel)?.id ?? models[0]?.id ?? '' };
   }
 
-  function legacyId(entries: readonly Pick<ModelEntry, 'id' | 'provider' | 'model'>[], id: unknown) {
-    return entries.find(entry => entry.id === id)?.id ??
-      entries.find(entry => entry.provider === initial.provider && entry.model === id)?.id;
-  }
-
   function organizer(chat: ModelCatalog, value = stored) {
     const models = chat.models.filter(({ efforts }) => efforts.some(({ id }) => id === ORGANIZER_EFFORT))
       .map(({ id, name, provider, model }) => ({ id, name, provider, model }));
     return {
-      organizerModel: legacyId(models, value.organizerModel) ?? models[0]?.id ?? null,
+      organizerModel: models.find(entry => entry.id === value.organizerModel)?.id ?? models[0]?.id ?? null,
       models,
     };
   }
@@ -162,11 +157,10 @@ export function loadModelSettings(
   }
 
   function chooseOrganizer(input: unknown, chat: ModelCatalog, next: Stored) {
-    const model = input === null ? null : legacyId(chat.models, input);
-    if (model !== null && !organizer(chat, next).models.some(({ id }) => id === model)) {
+    if (input !== null && (typeof input !== 'string' || !organizer(chat, next).models.some(({ id }) => id === input))) {
       throw new HttpError(400, 'Choose a Chat model that supports Low thinking.');
     }
-    next.organizerModel = model ?? null;
+    next.organizerModel = input;
   }
 
   return {
@@ -198,7 +192,7 @@ export function loadModelSettings(
         throw new HttpError(400, 'Choose model assignments or an organizer model.');
       }
       const entries = await catalog();
-      const next = { ...stored, organizerModel: legacyId(entries, stored.organizerModel) ?? stored.organizerModel };
+      const next = { ...stored };
       if (Object.hasOwn(input, 'assignments')) {
         const assignments = readAssignments(input.assignments);
         if (!assignments || (entries.length > 0 && !assignments.chat.models.length)) {

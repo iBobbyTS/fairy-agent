@@ -9,7 +9,7 @@ import {portalResponse} from './portal.ts';
 import {modelManagement} from './model-management.ts';
 import {deviceOrigins,portalOriginRejected} from './device-origins.ts';
 import {deviceActivity} from './device-activity.ts';
-import {createPortalUpstreams,isLegacyApiPath,isLocalPortalOrigin,isConnectorCallbackNavigation,portalApi} from './portal-upstreams.ts';
+import {createPortalUpstreams,isGatewayApiPath,isLocalPortalOrigin,isConnectorCallbackNavigation,portalApi} from './portal-upstreams.ts';
 import {forwardedSite,forwardFromReferer,forwardList,portScopePath,portScopeSource} from './port-forward.ts';
 export {Notifications} from './notifications.ts';
 
@@ -43,17 +43,11 @@ export default {
       if(request.method==='GET'&&url.pathname===portScopePath)return new Response(portScopeSource,{headers:{...HEADERS,'content-type':'application/javascript; charset=utf-8'}});
       if(url.pathname.startsWith('/port-forward/'))return forwardedSite(request,url,env,DEVICE_BY_ID,TARGET);
       if(!/^\/(?:api\/(?:chat|platform|shared|ambient|connectors)(?:\/|$)|__portal(?:\/|$))/.test(url.pathname)
-          && !isLegacyApiPath(url.pathname)){
+          && !isGatewayApiPath(url.pathname)){
         const response=forwardFromReferer(request,url,env,DEVICE_BY_ID);
         if(response)return response;
       }
       return json({ok:false,code:'not_found'},404);
-    }
-    if(url.pathname.startsWith('/devices/')||url.pathname.startsWith('/port-forward/')){
-      const destination=url.pathname.startsWith('/devices/')?origins.code:origins.forward;
-      return destination&&['GET','HEAD'].includes(request.method)&&!request.headers.has('upgrade')
-        ?Response.redirect(destination+url.pathname+url.search,308)
-        :json({ok:false,code:'not_found'},404);
     }
     if((url.pathname.startsWith('/api/')||url.pathname.startsWith('/__portal/'))
         &&portalOriginRejected(request,url)&&!isConnectorCallbackNavigation(request,url)){
@@ -88,7 +82,7 @@ export default {
     const businessResponse=await portalApi(request,url,upstreams);
     if(businessResponse)return businessResponse;
     if(request.method==='GET'&&url.pathname==='/api/port-forward'){
-      return json(origins.forward ? await forwardList(devices,env,TARGET,origins.forward) : {services:[],unavailable:false});
+      return json(origins.forward ? await forwardList(devices,env,TARGET,origins.forward) : {services:[],unavailable:false,unavailableDevices:[]});
     }
     if(url.pathname.startsWith('/api/notifications/')){
       if(!env.NOTIFICATIONS)return json({error:'not_configured'},503);
@@ -119,13 +113,12 @@ export default {
       }catch{return json({ok:false,code:'connector_offline'},503);}
     }
     const notFound=()=>json({ok:false,code:'not_found'},404);
-    if(isLegacyApiPath(url.pathname))return notFound();
-    // Don't probe any Tunnel before the client has selected a route (including Direct only).
+    if(isGatewayApiPath(url.pathname))return notFound();
+    // Don't probe any Tunnel before the client has selected a route (including private-only modes).
     const directory=url.pathname==='/' || url.pathname==='/sw.js' ? directDirectory(env,devices,url) : new Map<string,string>();
     const lanOrigin=directory.get('nas:lan'),vpnOrigin=directory.get('nas:vpn');
     const initial=async()=>devices.map(d=>({
       id:d.id,label:d.label,state:'connecting',ui:origins.code ? origins.code+d.ui : null,
-      directOrigin:directory.get('code:'+d.id),
       lanOrigin:directory.get('code:'+d.id+':lan'),
       vpnOrigin:directory.get('code:'+d.id+':vpn'),
     }));

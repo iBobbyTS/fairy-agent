@@ -19,4 +19,3 @@ __pycache__/
 /web-frontend/packages/ui/*.ts
 /web-frontend/packages/contracts/chat.ts
 /web-frontend/packages/contracts/document-merge.ts
-/memory/packages/ui/colors.css

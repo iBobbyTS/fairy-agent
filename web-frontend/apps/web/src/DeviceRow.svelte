@@ -6,11 +6,8 @@
   import {portalText} from './i18n/portal.ts';
 
   const notices = new Map<string, Translation>([
-    ['restart_required', portalText.restart_required],
     ['legacy_plugin', portalText.legacy_plugin],
     ['bridge_update', portalText.bridge_update],
-    ['update_failed', portalText.update_failed],
-    ['updating', portalText.updating],
   ]);
   let {device, open}: {device: Device; open: () => void} = $props();
   let online = $derived(['ready', 'app_stopped', 'host_starting'].includes(device.state));

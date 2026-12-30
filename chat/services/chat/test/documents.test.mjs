@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -14,8 +15,10 @@ test('a located read reaches the document service, and saves the image it return
   const server = http.createServer((req, res) => {
     const options = JSON.parse(Buffer.from(req.headers['x-document-options'], 'base64url').toString());
     asked.push(options);
-    req.resume();
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
     req.on('end', () => {
+      assert.equal(Buffer.concat(chunks).toString(), '%PDF-1.7');
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(options.action === 'media'
         ? { media: options.kind, transcript: 'speech', image: 'cG5n', nextSeconds: 34 }
@@ -29,8 +32,8 @@ test('a located read reaches the document service, and saves the image it return
   t.after(() => new Promise(resolve => server.close(resolve)));
   const saved = [];
   const documents = createDocuments(socket, { attachments: { async saveImage(image) { saved.push(image); return { id: 'image-ref' }; } } });
-  const source = { file: { id: 'revision', name: 'Report.pdf', bytes: 9, mediaType: 'application/pdf' },
-    read: async () => Buffer.from('%PDF-1.7') };
+  const source = { file: { id: 'revision', revisionId: 'revision', resourceId: 'resource', name: 'Report.pdf', bytes: 8, mediaType: 'application/pdf' },
+    stream: () => Readable.from([Buffer.from('%PDF-'), Buffer.from('1.7')]) };
   const signal = new AbortController().signal;
 
   // Viewing needs a model that can inspect images. The document service is not asked otherwise.
@@ -68,4 +71,11 @@ test('a located read reaches the document service, and saves the image it return
 
   const region = await documents.read(source, { page: 3, bbox: [1, 2, 3, 4] }, signal, true);
   assert.deepEqual(asked.at(-1), { action: 'region', page: 3, offset: 0, image: 1, sheet: '', range: '', bbox: [1, 2, 3, 4] });
+
+  const broken = { ...source, stream: () => Readable.from((async function* () {
+    yield Buffer.from('%PDF-');
+    throw new Error('Source stream failed.');
+  })()) };
+  await assert.rejects(documents.read(broken, {}, signal), /Source stream failed/);
+  await assert.rejects(documents.media(broken, 'video', {}, signal, true, false), { status: 422 });
 });

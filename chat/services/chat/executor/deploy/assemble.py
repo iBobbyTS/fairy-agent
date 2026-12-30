@@ -55,9 +55,6 @@ def assemble():
         entries += [(args.tls / name, f"tls/{name}") for name in SERVER_TLS]
         copy_files(args.target, entries)
         read_release(args.target)
-        checksum = args.target / "SHA256SUMS"
-        checksum.write_text("".join(f"{hash_file(args.target / path)}  {path}\n" for _, path in entries))
-        checksum.chmod(0o600)
     else:
         data = json.loads(args.config.read_text())
         if bool(data.get("vmmUrl")) != bool(args.tls):
@@ -67,6 +64,9 @@ def assemble():
         if args.tls:
             entries += [(args.tls / name, f"tls/{name}") for name in CLIENT_TLS]
         copy_files(args.target, entries)
+    checksum = args.target / "SHA256SUMS"
+    checksum.write_text("".join(f"{hash_file(args.target / path)}  {path}\n" for _, path in entries))
+    checksum.chmod(0o600)
     print(f"Prepared {args.mode} bundle in {args.target}")
 
 

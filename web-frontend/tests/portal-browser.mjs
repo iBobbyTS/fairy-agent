@@ -1,4 +1,5 @@
-import {modelPanelContract, organizerPanelContract} from './fixtures/settings-panels.mjs';
+import {modelCatalog, modelPanelContract, organizerPanelContract, searchProviders} from './fixtures/settings-panels.mjs';
+import {documentHistory} from './fixtures/document-history.mjs';
 import {checkAmbientSettings} from './ambient-settings-browser.mjs';
 import assert from 'node:assert/strict';
 import {timeText} from '../packages/ui/time-format.ts';
@@ -71,27 +72,18 @@ try {
     models: [{id: 'flash', name: 'DeepSeek Flash'}, {id: 'pro', name: 'DeepSeek Pro'}],
   };
   const modelSettings = {
-    catalog: [
-      {id: 'flash', model: 'flash', name: 'DeepSeek Flash', provider: 'go'},
-      {id: 'pro', model: 'pro', name: 'DeepSeek Pro', provider: 'go'},
-      {id: 'other:vision', model: 'vision', name: 'Example Vision', provider: 'other'},
-    ],
+    catalog: modelCatalog,
     providers: [
-      {id: 'go', name: 'OpenCode Go'},
+      {id: 'opencode-go', name: 'OpenCode Go'},
       {id: 'other', name: 'Example AI'},
     ],
+    assignmentRevision: 'initial',
     assignments: {
       chat: {models: ['flash', 'pro'], defaultModel: 'flash'},
       ambient: {models: ['old-vision'], defaultModel: 'old-vision'},
       memory: {models: ['flash'], defaultModel: 'flash'},
     },
-    searchProviders: {
-      order: ['go', 'other'],
-      items: [
-        {id: 'go', name: 'OpenCode Go', available: true, unavailableUntil: null},
-        {id: 'other', name: 'Example AI', available: true, unavailableUntil: null},
-      ],
-    },
+    searchProviders: structuredClone(searchProviders),
     applied: true,
   };
   const settingsChanges = [];
@@ -106,10 +98,15 @@ try {
       if (request.method === 'PATCH') {
         let body = '';
         for await (const chunk of request) body += chunk;
-        const {assignments, searchProviders, ...rest} = JSON.parse(body);
-        settingsChanges.push({assignments, searchProviders, ...rest});
-        Object.assign(modelSettings, rest);
-        if (assignments) modelSettings.assignments = assignments;
+        const change = JSON.parse(body);
+        const {assignments, assignmentRevision, searchProviders, retryPublish} = change;
+        if (assignments && assignmentRevision !== modelSettings.assignmentRevision) {
+          response.writeHead(409).end();
+          return;
+        }
+        settingsChanges.push(change);
+        if (retryPublish === true) modelSettings.applied = true;
+        if (assignments) Object.assign(modelSettings, {assignments, assignmentRevision: crypto.randomUUID()});
         if (searchProviders) modelSettings.searchProviders = {...modelSettings.searchProviders, ...searchProviders};
       }
     } else {
@@ -204,8 +201,14 @@ try {
   }
   const documentSaves = [];
   let documentSaveArrived;
-  const firstRevision = {revisionId: 'rev-1', title: 'Weekly plan', createdAt: '2026-12-04T10:00:00Z'};
-  let artifactRevisions = [firstRevision];
+  const histories = new Map();
+  function resetDocument(doc, editor) {
+    const history = documentHistory(doc, editor);
+    histories.set(doc.id, history);
+    artifactDocuments[doc.id] = history.read();
+  }
+  for (const doc of Object.values(artifactDocuments)) resetDocument(doc);
+  const firstRevision = artifactDocuments['doc-1'];
   // A file of a service that keeps versions is named by the version that is current and by its resource. Its versions
   // are listed newest first in one array that each of them shares.
   const previewKindOf = file => {
@@ -217,7 +220,9 @@ try {
   const artifactFile = (id, file) => ({
     id, kind: 'file', title: file.title, filename: file.uploadedAs ?? file.title, previewKind: previewKindOf(file),
     revisionId: id, mediaType: file.mediaType,
-    ...(file.versions ? {resourceId: 'resource-' + (file.resource ?? id)} : {}),
+    resourceId: 'resource-' + (file.resource ?? id),
+    // Multi-project sources are read-only even when the content is plain text.
+    ...(!file.versions ? {projectIds: ['project-a', 'project-b']} : {}),
     ...(file.project ? {projectId: file.project, projectIds: [file.project]} : {}),
     bytes: file.base64 ? Buffer.byteLength(file.base64, 'base64') : Buffer.byteLength(file.text),
     downloadUrl: '/api/chat/resource-revisions/' + id + '/content',
@@ -325,9 +330,9 @@ try {
       const saved = artifactFile(id, artifactFiles[id]);
       response.writeHead(201, {'content-type': 'application/json'}).end(JSON.stringify({
         id: saved.id, name: saved.title, bytes: saved.bytes, mediaType: saved.mediaType,
-        resourceId: versions ? saved.resourceId : 'resource-' + id, revisionId: saved.revisionId}));
+        resourceId: saved.resourceId, revisionId: saved.revisionId}));
     } else if (request.url.startsWith('/api/chat/artifacts')) {
-      const path = new URL(request.url, 'http://localhost').pathname;
+      const {pathname: path, searchParams} = new URL(request.url, 'http://localhost');
       if (path === '/api/chat/artifacts') {
         if (request.method === 'POST') {
           // A document exists once its first save has created it.
@@ -336,21 +341,23 @@ try {
           const change = JSON.parse(body);
           documentSaves.push(change);
           documentSaveArrived?.();
-          response.writeHead(201, {'content-type': 'application/json'}).end(JSON.stringify({
-            id: 'doc-3', kind: 'document', title: change.title, markdown: change.markdown, revisionId: 'rev-9'}));
+          const createdAt = new Date().toISOString();
+          resetDocument({id: 'doc-3', kind: 'document', title: change.title, markdown: change.markdown,
+            revisionId: 'rev-9', createdAt, updatedAt: createdAt}, change.saveKind === 'auto' ? change.editSessionId : undefined);
+          response.writeHead(201, {'content-type': 'application/json'}).end(JSON.stringify(artifactDocuments['doc-3']));
           return;
         }
         artifactQueries.push(new URL(request.url, 'http://localhost').searchParams.get('q'));
         response.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify({
           items: [
-            {kind: 'document', id: 'doc-1', revisionId: 'rev-1', title: artifactDocuments['doc-1'].title, updatedAt: '2026-12-04T10:00:00Z',
+            {...artifactDocuments['doc-1'],
               source: {assistantId: 'assistant-1', assistantName: 'Planner', threadId: 'thread-1'}},
-            {kind: 'document', id: 'doc-2', revisionId: 'rev-2', title: artifactDocuments['doc-2'].title, updatedAt: '2026-12-04T10:00:00Z'},
+            artifactDocuments['doc-2'],
             ...Object.entries(artifactFiles).filter(current).map(([id, file]) => ({
               ...artifactFile(id, file), updatedAt: '2026-12-04T10:00:00Z',
             })),
           ],
-          nextOffset: null,
+          nextOffset: null, search_type: new URL(request.url, 'http://localhost').searchParams.get('search_type') ?? 'exact_text',
         }));
         return;
       }
@@ -363,7 +370,10 @@ try {
         return;
       }
       if (request.method === 'GET' && id.endsWith('/revisions')) {
-        response.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify({items: artifactRevisions.toReversed()}));
+        const history = histories.get(id.slice(0, -'/revisions'.length));
+        const items = history?.revisions(searchParams.get('versionId'));
+        if (!items?.length) return response.writeHead(404).end();
+        response.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify({items}));
         return;
       }
       if (request.method === 'PATCH') {
@@ -377,13 +387,16 @@ try {
           response.writeHead(422, {'content-type': 'application/json'}).end('{}');
           return;
         }
-        Object.assign(artifactDocuments[id], change, {revisionId: 'rev-' + (documentSaves.length + 2)});
-        if (id === 'doc-1') artifactRevisions.push({revisionId: artifactDocuments[id].revisionId, title: change.title, createdAt: '2026-12-10T02:00:00Z'});
-        const reply = () => response.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(artifactDocuments[id]));
+        const history = histories.get(id);
+        if (!history) return response.writeHead(404).end();
+        const at = new Date(Date.parse('2026-12-10T02:00:00Z') + documentSaves.length * 1000);
+        const saved = history.save(change, 'rev-' + (documentSaves.length + 2), at.toISOString());
+        artifactDocuments[id] = saved;
+        const reply = () => response.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(saved));
         if (change.markdown.includes('slow save')) setTimeout(reply, 800); else reply();
         return;
       }
-      const fixture = artifactDocuments[id] ?? (artifactFiles[id] && artifactFile(id, artifactFiles[id]));
+      const fixture = histories.get(id)?.read(searchParams.get('revisionId')) ?? (artifactFiles[id] && artifactFile(id, artifactFiles[id]));
       if (fixture) {
         response.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(fixture));
         return;
@@ -448,7 +461,7 @@ try {
       if (url.searchParams.has('meta')) {
         resourceRequests.push(request.method + ' ' + url.pathname + url.search);
         response.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify({
-          id, revisionId: id, resourceId: 'resource-' + id, name: file.title, filename: file.title}));
+          ...artifactFile(id, file), name: file.title}));
         return;
       }
       const body = file.base64 ? Buffer.from(file.base64, 'base64') : Buffer.from(file.text);
@@ -894,14 +907,20 @@ try {
     assert.equal(documentSaves[3].saveKind, 'explicit');
     assert.equal(new Set(documentSaves.map(save => save.editSessionId)).size, 1);
     assert.equal(new Set(documentSaves.map(save => save.operationId)).size, 4);
-    // A control that is clicked right after editing starts a save with its own click and still works: the version
-    // history opens on that click and lists every version, and so does the form that asks for an edit.
+    // The click starts a save and opens history. The next edit starts a new version.
     let written = documentSaves.length;
     await documentBody.getByText('Second note').click();
     await source.fill('Fourth note');
     await desktopPanel.getByRole('button', {name: 'Version history'}).click();
     await versions.getByRole('button', {name: /Current version/}).waitFor();
-    assert.equal(await versions.locator('.version').count(), written + 2);
+    // Creation, four saves in one edit session (closed by Save), then a new session.
+    assert.equal(await versions.locator('.version').count(), 3);
+    const expandSaves = versions.getByRole('button', {name: '4 saves'});
+    await expandSaves.click();
+    await versions.locator('.points .version').last().waitFor();
+    assert.equal(await versions.locator('.points .version').count(), 3);
+    assert.equal(await versions.locator('.version').count(), 6);
+    await expandSaves.click();
     assert.notEqual(documentSaves.at(-1).editSessionId, documentSaves[3].editSessionId);
     await desktopPanel.getByRole('button', {name: 'Version history'}).click();
     await documentBody.getByText('Fourth note').click();
@@ -1176,10 +1195,12 @@ try {
     assert.equal(await shownTools().getByText('Document tools').count(), 0);
     assert.equal(await desktopPanel.getByRole('button', {name: 'Tools', exact: true}).count(), 0);
     // The time of the last save stands above Rename, which stands above Download, with the shared format and title.
-    assert.equal(await shownTools().locator('.tools-saved').innerText(), 'Last saved: ' + when(Date.parse('2026-12-04T10:00:00Z')));
+    const lastSaved = artifactDocuments['doc-1'].updatedAt;
+    assert.notEqual(lastSaved, firstRevision.updatedAt);
+    assert.equal(await shownTools().locator('.tools-saved').innerText(), 'Last saved: ' + when(Date.parse(lastSaved)));
     const savedTimeElement = shownTools().locator('.tools-saved time');
-    assert.equal(await savedTimeElement.getAttribute('datetime'), '2026-12-04T10:00:00.000Z');
-    assert.equal(await savedTimeElement.getAttribute('title'), await panelDesktop.evaluate(value => new Date(value).toLocaleString('en'), '2026-12-04T10:00:00Z'));
+    assert.equal(await savedTimeElement.getAttribute('datetime'), lastSaved);
+    assert.equal(await savedTimeElement.getAttribute('title'), await panelDesktop.evaluate(value => new Date(value).toLocaleString('en'), lastSaved));
     await shownTools().getByRole('button', {name: 'Used in 2 chats'}).waitFor();
     assert.deepEqual(await shownTools().locator('.tool-row').allInnerTexts(),
       ['Rename', 'Download', 'Copy internal link', 'Version history', 'Used in 2 chats']);
@@ -1213,13 +1234,24 @@ try {
     await shownTools().getByRole('button', {name: 'Version history'}).click();
     await desktopPanel.locator('.versions').getByRole('button', {name: /Current version/}).click();
     assert.equal(await shownTools().getByRole('button', {name: 'Version history'}).getAttribute('aria-expanded'), 'true');
-    assert.equal(await desktopPanel.locator('.versions .version').count(), artifactRevisions.length);
+    const groups = histories.get('doc-1').revisions();
+    assert.equal(await desktopPanel.locator('.versions .version').count(), groups.length);
+    assert.equal(await desktopPanel.locator('.versions .saves').count(), groups.filter(group => group.saveCount > 1).length);
     // Every version is listed under its name with the extension.
     for (const name of await desktopPanel.locator('.versions .version').allInnerTexts()) assert.match(name, /^.+\.md\n/);
     // Under the version history the tools count the chats that carry the document and unfold them, the one that carried
     // it last first. A chat opens at the message that carries the document last in it.
     const uses = () => desktopPanel.locator('aside.artifact-tools .uses');
     const usesToggle = () => shownTools().getByRole('button', {name: 'Used in 2 chats'});
+    const usePath = '**/api/chat/artifacts/doc-1/uses';
+    for (const [status, message] of [[404, 'This item is unavailable.'], [503, 'Could not load the chats that used it.']]) {
+      await panelDesktop.route(usePath, route => route.fulfill({status}), {times: 1});
+      await usesToggle().click();
+      const alert = shownTools().getByRole('alert');
+      await alert.filter({hasText: message}).waitFor();
+      await alert.getByRole('button', {name: 'Try again'}).click();
+      await usesToggle().click();
+    }
     await usesToggle().click();
     await uses().getByRole('button').nth(1).waitFor();
     assert.equal(await usesToggle().getAttribute('aria-expanded'), 'true');
@@ -1250,7 +1282,8 @@ try {
     assert.equal(await shownTools().getByRole('button', {name: 'Version history'}).count(), 0);
     await pane.locator('.file-text').waitFor();
     assert.equal(await pane.locator('.artifact-content input, .artifact-content button, .file-head').count(), 0);
-    assert.deepEqual(await shownTools().locator('.tool-row').allInnerTexts(), ['Rename', 'Download', 'Copy internal link']);
+    await shownTools().getByText('Not used in any chat').waitFor();
+    assert.deepEqual(await shownTools().locator('.tool-row').allInnerTexts(), ['Rename', 'Download', 'Copy internal link', 'Not used in any chat']);
     assert.equal(await shownTools().locator('.tool-note').innerText(), 'Size: 20 byte');
     const fileLink = origin + '/#artifacts/file/file-txt';
     const downloadHref = await shownTools().getByRole('link', {name: 'Download'}).getAttribute('href');
@@ -1285,18 +1318,8 @@ try {
     const [fileDownload] = await Promise.all([panelDesktop.waitForEvent('download'), shownTools().getByRole('link', {name: 'Download'}).click()]);
     assert.equal(fileDownload.suggestedFilename(), 'renamed-notes.txt');
     await desktopPanel.getByRole('button', {name: 'Close renamed-notes.txt'}).click();
-    // The service names the resource a file is renamed as by the ID of the file. The list of the library, which names
-    // only the files a conversation carries, has no part in it. A file that the list names without its resource, as a
-    // service that keeps no versions of files does, has it read once when it is opened, and once more for a rename.
-    const read = 'GET /api/chat/resource-revisions/';
-    assert.deepEqual(resourceRequests, [
-      read + 'file-txt/content?meta', read + 'file-png/content?meta', read + 'file-pdf/content?meta', read + 'file-bin/content?meta',
-      read + 'file-docx/content?meta', read + 'file-xlsx/content?meta', read + 'file-pptx/content?meta', read + 'file-wav/content?meta',
-      read + 'file-webm/content?meta',
-      read + 'file-txt/content?meta',
-      read + 'file-txt/content?meta', 'PATCH /api/chat/resources/resource-file-txt',
-      read + 'file-txt/content?meta', 'PATCH /api/chat/resources/resource-file-txt',
-    ]);
+    // List entries already identify the resource. Neither opening nor renaming requires a metadata probe.
+    assert.deepEqual(resourceRequests, ['PATCH /api/chat/resources/resource-file-txt', 'PATCH /api/chat/resources/resource-file-txt']);
     // A second file is renamed the same way. Its link is what it was before, and opens the file under its new name.
     await shelf.getByRole('button', {name: /^memo\.log/}).dblclick();
     await pane.locator('.file-text').waitFor();
@@ -1308,8 +1331,7 @@ try {
     await fileName.press('Enter');
     await fileName.waitFor({state: 'detached'});
     assert.deepEqual(fileRenames.at(-1), ['memo.log', 'minute.log']);
-    assert.deepEqual(resourceRequests.slice(-2), ['GET /api/chat/resource-revisions/' + linkableFile + '/content?meta',
-      'PATCH /api/chat/resources/resource-' + linkableFile]);
+    assert.equal(resourceRequests.at(-1), 'PATCH /api/chat/resources/resource-' + linkableFile);
     await desktopPanel.getByRole('tab', {name: 'minute.log'}).waitFor();
     assert.equal(await copyLink(), memoLink);
     await desktopPanel.getByRole('button', {name: 'Close minute.log'}).click();
@@ -1365,8 +1387,7 @@ try {
     assert.equal(await panelDesktop.evaluate(() => navigator.clipboard.readText()), origin + '/#artifacts/document/' + roadmap);
     await desktopPanel.getByRole('button', {name: 'Close Roadmap'}).click();
     // The flows that follow list this document under its first title.
-    Object.assign(artifactDocuments['doc-1'], firstRevision, {id: 'doc-1', kind: 'document', markdown: '# Weekly plan\n'});
-    artifactRevisions = [firstRevision];
+    resetDocument(firstRevision);
   } finally {
     await panelDesktop.close();
   }
@@ -1378,39 +1399,39 @@ try {
     await historyPage.clock.install();
     const {id} = linkedDocument;
     const versionId = crypto.randomUUID();
-    const points = ['First', 'Pinned', 'Latest'].map((label, i) => ({...linkedDocument, versionId,
-      revisionId: crypto.randomUUID(), markdown: label + ' body', title: label, createdBy: 'user',
-      createdAt: '2026-12-04T10:0' + i + ':00Z', saveCount: 1}));
-    const [start, pinned, end] = points;
-    let current = end;
-    const groups = [{...end, startedAt: start.createdAt, saveCount: points.length}];
+    const editor = crypto.randomUUID();
+    const history = documentHistory({...linkedDocument, revisionId: versionId, title: 'First', markdown: 'First body'}, editor);
+    const append = (title, updatedAt) => history.save({title, markdown: title + ' body', editSessionId: editor, saveKind: 'auto'},
+      crypto.randomUUID(), updatedAt);
+    const pinned = append('Pinned', '2026-12-04T10:01:00Z');
+    const end = append('Latest', '2026-12-04T10:02:00Z');
     const restores = [];
     const requests = [];
     const path = '/api/chat/artifacts/' + id;
     await historyPage.route(url => url.pathname === path, route => {
       if (route.request().method() === 'PATCH') {
         const change = route.request().postDataJSON();
-        current = {...current, revisionId: crypto.randomUUID(), markdown: change.markdown, changed: true};
-        groups.unshift(current);
-        return route.fulfill({json: current});
+        const saved = history.save(change, crypto.randomUUID(), '2026-12-04T10:04:00Z');
+        return route.fulfill({json: {...saved, changed: true}});
       }
       const revision = new URL(route.request().url()).searchParams.get('revisionId');
-      const value = revision ? [...points, ...groups].find(point => point.revisionId === revision) : current;
+      const value = history.read(revision);
       return value ? route.fulfill({json: value}) : route.fulfill({status: 404});
     });
     await historyPage.route(url => url.pathname === path + '/revisions', route => {
       const group = new URL(route.request().url()).searchParams.get('versionId');
       requests.push(group);
-      return route.fulfill({json: {items: group === versionId ? points.toReversed() : groups}});
+      return route.fulfill({json: {items: history.revisions(group)}});
     });
     await historyPage.route(url => url.pathname === path + '/restore', route => {
       restores.push(route.request().postDataJSON());
       if (restores.length === 1) {
-        current = {...pinned, versionId: crypto.randomUUID(), revisionId: crypto.randomUUID(), restoredFrom: pinned.revisionId};
-        groups.unshift(current);
+        const saved = history.read(restores[0].revisionId);
+        history.save({title: saved.title, markdown: saved.markdown, saveKind: 'restore'},
+          crypto.randomUUID(), '2026-12-04T10:03:00Z', saved.revisionId);
         return route.fulfill({status: 503, json: {}});
       }
-      return route.fulfill({json: {...current, replayed: true, changed: true}});
+      return route.fulfill({json: {...history.read(), replayed: true, changed: true}});
     });
     await historyPage.goto(origin + '/#artifacts');
     await historyPage.getByRole('button', {name: 'New Markdown document'}).waitFor();
@@ -1461,7 +1482,8 @@ try {
     await source.fill('After restoring');
     await historyPage.clock.fastForward(3_100);
     await panel.locator('.status').getByText('All changes saved', {exact: false}).waitFor();
-    assert.equal(current.markdown, 'After restoring');
+    assert.equal(history.read().markdown, 'After restoring');
+    assert.deepEqual(history.revisions().map(group => group.saveCount), [1, 1, 3]);
     assert.equal(await source.isEditable(), true);
     assert.equal(await restore.count(), 0);
   } finally {
@@ -1818,7 +1840,6 @@ try {
     // What is written in a preview tab is saved when the next single click takes its place.
     const backlogBefore = structuredClone(artifactDocuments['doc-2']);
     const previewSavesBefore = documentSaves.length;
-    const previewRevisionsBefore = artifactRevisions.length;
     await previewPanel.getByRole('button', {name: 'Close Backlog'}).click();
     await previewPanel.locator('.artifact-empty').waitFor();
     await previewRow(/Backlog/).click();
@@ -1844,10 +1865,8 @@ try {
     assert.deepEqual(await previewTabs(), ['Backlog.md']);
     await previewPanel.getByText('refused on leaving').waitFor();
     // The library is put back as it was for the tests that follow.
-    artifactRevisions.length = previewRevisionsBefore;
     documentSaves.length = previewSavesBefore;
-    for (const key of Object.keys(artifactDocuments['doc-2'])) delete artifactDocuments['doc-2'][key];
-    Object.assign(artifactDocuments['doc-2'], backlogBefore);
+    resetDocument(backlogBefore);
   } finally {
     await previewPage.close();
   }
@@ -2701,17 +2720,18 @@ try {
     const preview = await browser.newPage({viewport: {width, height}, locale: 'en-US'});
     try {
       const email = 'work@example.test';
-      const account = {id: 'work', label: 'Work', email, pollIntervalMinutes: 5, calendarPollIntervalMinutes: 1, allowAutoReply: false, status: 'connected',
-        chatPermissions: {}, permissions: {mailRead: true, mailDraft: true, mailSend: false, calendarRead: true, calendarWrite: false},
+      const account = {id: 'work', label: 'Work', email, pollIntervalMinutes: 5, calendarPollIntervalMinutes: 1, provider: 'outlook', status: 'connected',
+        chatPermissions: {mailRead: false, mailDraft: false, mailSend: false, calendarRead: false, calendarWrite: false},
+        permissions: {mailRead: true, mailDraft: true, mailSend: false, calendarRead: true, calendarWrite: false},
         sources: [{kind: 'mail', lastSyncAt: '2026-12-04T10:14:00Z'}, {kind: 'calendar', lastSyncAt: '2026-12-04T10:16:00Z'}]};
       const personal = {...account, id: 'personal', label: 'Personal', email: 'personal@example.test', status: 'reauthorize'};
       const patches = [];
       const authorize = 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize?state=fixture';
       const gmail = {id: 'gmail-fixture', provider: 'gmail', identityKey: 'google-person', email: 'personal@gmail.example.test', label: 'Gmail fixture',
-        status: 'connected', pollIntervalMinutes: 5, chatPermissions: {}, permissions: {mailRead: true, mailDraft: false, mailSend: false},
+        status: 'connected', pollIntervalMinutes: 5, chatPermissions: {mailRead: false, mailDraft: false, mailSend: false}, permissions: {mailRead: true, mailDraft: false, mailSend: false},
         sources: [{kind: 'mail', lastSyncAt: '2026-12-04T10:14:00Z'}]};
       const googleChat = {id: 'google-chat-fixture', provider: 'google-chat', identityKey: gmail.identityKey, email: gmail.email, label: 'Chat fixture',
-        status: 'connected', pollIntervalMinutes: 5, chatPermissions: {}, permissions: {chatRead: true},
+        status: 'connected', pollIntervalMinutes: 5, chatPermissions: {chatRead: false}, permissions: {chatRead: true},
         sources: [{kind: 'chat', lastSyncAt: '2026-12-04T10:16:00Z'}]};
       const gmailOnly = {...gmail, id: 'gmail-only', identityKey: 'gmail-only', email: 'other@gmail.example.test'};
       let accounts = [account, personal, gmail, googleChat, gmailOnly];
@@ -2934,7 +2954,7 @@ try {
       await catalog.getByRole('link', {name: 'Microsoft'}).click();
       await bind.click();
       await preview.waitForURL(authorize, {timeout: 8000});
-      await preview.goto(origin + '/?connector=error#settings/connectors');
+      await preview.goto(origin + '/?connector=error#connectors/microsoft');
       await preview.getByRole('alert').getByText('Could not connect the account.').waitFor();
       assert.equal(new URL(preview.url()).hash, '#connectors/microsoft');
       assert.equal(new URL(preview.url()).search, '');
@@ -3043,6 +3063,7 @@ try {
     await page.getByRole('button', {name: 'Ambient default', exact: true}).click();
     await page.getByRole('option', {name: /Example Vision/}).click();
     assert.equal(await page.getByRole('checkbox', {name: 'Use DeepSeek Flash in Memory'}).isChecked(), true);
+    assert.ok(await page.getByRole('checkbox', {name: 'Use Example Vision in Memory'}).isDisabled());
     await page.getByRole('checkbox', {name: 'Use DeepSeek Pro in Memory'}).check();
     await page.getByRole('button', {name: 'Memory default', exact: true}).click();
     await page.getByRole('option', {name: /DeepSeek Pro/}).click();
@@ -3057,13 +3078,13 @@ try {
     modelSettings.applied = false;
     await page.reload();
     await chatFlash.waitFor();
-    const notApplied = page.getByRole('alert').getByText('The saved model access is not in effect for Chat and Ambient yet.');
+    const notApplied = page.getByRole('alert').filter({hasText: 'The saved model access is not in effect yet. The service keeps trying to publish it.'});
     await notApplied.waitFor();
-    modelSettings.applied = true;
     const published = page.waitForResponse(response =>
       response.url().endsWith('/api/platform/models') && response.request().method() === 'PATCH');
     await notApplied.getByRole('button', {name: 'Retry', exact: true}).click();
     assert.equal((await published).status(), 200);
+    assert.deepEqual(settingsChanges.at(-1), {retryPublish: true});
     await notApplied.waitFor({state: 'hidden'});
     assert.equal(await page.getByRole('button', {name: 'Save model access', exact: true}).isDisabled(), true);
     await page.reload();
@@ -3080,13 +3101,7 @@ try {
       ambient: {models: ['flash', 'other:vision'], defaultModel: 'other:vision'},
       memory: {models: ['flash', 'pro'], defaultModel: 'pro'},
     });
-    assert.deepEqual(modelSettings.searchProviders, {
-      order: ['go', 'other'],
-      items: [
-        {id: 'go', name: 'OpenCode Go', available: true, unavailableUntil: null},
-        {id: 'other', name: 'Example AI', available: true, unavailableUntil: null},
-      ],
-    });
+    assert.deepEqual(modelSettings.searchProviders, searchProviders);
   } else {
     await page.getByText('Model panel fixture', {exact: true}).waitFor();
     assert.deepEqual(modelRequests, [['GET', '/panel.js'], ['GET', '/v1/settings']]);
@@ -3095,19 +3110,12 @@ try {
       ambient: {models: ['old-vision'], defaultModel: 'old-vision'},
       memory: {models: ['flash'], defaultModel: 'flash'},
     };
-    const searchProviders = {
-      order: ['go', 'other'],
-      items: [
-        {id: 'go', name: 'OpenCode Go', available: true, unavailableUntil: null},
-        {id: 'other', name: 'Example AI', available: true, unavailableUntil: null},
-      ],
-    };
     assert.deepEqual(modelSettings.assignments, assignments);
     assert.deepEqual(modelSettings.searchProviders, searchProviders);
     await page.getByRole('button', {name: 'Save fixture model access'}).click();
     await page.getByText('Model access fixture saved', {exact: true}).waitFor();
     assert.deepEqual(modelRequests.at(-1), ['PATCH', '/v1/settings']);
-    assert.deepEqual(settingsChanges.at(-1), {assignments, searchProviders: {order: searchProviders.order}});
+    assert.deepEqual(settingsChanges.at(-1), {assignments, assignmentRevision: 'initial', searchProviders: {order: searchProviders.order}});
     assert.deepEqual(modelSettings.assignments, assignments);
     assert.deepEqual(modelSettings.searchProviders, searchProviders);
   }
@@ -3262,8 +3270,8 @@ try {
   await page.route('**/__portal/chat.js', route => route.fulfill({status: 404}));
   await page.reload();
   await page.locator('[data-mount-status] [role="status"]').filter({hasText: /refresh/i}).waitFor();
-  // A document is asked for by its ID and a file by the resource of it. A file the list names without one is not asked for.
-  for (const asked of ['document doc-1', 'document doc-2', 'file ' + markdownFile, 'file file-wide']) assert.ok(useRequests.includes(asked), asked);
+  // A document is asked for by its ID and a file by the resource of it. Read-only multi-project files also have a resource.
+  for (const asked of ['document doc-1', 'document doc-2', 'file ' + markdownFile, 'file file-wide', 'file file-txt']) assert.ok(useRequests.includes(asked), asked);
   assert.equal(useRequests.includes('file txt'), false);
   assert.deepEqual(errors, []);
   console.log('PASS: local Wrangler Access simulation, mounted deep links, streaming, origin isolation, API precedence, and missing asset state');

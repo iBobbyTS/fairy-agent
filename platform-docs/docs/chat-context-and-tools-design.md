@@ -1,6 +1,6 @@
 # Chat 上下文、Project 资料与工具设计
 
-> 2026-12-10 更新：Chat 模型侧的文件读取、检索与文档编辑已统一为共享产物库的 `artifact_read`、`artifact_search`、`artifact_edit`。本文里按工作区路径读文件、`search_project`、`http_request` 的设计没有落地或已移除，仓库研究改走 `run_container`。现行工具见 [Chat README](../../chat/services/chat/README.md) 的 Chat context and documents。
+> 2026-12-10 更新：Chat 模型侧的文件读取、检索与文档编辑已统一为共享产物库的 `artifact_read`、`artifact_search`、`artifact_edit`。本文里按工作区路径读文件、`http_request` 的设计没有落地或已移除，仓库研究改走 `run_container`。现行工具见 [Chat README](../../chat/services/chat/README.md) 的 Chat context and documents。
 
 ## 引用会话与按需搜索
 
@@ -27,9 +27,9 @@ Claude 已把历史搜索作为用户可见的工具调用。Open WebUI 同时�
 
 ## Project 搜索与文件管理
 
-Project Sources 的文件归 Project 所有，上传、预览、下载、移除的 HTTP 路由都携带 Project ID。首版给 Project Chat 的工具按当前归属提供文件清单与读取能力。会话移出项目后，后续请求无法继续读取旧项目的文件。此前已用于回答的正文属于会话历史。遇到曾引用但已撤回的资料应显示来源不可用。
+项目归属决定默认检索范围，不是文件权限边界。`run_python` 按共享库中文件版本的可用性授权；会话移出项目后仍可读取可用版本。此前已用于回答的正文属于会话历史，撤回或失效的资源应显示来源不可用。
 
-下一步设计 `search_project({query, kind, file_ids?, limit})`，`kind` 为 `chat` 或 `file`。返回带文件版本和原文位置的结果。查询默认覆盖当前 Project 的已授权来源。文件按文档结构分块，建立可过滤的标题、全文和向量索引，上传时后台异步处理，前端可查看处理状态和错误。替换文件生成新版本，删除立即取消索引可见性，下载和读取在服务端再次校验。Agent 先按文件名和关键词找文件，然后按页、段落、工作表范围或幻灯片读取小片段。把生成的交付物加入 Sources、以新版本替换、删除共享来源，应通过可审阅的用户动作。 [ChatGPT Projects](https://help.openai.com/en/articles/10169521-projects-in-chatgpt) · [Claude Project RAG](https://support.claude.com/en/articles/11473015-retrieval-augmented-generation-rag-for-projects)
+文件检索统一用 `artifact_search`，按版本和原文位置核实结果。文件按文档结构分块，建立可过滤的标题、全文和向量索引，上传时后台异步处理，前端可查看处理状态和错误。替换文件生成新版本，删除立即取消索引可见性，下载和读取在服务端再次校验。Agent 先按文件名和关键词找文件，然后按页、段落、工作表范围或幻灯片读取小片段。把生成的交付物加入 Sources、以新版本替换、删除共享来源，应通过可审阅的用户动作。 [ChatGPT Projects](https://help.openai.com/en/articles/10169521-projects-in-chatgpt) · [Claude Project RAG](https://support.claude.com/en/articles/11473015-retrieval-augmented-generation-rag-for-projects)
 
 ## 文档处理
 

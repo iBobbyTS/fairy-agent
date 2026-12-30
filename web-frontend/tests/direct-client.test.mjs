@@ -7,12 +7,12 @@ const direct = 'https://pc1.example.test';
 const cloud = 'https://code.example.test';
 const status = '/api/devices/pc1/status';
 const ticket = '/api/direct/ticket';
-const pc = {id: 'pc1', label: 'PC', state: 'connecting', directOrigin: direct, ui: cloud + '/devices/pc1/'};
+const pc = {id: 'pc1', label: 'PC', state: 'connecting', lanOrigin: direct, ui: cloud + '/devices/pc1/'};
 const mac = {id: 'mac1', label: 'Mac', state: 'ready', ui: cloud + '/devices/mac1/'};
 
 function browser(t, overrides = {}, portal = 'https://portal.example.test', origin = direct) {
   const store = new Map();
-  const localStorage = {getItem: key => store.get(key), setItem: (key, value) => store.set(key, value)};
+  const localStorage = {getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value)};
   for (const [key, value] of Object.entries({location: new URL(portal), localStorage})) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, {value, configurable: true});
@@ -26,7 +26,7 @@ function browser(t, overrides = {}, portal = 'https://portal.example.test', orig
     [origin + '/direct/challenge']: {nonce: 'n'},
     [ticket]: {ticket: 't'},
     [origin + '/direct/session']: () => ({expiresAt: Date.now() + 900_000}),
-    [origin + status]: {...pc, state: 'ready', ui: origin + '/devices/pc1/', directOrigin: 'https://unexpected.test'},
+    [origin + status]: {...pc, state: 'ready', ui: origin + '/devices/pc1/', lanOrigin: 'https://unexpected.test'},
     [status]: {...pc, state: 'ready'},
     '/api/devices/mac1/status': mac,
     ...overrides,
@@ -41,7 +41,7 @@ function browser(t, overrides = {}, portal = 'https://portal.example.test', orig
   return {calls, routes, urls: () => calls.map(call => call.url)};
 }
 
-test('direct-only uses the Portal solely for a target-bound ticket and authenticates status, activity and start', async t => {
+test('LAN-only uses the Portal solely for a target-bound ticket and authenticates status, activity and start', async t => {
   const list = '/api/devices/pc1/activity/list';
   const events = '/api/devices/pc1/activity/events?sessionId=abc';
   const start = '/api/devices/pc1/start';
@@ -50,11 +50,11 @@ test('direct-only uses the Portal solely for a target-bound ticket and authentic
     [direct + events]: {result: {ok: true, value: {records: []}}},
     [direct + start]: {ok: true},
   });
-  const client = createCodeClient([{...pc, ui: null}, mac], 'direct');
+  const client = createCodeClient([{...pc, ui: null}, mac], 'lan');
   const device = await client.status('pc1');
-  assert.equal(device.route, 'direct');
+  assert.equal(device.route, 'lan');
   assert.equal(device.ui, direct + '/devices/pc1/');
-  assert.equal(device.directOrigin, direct);
+  assert.equal(device.lanOrigin, direct);
   await createActivityReader(client.request).read(device, () => true);
   assert.equal(device.runningTasks, 1);
   await client.request(device, start, {method: 'POST', body: '{}'});
@@ -62,7 +62,7 @@ test('direct-only uses the Portal solely for a target-bound ticket and authentic
   await assert.rejects(client.request({...mac, route: 'cloud'}, '/api/devices/mac1/start', {}));
   assert.deepEqual(urls(), [direct + '/direct/challenge', ticket, direct + '/direct/session', direct + status,
     direct + list, direct + events, direct + start]);
-  assert.deepEqual(JSON.parse(calls[1].options.body), {target: 'code:pc1', nonce: 'n'});
+  assert.deepEqual(JSON.parse(calls[1].options.body), {target: 'code:pc1:lan', nonce: 'n'});
   assert.deepEqual(JSON.parse(calls[2].options.body), {ticket: 't'});
   assert.equal(calls.at(-1).options.method, 'POST');
   for (const {url, options} of calls) {
@@ -82,10 +82,10 @@ test('auto chooses a route per target; cloud-only never probes and direct-only n
   assert.equal((await cloudOnly.status('pc1')).ui, pc.ui);
   assert.deepEqual(urls(), [status]);
   calls.length = 0;
-  for (const mode of ['auto', 'direct']) {
+  for (const mode of ['auto', 'lan']) {
     const client = createCodeClient([pc], mode);
-    const value = await client.status('pc1', mode === 'auto' ? 'direct' : undefined);
-    assert.equal(value.route, 'direct');
+    const value = await client.status('pc1', mode === 'auto' ? 'lan' : undefined);
+    assert.equal(value.route, 'lan');
     assert.equal(value.ui, null);
   }
   assert.deepEqual(urls(), [direct + '/direct/challenge', direct + '/direct/challenge']);
@@ -93,7 +93,7 @@ test('auto chooses a route per target; cloud-only never probes and direct-only n
 
 test('LAN first, then VPN, then cloud, with independent tickets and pinned routes', async t => {
   const lan = 'https://lan.example.test';
-  const both = {...pc, directOrigin: undefined, lanOrigin: lan, vpnOrigin: direct};
+  const both = {...pc, lanOrigin: lan, vpnOrigin: direct};
   const challenge = '/direct/challenge';
   const offline = () => { throw new TypeError('offline'); };
   const {calls, routes, urls} = browser(t, {[lan + challenge]: offline});
@@ -175,10 +175,10 @@ test('renewal is shared within the last minute and an expired cookie retries onl
 test('a dropped connection is re-probed on the next refresh without switching an open direct frame', async t => {
   const {urls, routes} = browser(t);
   const client = createCodeClient([pc], 'auto');
-  assert.equal((await client.status('pc1')).route, 'direct');
+  assert.equal((await client.status('pc1')).route, 'lan');
   routes[direct + status] = routes[direct + '/direct/challenge'] = () => { throw new TypeError('network'); };
-  assert.equal((await client.status('pc1', 'direct')).state, 'direct_error');
-  assert.equal((await client.status('pc1', 'direct')).route, 'direct');
+  assert.equal((await client.status('pc1', 'lan')).state, 'direct_error');
+  assert.equal((await client.status('pc1', 'lan')).route, 'lan');
   assert.ok(!urls().includes(status));
   assert.equal((await client.status('pc1')).route, 'cloud');
   assert.deepEqual(urls().slice(-3), [direct + '/direct/challenge', direct + '/direct/challenge', status]);
@@ -197,9 +197,13 @@ test('mode survives reloads; only same-host loopback development may use HTTP', 
   const local = 'http://127.0.0.1:8791';
   const {calls} = browser(t, {}, 'http://127.0.0.1:8780', local);
   assert.equal(readConnectionMode(), 'auto');
-  saveConnectionMode('direct');
-  assert.equal(readConnectionMode(), 'direct');
-  const probe = directOrigin => createCodeClient([{...pc, directOrigin}], 'auto').status('pc1');
+  localStorage.setItem('fairy.code.connection', 'direct');
+  assert.throws(readConnectionMode, /Select a connection mode/);
+  assert.equal(localStorage.getItem('fairy.code.connection'), 'direct');
+  assert.throws(() => createCodeClient([pc], 'direct'));
+  saveConnectionMode('lan');
+  assert.equal(readConnectionMode(), 'lan');
+  const probe = lanOrigin => createCodeClient([{...pc, lanOrigin}], 'auto').status('pc1');
   for (const origin of ['http://pc1.example.test', 'http://localhost:8791', location.origin]) {
     assert.equal((await probe(origin)).state, 'direct_error');
   }

@@ -74,7 +74,8 @@ try{
   assert.deepEqual(list.services,[{device:'pc1',title:'Plain',port:plainPort,url:forward+'/port-forward/pc1/'+plainPort+'/'},{device:'pc1',title:'TLS',port:tlsPort,url:forward+'/port-forward/pc1/'+tlsPort+'/'}]);
   assert.equal((await call(site+'/',undefined,{})).status,403);
   assert.equal((await call(forward+'/port-forward/pc1/65536/')).status,404);
-  assert.equal((await call(dashboard+new URL(site).pathname+'/')).headers.get('location'),site+'/');
+  assert.equal((await call(dashboard+new URL(site).pathname+'/')).status,404);
+  assert.deepEqual(list.unavailableDevices,[]);
   assert.equal((await call(dashboard+'/api/port-forward',{method:'POST'})).status,404);
   assert.equal((await call(site+'/',{method:'POST',headers:{origin:'https://bad.example.test'}})).status,403);
 

@@ -10,8 +10,6 @@ import { openSearchState } from './search.mjs';
 
 async function start() {
   const home = await privateHome();
-  const account = codexAccount(home);
-  const providers = createModelProviders(await loadApiKeys(home, process.env));
   const provider = process.env.MODEL_DEFAULT_PROVIDER || 'opencode-go';
   const model = process.env.MODEL_DEFAULT_MODEL ||
     (provider === 'deepseek-official' ? 'deepseek-flash' : 'deepseek-v4.1-flash');
@@ -21,6 +19,8 @@ async function start() {
     seedMemoryFromChat: process.env.MODEL_SEED_MEMORY_FROM_CHAT === '1',
   });
   const searchState = openSearchState(join(home, 'search-provider-state.json'));
+  const account = codexAccount(home);
+  const providers = createModelProviders(await loadApiKeys(home, process.env));
   const publish = projectionWriter({ providers, assignments, directories: {
     chat: process.env.MODEL_CHAT_OUTPUT_DIR || '/projections/chat',
     ambient: process.env.MODEL_AMBIENT_OUTPUT_DIR || '/projections/ambient',

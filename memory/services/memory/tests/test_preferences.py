@@ -1,5 +1,7 @@
 """Owner-controlled policy is never a topic, a tool result to learn, or an authorization."""
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 
@@ -109,16 +111,32 @@ class Preferences(unittest.TestCase):
         self.assertEqual(self.store.run_due(DAY, force=True), 1)
         self.assertEqual(self.preferences()["content"], POLICY)
 
-    def test_legacy_muted_topics_cannot_be_silently_published(self):
+    def test_noncurrent_databases_are_rejected_without_writes(self):
         self.store.request("chat", "update", dict(space="chat:unit:a", action="save", title="器材", content="甲机身"))
-        with self.store._db(write=True) as db:
-            db.execute("ALTER TABLE topics ADD COLUMN muted INTEGER DEFAULT 0")
-            db.execute("UPDATE topics SET muted=1")
-        with self.assertRaisesRegex(ValueError, "muted topics"):
-            DreamStore(self.path, self.generate)
-        with self.store._db() as db:
-            self.assertEqual(db.execute("SELECT muted FROM topics").fetchone()[0], 1)
+        for sql in ("ALTER TABLE topics ADD COLUMN muted INTEGER DEFAULT 0",
+                    "ALTER TABLE topics ADD COLUMN muted INTEGER DEFAULT 1",
+                    "ALTER TABLE topics ADD COLUMN kind TEXT",
+                    "ALTER TABLE topics DROP COLUMN refresh_at",
+                    "DROP TABLE project_tasks", "DROP INDEX pending_thread",
+                    "DELETE FROM preferences", "CREATE TABLE extra(id)",
+                    "DROP TABLE routes; CREATE TABLE routes(thread TEXT, destination TEXT)"):
+            with self.subTest(sql=sql):
+                path = self.path.with_name("changed.sqlite3")
+                path.write_bytes(self.path.read_bytes())
+                with closing(sqlite3.connect(path)) as db:
+                    db.executescript(sql)
+                self.assert_rejected(path)
+        path = self.path.with_name("unrelated.sqlite3")
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE memories(id)")
+        self.assert_rejected(path)
         self.assertFalse(self.calls)
+
+    def assert_rejected(self, path):
+        before = path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "DREAM_DB_PATH"):
+            DreamStore(path, self.generate)
+        self.assertEqual(path.read_bytes(), before)
 
     def test_preferences_are_not_a_command_to_modify_existing_articles(self):
         self.send("chat", 1, "我收藏邮票")

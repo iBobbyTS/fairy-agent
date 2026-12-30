@@ -86,13 +86,13 @@ export function newOpenArtifacts(next: AssistantMessage[], previous: Set<string>
 }
 
 export interface Source {
-  readEnabled?: boolean;
+  readEnabled: boolean;
   id: string;
   accountId: string;
   label: string;
   accountLabel?: string;
   kind: 'mail' | 'calendar' | 'chat';
-  provider?: 'outlook' | 'gmail' | 'google-chat';
+  provider: 'outlook' | 'gmail' | 'google-chat';
 }
 
 export type ChatScope =
@@ -105,7 +105,7 @@ export interface ConnectorConversation {
   type?: 'direct' | 'group' | 'channel';
 }
 
-// Where the occurrence of a scheduled task runs. Without a target it is the Assistant that owns the task.
+// Where the occurrence of a scheduled task runs.
 export type ScheduleTarget =
   | {module: 'ambient'; assistant_id?: string}
   // An existing chat, by its ID.
@@ -115,7 +115,7 @@ export type ScheduleTarget =
 
 export type RuleInput = {enabled: boolean} & (
   | {type: 'connector'; sourceId: string; chatScope?: ChatScope; mustWhen: string; mustTask: string; askWhen: string; askTask: string; ignoreWhen: string}
-  | {type: 'schedule'; schedule: Schedule; task: string; target?: ScheduleTarget}
+  | {type: 'schedule'; schedule: Schedule; task: string; target: ScheduleTarget}
 );
 
 // The rules endpoint returns the same canonical target as conversation cards.
@@ -125,8 +125,9 @@ export type StoredScheduleTarget =
   | {module: 'chat'; threadId: string; newChat?: never}
   | {module: 'chat'; threadId?: never; newChat: {title: string; organization: 'none' | 'group' | 'project'; collectionId?: string}};
 
-export function editableTarget(target?: StoredScheduleTarget): ScheduleTarget {
-  if (!target || target.module === 'ambient') return {module: 'ambient', assistant_id: target?.assistantId};
+export function editableTarget(target: StoredScheduleTarget): ScheduleTarget {
+  if (target?.module === 'ambient') return {module: 'ambient', assistant_id: target.assistantId};
+  if (target?.module !== 'chat' || (!target.newChat && !target.threadId)) throw Error('Invalid schedule target');
   if (target.newChat) {
     const {title, organization, collectionId} = target.newChat;
     return {module: 'chat', title, organization, collection_id: collectionId};
@@ -136,7 +137,7 @@ export function editableTarget(target?: StoredScheduleTarget): ScheduleTarget {
 
 export type Rule = {id: string; nextRunAt?: string | null} & (
   | Extract<RuleInput, {type: 'connector'}>
-  | (Omit<Extract<RuleInput, {type: 'schedule'}>, 'target'> & {target?: StoredScheduleTarget})
+  | (Omit<Extract<RuleInput, {type: 'schedule'}>, 'target'> & {target: StoredScheduleTarget})
 );
 
 export interface RuleRun {

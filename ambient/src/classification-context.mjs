@@ -79,11 +79,10 @@ async function* pages(read, action, input, context) {
 
 async function chatHistory(context, event, count, read) {
   const data = event.data ?? {};
-  const conversation = data.conversationId ?? data.space;
+  const conversation = data.conversationId;
   const before = eventTime(event, data.createdAt);
   const cutoff = instant(before);
   if (typeof conversation !== 'string' || !/^spaces\/[\w-]+$/.test(conversation) ||
-      (data.space && data.space !== conversation) || (data.messageId && data.messageId !== event.resourceId) ||
       !event.resourceId.startsWith(conversation + '/messages/') || cutoff === null) {
     context.incomplete = true;
     return;
@@ -93,14 +92,13 @@ async function chatHistory(context, event, count, read) {
   for await (const items of pages(read, 'list_chat_messages', input, context)) {
     for (const item of items) {
       const time = instant(item?.createdAt);
-      if (typeof item?.id !== 'string' || !item.id.startsWith(conversation + '/messages/') ||
-          (item.conversationId ?? item.space) !== conversation || (item.space && item.space !== conversation) ||
-          (item.messageId && item.messageId !== item.id) || typeof item.text !== 'string' || item.error || time === null) {
+      if (typeof item?.messageId !== 'string' || !item.messageId.startsWith(conversation + '/messages/') ||
+          item.conversationId !== conversation || typeof item.text !== 'string' || item.error || time === null) {
         context.incomplete = true;
         continue;
       }
-      if (time >= cutoff || item.id === event.resourceId || found.has(item.id)) continue;
-      found.set(item.id, { id: item.id, createdAt: item.createdAt, sender: clip(item.sender, 320),
+      if (time >= cutoff || item.messageId === event.resourceId || found.has(item.messageId)) continue;
+      found.set(item.messageId, { messageId: item.messageId, createdAt: item.createdAt, sender: clip(item.sender, 320),
         senderName: clip(item.senderName, 256), text: clip(item.text, 600),
         ...((item.nextBodyOffset != null || item.text.length > 600) && { truncated: true }) });
     }
@@ -184,11 +182,11 @@ export async function classificationContext({ assistant, run, source, messages =
   const context = { history: historyOf(messages, assistant.id, event) };
   if (!['chat.message.created', 'mail.received'].includes(event.eventType)) return context;
   const chat = event.eventType === 'chat.message.created';
-  if (!source?.id || source.id !== event.sourceId || source.readEnabled === false ||
+  if (!source?.id || source.id !== event.sourceId || source.readEnabled !== true ||
       (source.status && source.status !== 'connected') || !event.resourceId || typeof event.resourceId !== 'string' ||
-      (event.data?.id && event.data.id !== event.resourceId) || (chat
-        ? source.kind !== 'chat' || source.provider !== 'google-chat'
-        : source.kind !== 'mail' || !['gmail', 'outlook'].includes(source.provider ?? 'outlook'))) {
+      (chat ? source.kind !== 'chat' || source.provider !== 'google-chat' || event.data?.messageId !== event.resourceId
+        : source.kind !== 'mail' || !['gmail', 'outlook'].includes(source.provider) ||
+          (event.data?.id && event.data.id !== event.resourceId))) {
     return { ...context, incomplete: true };
   }
   // At most 8 list pages, a trigger lookup and 16 additional 2400-character body pages for 40000 characters.

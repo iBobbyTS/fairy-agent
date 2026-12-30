@@ -118,7 +118,7 @@ def check_nas(args):
         if args.phase == "preflight":
             if not (bundle / "compose.interop.yaml").is_file():
                 errors.append("candidate lacks separate compose.interop.yaml")
-            if json.loads((bundle / "build.json").read_text())["sourceCommit"] != capture("git", "-C", "chat", "rev-parse", "HEAD"):
+            if json.loads((bundle / "build.json").read_text())["sourceCommit"] != getattr(args, "source_commit", None):
                 errors.append("Chat bundle differs from HEAD")
         else:
             for service, digest in json.loads((bundle / "nas.json").read_text())["imageIds"].items():
@@ -139,11 +139,21 @@ def check_sources(args):
             repos.update(("chat", "ambient", "connector", "model-management"))
     if "ambient" in repos or args.chat_bundle:
         repos.add("chat")
+    root, args.source_commit = capture("git", "rev-parse", "--show-toplevel", "HEAD").splitlines()
+    if Path(root).resolve() != ROOT:
+        raise ValueError("Expected the Fairy monorepo root")
+    print("source:", args.source_commit)
     errors = []
     for repo in sorted(repos):
-        print(repo, capture("git", "-C", repo, "rev-parse", "HEAD"))
-        if capture("git", "-C", repo, "status", "--porcelain", "--untracked-files=normal"):
+        if not (ROOT / repo).is_dir() or (ROOT / repo).is_symlink():
+            raise ValueError("Missing candidate directory: " + repo)
+        paths = [repo]
+        if repo in ("chat", "web-frontend"):
+            paths.extend(json.loads(capture("node", "tools/shared.mjs", "inputs", repo)))
+        if capture("git", "status", "--porcelain", "--untracked-files=normal", "--", *paths):
             errors.append("uncommitted candidate: " + repo)
+    if "web-frontend" in repos:
+        capture("node", "tools/shared.mjs", "check", "web-frontend")
     if "chat" in repos:
         print(capture(sys.executable, "-B", BUILDER, "check-context"))
     return errors
@@ -156,7 +166,7 @@ def main():
     cli.add_argument("--features", action="store_true", help="include redacted feature configuration in NAS inventory")
     cli.add_argument("--nas", default="agent-nas", help="SSH host or alias, not a shell command")
     cli.add_argument("--port", type=int)
-    cli.add_argument("--repo", action="append", choices=["chat", "ambient", "connector", "model-management", "web-frontend"])
+    cli.add_argument("--repo", action="append", choices=["chat", "ambient", "connector", "model-management", "memory", "web-frontend"])
     cli.add_argument("--chat-bundle", type=Path, help="preflight: candidate; smoke: expected running bundle")
     cli.add_argument("--expect-image", action="append", default=[], metavar="SERVICE=sha256:...")
     cli.add_argument("--expect-worker", help="expected active Worker UUID")

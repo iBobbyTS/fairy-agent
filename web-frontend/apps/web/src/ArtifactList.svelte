@@ -105,7 +105,7 @@
   function targetOf(item: ArtifactListItem): ArtifactTarget {
     if (item.kind === 'document') return {kind: 'document', id: item.id, title: item.title};
     // The version that is current names the file, and its resource is what keeps it the item it is.
-    if (item.kind === 'file') return {kind: 'file', id: item.revisionId ?? item.id, ...(item.resourceId ? {resourceId: item.resourceId} : {}), title: item.title};
+    if (item.kind === 'file') return {kind: 'file', id: item.revisionId, resourceId: item.resourceId, title: item.title};
     return {kind: 'email_draft', accountId: item.accountId, draftId: item.draftId, title: item.title};
   }
 

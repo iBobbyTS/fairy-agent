@@ -1,7 +1,7 @@
 <script lang="ts">
   import {onMount} from 'svelte';
   import {errorText, requestJson} from './ambient-api.ts';
-  import {authorizeConnector, connectorGroups, connectorProviders, connectorProvider, connectorName, connectorGroup, groupAccounts, type ConnectorProvider, type Account} from './connectors.ts';
+  import {authorizeConnector, connectorGroups, connectorProviders, checkedAccount, connectorName, connectorGroup, groupAccounts, type ConnectorProvider, type Account} from './connectors.ts';
   import Icon from './Icon.svelte';
   import ConnectorAccount from './ConnectorAccount.svelte';
   import ConnectorAccounts from './ConnectorAccounts.svelte';
@@ -17,8 +17,8 @@
   let service = $derived(connectorProviders.find(item => item.id === page));
   let provider = $derived(connectorGroups.find(item => item.id === (service ? connectorGroup(service.id) : page)));
   let accounts = $state<Account[]>([]);
-  let providerAccounts = $derived(accounts.filter(account => connectorGroup(connectorProvider(account)) === provider?.id));
-  let selected = $derived(providerAccounts.find(account => account.id === accountId && (!service || connectorProvider(account) === service.id)));
+  let providerAccounts = $derived(accounts.filter(account => connectorGroup(account.provider) === provider?.id));
+  let selected = $derived(providerAccounts.find(account => account.id === accountId && (!service || account.provider === service.id)));
   let linked = $derived(groupAccounts(providerAccounts).find(group => group.some(account => account.id === accountId)) ?? []);
   let connecting = $state(false);
   let connectError = $state<string>();
@@ -32,7 +32,7 @@
   });
 
   async function refresh() {
-    accounts = (await requestJson<{accounts: Account[]}>('/api/connectors/accounts')).accounts;
+    accounts = (await requestJson<{accounts: Account[]}>('/api/connectors/accounts')).accounts.map(checkedAccount);
   }
 
   function replaceAccount(saved: Account) {
@@ -90,7 +90,7 @@
   {:else if selected}
     <section class="resource-list" aria-label={t('connectorServices')}>
       {#each provider.services as id (id)}
-        {@const entry = linked.find(account => connectorProvider(account) === id)}
+        {@const entry = linked.find(account => account.provider === id)}
         {#if entry}
           <ResourceRow label={connectorName(id)} icon="connectors" subtitle={t(entry.status === 'reauthorize' ? 'reconnect' : 'connectorAuthorized')}
             href={'#connectors/' + id + '/' + entry.id}>
@@ -132,7 +132,7 @@
     {/snippet}
     {#snippet cards()}
       {#each groupAccounts(accounts) as [account] (account.id)}
-        {@const group = connectorGroups.find(item => item.id === connectorGroup(connectorProvider(account)))!}
+        {@const group = connectorGroups.find(item => item.id === connectorGroup(account.provider))!}
         <ResourceRow label={group.name} icon="connectors" subtitle={account.email} href={'#connectors/' + group.id + '/' + account.id}>
           {#snippet accessory()}<Icon name="chevron" />{/snippet}
         </ResourceRow>

@@ -37,7 +37,7 @@
   $effect(() => {
     // A tracked oversized snapshot already owns the document guard, even after unmount.
     // Only edits without a document snapshot need a component-local fallback.
-    if (!unsavable || (unsavable === 'size' && statePath && storageKey)) return;
+    if (!unsavable || (unsavable === 'size' && storageKey)) return;
     const warn = (event: BeforeUnloadEvent) => {
       event.preventDefault();
       event.returnValue = true;
@@ -46,24 +46,14 @@
     return () => window.removeEventListener('beforeunload', warn);
   });
 
-  function restore(key: string | undefined, session = false): Values | undefined {
-    if (!key) return;
-    try {
-      const stored: unknown = JSON.parse((session ? sessionStorage : localStorage).getItem(key) ?? 'null');
-      if (stored && typeof stored === 'object' && !Array.isArray(stored)) return stored as Values;
-    } catch {
-      // Storage can be unavailable.
-    }
-  }
-
   $effect(() => {
     const element = target;
     const key = storageKey;
     const base = apiBase;
     const path = statePath;
-    const draftKey = path && key ? key + ":draft" : undefined;
-    const local = restore(key);
-    let token = draftKey ? claimWidgetDraft(draftKey, restore(draftKey, true)) : undefined;
+    // Keep edits made while streaming until this answer gets its server path.
+    const draftKey = key ? key + ':draft' : undefined;
+    let token = draftKey ? claimWidgetDraft(draftKey) : undefined;
     let draft = token?.values;
     let expected: Values | null | undefined;
     let disposed = false;
@@ -74,11 +64,6 @@
     unread = conflict = saveFailed = false;
     unsavable = undefined;
 
-    // Only confirmed copies are shared between tabs. Unsent edits belong to this tab.
-    function remember(values: Values) {
-      if (!key) return;
-      try { localStorage.setItem(key, JSON.stringify(values)); } catch { /* optional cache */ }
-    }
     function setDraft(values?: Values, oversized?: { base: Values | null | undefined }) {
       draft = values;
       if (draftKey) token = storeWidgetDraft(draftKey, values ? { values, oversized } : undefined);
@@ -93,9 +78,8 @@
         return;
       }
       if (encoded.error) { setDraft(); return; }
-      if (!path) { remember(encoded.values); return; }
       setDraft(encoded.values);
-      if (!conflict && !unread) timer = setTimeout(retrySave, 200);
+      if (path && !conflict && !unread) timer = setTimeout(retrySave, 200);
     }
     function mount(values?: Values) {
       renderer?.destroy();
@@ -117,7 +101,6 @@
           }
           if (!kept) { unread = true; return; }
           expected = kept;
-          remember(kept);
           saveFailed = false;
           if (!same(kept, values)) {
             conflict = true;
@@ -167,19 +150,17 @@
         if (result !== 'unread') {
           expected = result;
           conflict = result !== null && !same(result, token.oversized.base);
-          if (result) remember(result);
         }
         mount(token.values);
         return;
       }
-      const plan = reconcileRead(result, draft, local);
+      const plan = reconcileRead(result, draft);
       unread = result === 'unread';
       if (result === 'unread') {
-        if (first) mount(draft ?? local);
+        if (first) mount(draft);
         return;
       }
       expected = result;
-      if (result) remember(result);
       if (plan.kind === 'conflict') {
         conflict = true;
         if (first) mount(draft);
@@ -242,7 +223,7 @@
       if (disposed) return;
       runtime = module;
       if (path) settle(outcome, true);
-      else mount(local);
+      else mount(draft);
     }).catch(() => { if (!disposed) failed = true; });
     return () => {
       retrySave();

@@ -11,7 +11,6 @@ interface BridgeStatus {
   appRunning?: boolean;
   hostReady?: boolean;
   managedUpdates?: boolean;
-  pluginUpdate?: string;
   pluginVersion?: string | null;
 }
 
@@ -25,14 +24,10 @@ export const HEADERS={'cache-control':'no-store','x-content-type-options':'nosni
 export const TARGET='http://127.0.0.1:39391';
 // Gateway's supported floor for manually installed DSH plugins. Update it
 // when a Gateway feature actually requires a newer device release.
-const MIN_DSH_PLUGIN_VERSION=[0,4,4];
+const MIN_DSH_PLUGIN_VERSION=[0,8,0];
 export function json(o: unknown,code=200){return new Response(JSON.stringify(o),{status:code,headers:{...HEADERS,'content-type':'application/json; charset=utf-8'}});}
 function restartStatus(info: BridgeStatus){
   if(info.state!=='ready')return null;
-  if(info.managedUpdates===true&&Object.hasOwn(info,'pluginUpdate')){
-    if(['restart_required','update_failed','updating'].includes(info.pluginUpdate ?? ''))return info.pluginUpdate;
-    return null;
-  }
   if(!Object.hasOwn(info,'pluginVersion'))return info.managedUpdates===true?'legacy_plugin':'bridge_update';
   if(info.pluginVersion===null)return 'legacy_plugin';
   const version=typeof info.pluginVersion==='string'&&/^\d+\.\d+\.\d+$/.test(info.pluginVersion)?info.pluginVersion.split('.').map(Number):null;

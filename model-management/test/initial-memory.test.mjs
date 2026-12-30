@@ -30,7 +30,9 @@ test('local opt-in uses only the compatible Chat default including its provider'
   assert.deepEqual(current({}, [other]).memory, empty);
   assert.deepEqual(current({}, []).memory, empty);
   assert.deepEqual(current({ seedMemoryFromChat: false }).memory, empty);
-  assert.deepEqual(current({ memoryModel: first.model }).memory, selection(first.id));
+  assert.deepEqual(current({ memoryModel: first.model }).memory, empty);
+  assert.deepEqual(current({ memoryModel: first.id }).memory, selection(first.id));
+  assert.deepEqual(current({ memoryModel: go.id }).memory, selection(go.id));
   assert.deepEqual(current({ memoryModel: 'missing' }).memory, empty);
   const codex = { ...go, provider: 'openai-codex', id: 'openai-codex:same' };
   assert.deepEqual(current({ provider: codex.provider }, [codex, ...catalog]).memory, selection(codex.id));
@@ -40,21 +42,21 @@ test('local opt-in uses only the compatible Chat default including its provider'
 
 test('Memory requires a known positive context window for defaults and explicit assignments', async t => {
   const path = await fixture(t);
-  const store = openAssignments(path, { ...initial, memoryModel: first.model });
+  const store = openAssignments(path, { ...initial, memoryModel: first.id });
   for (const contextWindow of [undefined, null, 0, -1, 1.5, '8000', Number.MAX_SAFE_INTEGER + 1]) {
     const entries = [go, { ...first, contextWindow }];
     const defaults = store.current(entries);
     assert.deepEqual(defaults.memory, empty);
-    assert.throws(() => store.update(entries, { ...defaults, memory: selection(first.id) }), /available model for Memory/);
+    assert.throws(() => store.update(entries, { ...defaults, memory: selection(first.id) }, undefined, assignmentRevision(defaults)), /available model for Memory/);
   }
 });
 
-test('local seeding never upgrades legacy assignments or replaces saved Memory choices', async t => {
+test('local seeding never replaces saved Memory choices', async t => {
   const path = await fixture(t);
   const saved = { chat: selection(go.id), ambient: empty };
-  for (const memory of [undefined, empty, selection(other.id)]) {
-    await writeFile(path, JSON.stringify({ ...saved, memory }));
-    assert.deepEqual(openAssignments(path, initial).current(catalog), { ...saved, memory: memory ?? empty });
+  for (const memory of [empty, selection(other.id)]) {
+    await writeFile(path, JSON.stringify({ ...saved, memory, search: { order: [] } }));
+    assert.deepEqual(openAssignments(path, initial).current(catalog), { ...saved, memory });
   }
 });
 
@@ -76,16 +78,17 @@ test('Dream defaults to the exact subscription, preserves overrides and validate
     { ...selection(namesake.id), reasoningEffort: 'max' });
   assert.deepEqual(settings({ memoryModel: id, seedMemoryFromChat: true }).current(entries), defaults);
   const store = settings();
+  const update = input => store.update(entries, input, undefined, assignmentRevision(store.current(entries)));
   const memory = { models: [id, namesake.id], defaultModel: id, reasoningEffort: 'xhigh' };
   for (const reasoningEffort of ['max', 'default', '', null, 1, ['high']]) {
-    assert.throws(() => store.update(entries, { ...defaults, memory: { ...memory, reasoningEffort } }), /supported reasoning/);
+    assert.throws(() => update({ ...defaults, memory: { ...memory, reasoningEffort } }), /supported reasoning/);
   }
-  assert.throws(() => store.update(entries, { ...defaults, memory: { ...empty, reasoningEffort: 'high' } }), /supported reasoning/);
-  store.update(entries, { ...defaults, memory });
+  assert.throws(() => update({ ...defaults, memory: { ...empty, reasoningEffort: 'high' } }), /supported reasoning/);
+  update({ ...defaults, memory });
   const before = assignmentRevision(store.current(entries));
   assert.deepEqual(settings({ memoryModel: namesake.id }).current([go, namesake]).memory, memory);
-  store.update(entries, { ...defaults, memory: { ...memory, reasoningEffort: 'low' } });
+  update({ ...defaults, memory: { ...memory, reasoningEffort: 'low' } });
   assert.throws(() => store.update(entries, defaults, undefined, before), /access changed/);
-  store.update(entries, { ...defaults, memory: empty });
+  update({ ...defaults, memory: empty });
   assert.deepEqual(settings().current(entries).memory, empty);
 });

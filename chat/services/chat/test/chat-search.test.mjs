@@ -13,11 +13,11 @@ const otherProject = id(101);
 const signal = () => new AbortController().signal;
 
 // One thread with one branch whose visible messages are the rows given.
-function thread(n, rows, { collectionId = null, title = 'Chat ' + n, archived = false, memorySpaceId } = {}) {
+function thread(n, rows, { collectionId = null, title = 'Chat ' + n, archived = false } = {}) {
   const threadId = id(n);
   const branchId = id(n + 1000);
   return {
-    thread: { id: threadId, title, ...(archived && { archived }), ...(memorySpaceId && { memorySpaceId }),
+    thread: { id: threadId, title, ...(archived && { archived }),
       membership: { collectionId, source: 'manual' }, branches: [{ id: branchId, sessionId: 'session-' + n, title: 'Original' }] },
     rows: rows.map(([messageId, time, role, text]) => ({ id: messageId, time, role, text })),
   };
@@ -162,7 +162,7 @@ test('filters narrow the scope and the current chat is excluded unless it is nam
   const { search, directory } = setup([
     thread(1, [[10, 1, 'user', 'Shared keyword alpha']], { collectionId: project }),
     thread(2, [[20, 2, 'user', 'Shared keyword alpha']], { collectionId: otherProject }),
-    thread(3, [[30, 3, 'user', 'Shared keyword alpha']], { memorySpaceId: 'project-' + otherProject }),
+    thread(3, [[30, 3, 'user', 'Shared keyword alpha']]),
   ], [
     { id: project, kind: 'project', name: 'Apollo', description: '' },
     { id: otherProject, kind: 'project', name: 'Borealis', description: '' },

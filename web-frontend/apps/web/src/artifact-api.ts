@@ -1,5 +1,5 @@
 import {encodeDraftId} from './artifact-links.ts';
-import {maxTextBytes, type PreviewKind} from './text-files.ts';
+import {declaredPreviewKind, maxTextBytes, type PreviewKind} from './text-files.ts';
 
 // A file is named by a version of it, and is the file it stays as through its versions by its resource.
 export type ArtifactTarget =
@@ -17,8 +17,8 @@ type ArtifactLabel = {
 
 export type ArtifactListItem = ArtifactLabel & (
   | {kind: 'document'; revisionId: string}
-  | {kind: 'file'; revisionId: string; resourceId?: string; mediaType?: string; bytes?: number; downloadUrl?: string; previewUrl?: string;
-      filename?: string; previewKind?: PreviewKind}
+  | {kind: 'file'; revisionId: string; resourceId: string; mediaType?: string; bytes?: number; downloadUrl?: string; previewUrl?: string;
+      filename?: string; previewKind: PreviewKind}
   | {kind: 'email_draft'; accountId: string; draftId: string}
 );
 
@@ -28,17 +28,15 @@ export type ArtifactDocument = ArtifactLabel & {
 };
 export type DocumentSave = {editSessionId: string; operationId: string; saveKind: 'auto' | 'explicit'};
 export type ArtifactFileRecord = ArtifactLabel & {
-  kind: 'file'; revisionId?: string; resourceId?: string; mediaType?: string; bytes?: number; downloadUrl: string;
+  kind: 'file'; revisionId: string; resourceId: string; mediaType?: string; bytes?: number; downloadUrl: string;
   previewUrl?: string;
   // The name the file was uploaded under, where the name of the library is its renamed title.
   filename?: string;
-  // The kind of preview the Chat service states; older services do not state one.
-  previewKind?: PreviewKind;
-  // What a version of a file is named by where it is listed with the others of the file.
-  name?: string;
-  // Who made this version of the file, and when the service keeps a time for it.
-  createdBy?: ArtifactMaker;
-  versionAt?: number;
+  previewKind: PreviewKind;
+};
+type FileVersion = {
+  resourceId: string; revisionId: string; previewKind: PreviewKind; name: string;
+  createdBy?: ArtifactMaker; versionAt?: number;
 };
 // Who made a version: the user in the app, a Chat turn, or an Ambient run.
 export type ArtifactMaker = 'user' | 'chat' | 'ambient';
@@ -143,7 +141,7 @@ const documentPath = (id: string, revisionId?: string) => catalog + '/' + encode
 
 export type ArtifactSearchType = 'exact_text' | 'semantic';
 export type ArtifactListPage = {
-  items: ArtifactListItem[]; nextOffset: number | null; search_type?: ArtifactSearchType; incomplete?: boolean;
+  items: ArtifactListItem[]; nextOffset: number | null; search_type: ArtifactSearchType; incomplete?: boolean;
 };
 
 // A document is listed under a name that ends in the Markdown extension, which the title the library searches by
@@ -156,16 +154,26 @@ export async function listArtifacts(query = '', offset = 0, signal?: AbortSignal
   const page = await request<ArtifactListPage>(
     catalog + '?' + new URLSearchParams({q: search, offset: String(offset), search_type: type}),
     'GET', undefined, signal);
-  // An old service ignores search_type and returns literal matches without naming its mode. Semantic cannot accept
-  // that silently; exact text keeps working when an old response does not name its mode.
-  if (type === 'semantic' ? page.search_type !== 'semantic'
-      : page.search_type !== undefined && page.search_type !== 'exact_text') {
-    throw new ArtifactError(502, 'search_type_mismatch');
-  }
+  if (page.search_type !== type) throw new ArtifactError(502, 'search_type_mismatch');
+  for (const item of page.items) if (item.kind === 'file') validateFile(item);
   return page;
 }
 
-export const loadArtifact = (id: string, revisionId?: string) => request<ArtifactRecord>(documentPath(id, revisionId));
+function validId(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function validateFile(file: Pick<ArtifactFileRecord, 'resourceId' | 'revisionId' | 'previewKind'>) {
+  if (!validId(file?.resourceId) || !validId(file.revisionId) || !declaredPreviewKind(file.previewKind)) {
+    throw new ArtifactError(502, 'invalid_file_record');
+  }
+}
+
+export async function loadArtifact(id: string, revisionId?: string) {
+  const item = await request<ArtifactRecord>(documentPath(id, revisionId));
+  if (item.kind === 'file') validateFile(item);
+  return item;
+}
 export const loadDocument = (id: string, revisionId?: string) => request<ArtifactDocument>(documentPath(id, revisionId));
 // Allow for the full PATCH envelope, including the three UUIDs and the longer save kind, before leaving the page.
 const uuidLength = '0'.repeat(36);
@@ -179,14 +187,12 @@ export const saveDocument = (id: string, baseRevisionId: string, title: string, 
 export const listRevisions = (id: string, versionId?: string) => request<{items: ArtifactRevision[]}>(
   documentPath(id) + '/revisions' + (versionId ? '?versionId=' + encodeURIComponent(versionId) : ''));
 
-// A file is renamed as the resource it belongs to, and the service names that resource with the file itself: the
-// record it keeps of a revision carries the ID of the resource. So the resource is read by the ID of the file, and a
-// file that belongs to no resource names none. The list of the library is no place to look for it: it names only the
-// files that a conversation carries, and not the ones uploaded in the Portal.
+// A link may name only a revision. Resolve its resource before matching a tab.
 export async function fileResourceId(id: string): Promise<string> {
-  const meta = await request<{resourceId?: string}>(
+  const meta = await request<FileVersion>(
     '/api/chat/resource-revisions/' + encodeURIComponent(id) + '/content?meta');
-  if (!meta.resourceId) throw new ArtifactError(404);
+  validateFile(meta);
+  if (meta.revisionId !== id) throw new ArtifactError(502, 'invalid_file_revision');
   return meta.resourceId;
 }
 export const renameFile = (resourceId: string, name: string) =>
@@ -221,8 +227,15 @@ export const listArtifactUses = (target: { kind: 'document' | 'file'; id: string
     '/uses', 'GET', undefined, signal);
 
 // The versions of a file, the one that is current first.
-export const listFileVersions = (resourceId: string) =>
-  request<{files: ArtifactFileRecord[]}>('/api/chat/resources/' + encodeURIComponent(resourceId) + '/revisions');
+export async function listFileVersions(resourceId: string) {
+  const result = await request<{files: FileVersion[]}>('/api/chat/resources/' + encodeURIComponent(resourceId) + '/revisions');
+  if (!Array.isArray(result.files) || !result.files.length) throw new ArtifactError(502, 'invalid_file_versions');
+  for (const file of result.files) {
+    validateFile(file);
+    if (file.resourceId !== resourceId || !validId(file.name)) throw new ArtifactError(502, 'invalid_file_version');
+  }
+  return result;
+}
 
 // A file is saved as a new version of itself: the upload names the version it replaces, so the file keeps its
 // resource, its link and its place in the library. It is saved under the name the library shows for it. A file that
@@ -241,10 +254,16 @@ export async function saveFileVersion(name: string, replace: string, text: Uint8
   // The 201 answer is the receipt of the version this request accepted. Do not read the record back to learn the
   // current version: that read can fail or see a newer save, which would either block this save or let the next
   // save replace another writer's version without the service refusing it. The next base is the version written here.
+  if (!isUploadReceipt(saved)) throw new ArtifactError(502, 'invalid_upload_receipt');
   return saved;
 }
 
-export type UploadedFile = {id: string; name: string; bytes: number; mediaType: string; resourceId?: string; revisionId?: string};
+export type UploadedFile = {id: string; name: string; bytes: number; mediaType: string; resourceId: string; revisionId: string};
+
+function isUploadReceipt(value: Partial<UploadedFile> | null): value is UploadedFile {
+  return validId(value?.id) && validId(value.resourceId) && validId(value.revisionId) && validId(value.name)
+    && typeof value.mediaType === 'string' && Number.isSafeInteger(value.bytes) && value.bytes! >= 0;
+}
 
 // A file joins the library through the Chat file store, which also offers it to Chat and Ambient. The library lists it from there.
 export function uploadFile(file: File, options: {confirmed?: boolean; signal?: AbortSignal; onProgress?: (percent: number) => void} = {}) {
@@ -263,9 +282,10 @@ export function uploadFile(file: File, options: {confirmed?: boolean; signal?: A
       const record = result as Partial<UploadedFile> | null;
       const detail = result && typeof result === 'object' && 'error' in result && typeof result.error === 'string'
         ? result.error : undefined;
-      if (xhr.status < 200 || xhr.status >= 300 || !record || typeof record.id !== 'string') {
+      if (xhr.status < 200 || xhr.status >= 300) {
         reject(new ArtifactError(xhr.status, detail));
-      } else resolve(record as UploadedFile);
+      } else if (isUploadReceipt(record)) resolve(record);
+      else reject(new ArtifactError(502, 'invalid_upload_receipt'));
     };
     xhr.onerror = xhr.onabort = () => reject(new ArtifactError(xhr.status));
     xhr.onloadend = () => options.signal?.removeEventListener('abort', abort);

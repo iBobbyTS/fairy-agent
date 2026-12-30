@@ -18,42 +18,28 @@
   let t = $derived((key: keyof typeof artifactText, values?: Record<string, string>) =>
     translate($language, artifactText[key], values));
   let uses = $state<ArtifactUse[]>();
-  let failed = $state(false);
-  // A Chat service that keeps no list of the chats of an artifact: the row is not shown at all.
-  let unsupported = $state(false);
+  let failure = $state<'unavailable' | 'usesFailed'>();
   let open = $state(false);
-  // Whether what is held may be out of date, as after the tools were hidden or a reading failed.
-  let stale = false;
   let reading: AbortController | undefined;
 
   async function load() {
     reading?.abort();
     const controller = reading = new AbortController();
-    failed = false;
+    failure = undefined;
     try {
       const listed = await listArtifactUses({kind, id}, controller.signal);
       if (reading === controller) uses = listed.uses;
     } catch (reason) {
       if (reading !== controller) return;
-      if (reason instanceof ArtifactError && reason.status === 404) unsupported = true;
-      else {
-        failed = true;
-        stale = true;
-      }
+      failure = reason instanceof ArtifactError && reason.status === 404 ? 'unavailable' : 'usesFailed';
+      uses = undefined;
     }
   }
 
   // The count is in the title, so the chats are read once the row is shown. What was read before is read again, as a
   // message may have carried the artifact in the meantime.
   $effect(() => {
-    if (!active) {
-      stale = true;
-      return;
-    }
-    if (!uses || stale) {
-      stale = false;
-      void load();
-    }
+    if (active) void load();
   });
 
   function toggle() {
@@ -67,33 +53,31 @@
     : uses.length === 1 ? t('usesOne') : t('uses', {count: String(uses.length)}));
 </script>
 
-{#if !unsupported}
-  {#if uses?.length === 0}
-    <!-- Nothing to unfold: the count stands as a row of its own. -->
-    <p class="tool-row tool-count"><Icon name="chat" /><span>{title}</span></p>
-  {:else}
-    <button type="button" class="tool-row tool-expander" aria-expanded={open} onclick={toggle}>
-      <Icon name="chat" /><span>{title}</span><Icon name="chevron" />
-    </button>
-    {#if open}
-      <div class="uses" role="group" aria-label={title}>
-        {#if failed}
-          <p role="alert">{t('usesFailed')}
-            <button type="button" class="artifact-btn quiet" onclick={() => void load()}>{t('retry')}</button>
-          </p>
-        {:else if !uses}
-          <p role="status">{t('loading')}</p>
-        {:else}
-          {#each uses as use (use.threadId)}
-            <button type="button" class="tool-row use" title={use.title}
-              onclick={event => onopen(use, event.currentTarget)}>
-              <span>{use.title}</span>
-              <small>{use.archived ? t('archivedChat') + ' · ' : ''}<TimeText value={use.at} locale={$language} /></small>
-            </button>
-          {/each}
-        {/if}
-      </div>
-    {/if}
+{#if failure}
+  <div class="uses"><p role="alert">{t(failure)}
+    <button type="button" class="artifact-btn quiet" onclick={() => void load()}>{t('retry')}</button>
+  </p></div>
+{:else if uses?.length === 0}
+  <!-- Nothing to unfold: the count stands as a row of its own. -->
+  <p class="tool-row tool-count"><Icon name="chat" /><span>{title}</span></p>
+{:else}
+  <button type="button" class="tool-row tool-expander" aria-expanded={open} onclick={toggle}>
+    <Icon name="chat" /><span>{title}</span><Icon name="chevron" />
+  </button>
+  {#if open}
+    <div class="uses" role="group" aria-label={title}>
+      {#if !uses}
+        <p role="status">{t('loading')}</p>
+      {:else}
+        {#each uses as use (use.threadId)}
+          <button type="button" class="tool-row use" title={use.title}
+            onclick={event => onopen(use, event.currentTarget)}>
+            <span>{use.title}</span>
+            <small>{use.archived ? t('archivedChat') + ' · ' : ''}<TimeText value={use.at} locale={$language} /></small>
+          </button>
+        {/each}
+      {/if}
+    </div>
   {/if}
 {/if}
 

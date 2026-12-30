@@ -2,7 +2,7 @@
   import {untrack} from 'svelte';
   import TimeText from '@agent/ui/TimeText.svelte';
   import {errorText, requestJson, routeId} from './ambient-api.ts';
-  import {authorizeConnector, connectorName, connectorProvider, sourceKinds, type Account, type AccountPatch, type ConnectorConsumer, type Permission, type PollInterval} from './connectors.ts';
+  import {authorizeConnector, connectorName, checkedAccount, servicePermissions, sourceKinds, type Account, type AccountPatch, type ConnectorConsumer, type Permission, type PollInterval} from './connectors.ts';
   import {ambientErrorMessage} from './i18n/ambient.ts';
   import {language} from './i18n/index.ts';
   import {settingsTranslator, type SettingsKey} from './i18n/settings.ts';
@@ -30,16 +30,15 @@
   // To ask again for a change that was refused, as it was asked for.
   const retries = new Map<string, () => void>();
   let path = $derived('/api/connectors/accounts/' + routeId(account.id));
-  let provider = $derived(connectorProvider(account));
+  let provider = $derived(account.provider);
   const intervals = $derived<PollInterval[]>(provider === 'outlook' ? ['pollIntervalMinutes', 'calendarPollIntervalMinutes'] : ['pollIntervalMinutes']);
   const intervalLabel = (key: PollInterval) => t(key === 'calendarPollIntervalMinutes' ? 'calendarPollInterval'
     : provider === 'outlook' ? 'mailPollInterval' : 'pollInterval');
-  let permissionKeys = $derived<Permission[]>(provider === 'outlook' ? ['mailRead', 'mailDraft', 'mailSend', 'calendarRead', 'calendarWrite']
-    : provider === 'gmail' ? ['mailRead', 'mailDraft', 'mailSend'] : ['chatRead']);
+  let permissionKeys = $derived(servicePermissions[provider]);
   const consumers = ['chat', 'ambient'] as const;
   let permissions = $derived<Record<ConnectorConsumer, Partial<Record<Permission, boolean>>>>({
-    chat: account.chatPermissions ?? {},
-    ambient: account.permissions ?? {mailRead: true, mailDraft: true, mailSend: account.allowAutoReply, calendarRead: true},
+    chat: account.chatPermissions,
+    ambient: account.permissions,
   });
 
   function fail(key: SettingsKey, cause: unknown) {
@@ -56,6 +55,7 @@
     queue = queue.then(async () => {
       try {
         const result = await requestJson<{account: Account}>(url, 'PATCH', patch);
+        checkedAccount(result.account);
         failures = failures.filter(item => item.id !== id);
         retries.delete(id);
         onSaved(result.account);
@@ -211,8 +211,7 @@
               <td>
                 <label class="permission-toggle">
                   <input type="checkbox" aria-label={t(consumer === 'chat' ? 'connectorChat' : 'connectorAmbient') + ' · ' + t(key)}
-                    checked={permissions[consumer][key]} disabled={action || account.status === 'reauthorize' ||
-                      (consumer === 'chat' ? !account.chatPermissions : !account.permissions)}
+                    checked={permissions[consumer][key]} disabled={action || account.status === 'reauthorize'}
                     onchange={event => void changePermission(consumer, key, event.currentTarget)} />
                 </label>
                 {#if failures.some(item => item.id === consumer + ':' + key)}<small class="permission-unsaved">{t('notSaved')}</small>{/if}

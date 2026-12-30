@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { getEventListeners, once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setImmediate } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createConnector } from '../src/connector.mjs';
 import { googleScopes } from '../src/google.mjs';
@@ -104,7 +107,7 @@ test('provider deadlines follow live permissions, independent source settings an
   await tick();
   await tick();
   assert.deepEqual(calls.splice(0).sort(), ['history', 'messages', 'messages/gmail', 'profile', 'spaces']);
-  connector.patchAccount(chat.id, { permissions: { chatRead: false } });
+  connector.patchAccount(chat.id, { consumer: 'ambient', permissions: { chatRead: false } });
   connector.patchAccount(gmail.id, { pollIntervalMinutes: 3 });
   assert.deepEqual(delays(), [minute, 3 * minute]);
   await tick(minute);
@@ -119,13 +122,13 @@ test('provider deadlines follow live permissions, independent source settings an
   assert.deepEqual(delays(), [minute, 2 * minute]);
   await tick(minute);
   assert.deepEqual(calls.splice(0), ['calendar']);
-  patch({ permissions: { mailRead: false, calendarRead: false } });
+  patch({ consumer: 'ambient', permissions: { mailRead: false, calendarRead: false } });
   patch({ consumer: 'chat', permissions: { mailRead: true } });
   assert.deepEqual(delays(), [minute]);
   connector.disconnect(gmail.id);
   assert.deepEqual(delays(), []);
-  patch({ permissions: { calendarRead: true } });
-  connector.patchAccount(chat.id, { permissions: { chatRead: true } });
+  patch({ consumer: 'ambient', permissions: { calendarRead: true } });
+  connector.patchAccount(chat.id, { consumer: 'ambient', permissions: { chatRead: true } });
   assert.deepEqual(delays(), [0, 0]);
   await tick();
   assert.deepEqual(calls.splice(0).sort(), ['calendar', 'spaces']);
@@ -140,7 +143,7 @@ test('cyclic continuations are paced, and revocation removes both timers until r
   const { connector } = f;
   const { id } = await f.outlook();
   await f.link('gmail');
-  connector.patchAccount(id, { permissions: { calendarRead: false } });
+  connector.patchAccount(id, { consumer: 'ambient', permissions: { calendarRead: false } });
   f.graph.page = (_, path) => ({ value: [], '@odata.nextLink': path === 'next' ? 'other' : 'next' });
   connector.startPolling();
   for (let i = 0; i < 8; i++) await tick();
@@ -208,9 +211,9 @@ test('restoring Ambient read permissions respects provider backoff across restar
   assert.deepEqual(f.calls.splice(0).sort(), requests);
   await tick(minute);
   for (const enabled of [false, true]) {
-    f.connector.patchAccount(outlook.id, { permissions: { mailRead: enabled, calendarRead: enabled } });
-    f.connector.patchAccount(gmail.id, { permissions: { mailRead: enabled } });
-    f.connector.patchAccount(chat.id, { permissions: { chatRead: enabled } });
+    f.connector.patchAccount(outlook.id, { consumer: 'ambient', permissions: { mailRead: enabled, calendarRead: enabled } });
+    f.connector.patchAccount(gmail.id, { consumer: 'ambient', permissions: { mailRead: enabled } });
+    f.connector.patchAccount(chat.id, { consumer: 'ambient', permissions: { chatRead: enabled } });
     assert.deepEqual(delays(), enabled ? [6 * minute, 6 * minute] : []);
   }
   await f.connector.stop();
@@ -240,7 +243,7 @@ test('in-flight refresh of the schedule cannot overlap or lose a reauthorization
   await tick();
   const current = connector.poll();
   assert.equal(connector.poll(), current);
-  connector.patchAccount(id, { permissions: { calendarRead: false } });
+  connector.patchAccount(id, { consumer: 'ambient', permissions: { calendarRead: false } });
   await f.outlook(id);
   assert.deepEqual(delays(), []);
   gate.resolve(delta('mail', [inbox('stale')]));
@@ -260,33 +263,81 @@ test('in-flight refresh of the schedule cannot overlap or lose a reauthorization
   assert.deepEqual(f.calls, ['mail', 'mail']);
 });
 
-test('upgrading a legacy shared interval keeps credentials, events, checkpoints and later explicit settings', async t => {
+test('startup rejects incomplete schemas without changing their contents or journal mode', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'connector-schema-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const key = randomBytes(32).toString('base64');
+  function reject(path) {
+    const before = readFileSync(path);
+    assert.throws(() => openStore(path, key), /CONNECTOR_DB_PATH/);
+    assert.deepEqual(readFileSync(path), before);
+    const check = new DatabaseSync(path, { readOnly: true });
+    try {
+      assert.equal(check.prepare('PRAGMA journal_mode').get().journal_mode, 'delete');
+    } finally { check.close(); }
+  }
+
+  const partial = join(directory, 'partial.sqlite');
+  const db = new DatabaseSync(partial);
+  db.exec(`CREATE TABLE accounts (id TEXT PRIMARY KEY, poll_minutes INTEGER NOT NULL);
+    INSERT INTO accounts VALUES ('example', 17);`);
+  db.close();
+  reject(partial);
+  const original = readFileSync(partial);
+  const startup = spawnSync(process.execPath, [fileURLToPath(new URL('../src/server.mjs', import.meta.url))], {
+    env: { CONNECTOR_DB_PATH: partial, CONNECTOR_ENCRYPTION_KEY: key }, encoding: 'utf8', timeout: 5000,
+  });
+  assert.equal(startup.status, 1);
+  assert.match(startup.stderr, /CONNECTOR_DB_PATH must name/);
+  assert.deepEqual(readFileSync(partial), original);
+  assert.deepEqual(readdirSync(directory), ['partial.sqlite']);
+
+  for (const [name, sql] of [
+    ['missing-consumer', 'ALTER TABLE oauth_attempts DROP COLUMN consumer'],
+    ['missing-ledger', 'DROP TABLE draft_sends'],
+    ['missing-index', 'DROP INDEX events_lookup'],
+    ['missing-constraints', 'DROP TABLE actions; CREATE TABLE actions (id TEXT, account_id TEXT, fingerprint TEXT, state TEXT, result TEXT)'],
+  ]) {
+    const path = join(directory, name + '.sqlite');
+    const store = openStore(path, key);
+    store.db.exec('PRAGMA journal_mode = DELETE; ' + sql);
+    store.db.close();
+    reject(path);
+  }
+});
+
+test('new accounts persist independent permissions, intervals, events and checkpoints across restarts', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'connector-intervals-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const path = join(directory, 'accounts.sqlite');
   const f = fixture(t, path);
   const { id } = await f.outlook();
   const gmail = await f.link('gmail');
-  f.connector.patchAccount(id, { pollIntervalMinutes: 13, calendarPollIntervalMinutes: 13 });
+  f.connector.patchAccount(id, { pollIntervalMinutes: 13, calendarPollIntervalMinutes: 7 });
+  f.connector.patchAccount(id, { consumer: 'chat', permissions: { mailRead: true } });
+  f.connector.patchAccount(id, { consumer: 'ambient', permissions: { mailSend: true } });
   f.connector.patchAccount(gmail.id, { pollIntervalMinutes: 19 });
   await f.connector.poll();
   await f.connector.googleAccounts.poll();
   const page = f.connector.eventsAfter(0);
   const schedule = db => db.prepare('SELECT * FROM source_sync ORDER BY kind').all();
   const baseline = schedule(f.store.db);
-  f.store.db.exec('ALTER TABLE accounts DROP COLUMN calendar_poll_minutes');
   f.store.db.close();
-  const upgraded = openStore(path, f.key);
+  const saved = openStore(path, f.key);
   try {
-    const connector = createConnector({ store: upgraded, now: f.now, graph: f.graph, google: f.google });
+    const connector = createConnector({ store: saved, now: f.now, graph: f.graph, google: f.google });
     const [outlook, google] = connector.listAccounts();
+    assert.equal(outlook.provider, 'outlook');
     assert.equal(outlook.pollIntervalMinutes, 13);
-    assert.equal(outlook.calendarPollIntervalMinutes, 13);
+    assert.equal(outlook.calendarPollIntervalMinutes, 7);
+    assert.equal(outlook.permissions.mailSend, true);
+    assert.equal(outlook.chatPermissions.mailRead, true);
+    assert.equal(outlook.chatPermissions.mailSend, false);
     assert.equal(google.pollIntervalMinutes, 19);
     assert.deepEqual(connector.eventsAfter(0), page);
-    assert.deepEqual(schedule(upgraded.db), baseline);
+    assert.deepEqual(schedule(saved.db), baseline);
     connector.patchAccount(id, { calendarPollIntervalMinutes: 2 });
-  } finally { upgraded.db.close(); }
+  } finally { saved.db.close(); }
   const reopened = openStore(path, f.key);
   t.after(() => reopened.db.close());
   const connector = createConnector({ store: reopened, now: f.now, graph: f.graph, google: f.google });
@@ -329,7 +380,9 @@ test('an HTTP callback wakes an idle Connector and delivers without manual polli
   connector.startPolling();
   const waiting = await subscribe(0);
   const state = connector.startConnect();
-  assert.equal((await api(`outlook/callback?state=${state}&code=read`)).status, 303);
+  const callback = await api(`outlook/callback?state=${state}&code=read`);
+  assert.equal(callback.status, 303);
+  assert.equal(callback.headers.get('location'), '/#connectors/microsoft');
   assert.equal((await waiting.page).events[0].resourceId, 'outlook');
   const { accounts: [account] } = await (await api('accounts')).json();
   assert.equal(account.calendarPollIntervalMinutes, 5);
@@ -371,7 +424,7 @@ test('HTTP long poll wakes every eligible reader only after a durable insert, pr
   f.advance(minute);
   await connector.poll(); // Duplicate: sequence gaps are not new events.
   assert.equal(later.response.writableEnded, false);
-  connector.patchAccount(id, { permissions: { mailRead: false } });
+  connector.patchAccount(id, { consumer: 'ambient', permissions: { mailRead: false } });
   assert.deepEqual(await (await get('?wait=25')).json(), { events: [], cursor: 1 });
   await connector.googleAccounts.poll();
   assert.equal(connector.eventsAfter(1).events[0]?.resourceId, 'gmail');

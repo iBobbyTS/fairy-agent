@@ -45,7 +45,7 @@ function instant(value) {
 function signature(payload) {
   return createHmac('sha256', cursorKey).update(payload).digest();
 }
-export function readCursor(token, scope, query = 'mail query') {
+function readCursor(token, scope, query) {
   if (token === undefined) return undefined;
   try {
     if (typeof token !== 'string' || token.length > 24000) throw new Error();
@@ -65,14 +65,24 @@ export function nextCursor(position, scope) {
   return payload + '.' + signature(payload).toString('base64url');
 }
 
-export function createMailReader({ provider, list, message, thread, attachment, parseAttachment }) {
+export function queryPage(input, client, account, fields, query) {
+  const args = input.input ?? {};
+  const filters = Object.entries(args).filter(([key]) => key !== 'cursor');
+  if (filters.some(([key]) => !fields.includes(key))) {
+    throw new ConnectorError(400, 'Unsupported ' + query + ' field');
+  }
+  const scope = JSON.stringify([client, account.id, account.generation, input.action, input.resourceId,
+    filters.sort(([a], [b]) => a.localeCompare(b))]);
+  return { cursor: readCursor(args.cursor, scope, query), scope };
+}
+
+export function createMailReader({ list, message, thread, attachment, parseAttachment }) {
   return async function read(input, client, account) {
     const args = input.input ?? {};
     const { action } = input;
-    const cursorScope = JSON.stringify([client, account.id, account.generation, action, input.resourceId,
-      Object.entries(args).filter(([key]) => key !== 'cursor').sort(([a], [b]) => a.localeCompare(b))]);
-    const cursor = readCursor(args.cursor, cursorScope);
     if (action === 'search_mail' || action === 'list_recent_mail') {
+      const { cursor, scope } = queryPage(input, client, account,
+        ['query', 'from', 'subject', 'after', 'before', 'folder', 'unread', 'has_attachment', 'limit'], 'mail query');
       const folder = args.folder ?? (action === 'list_recent_mail' ? 'inbox' : 'all');
       if (folder !== 'all' && !Object.hasOwn(folders, folder)) throw new ConnectorError(400, 'Unsupported mail folder');
       const from = field(args.from, 'sender'), subject = field(args.subject, 'subject');
@@ -82,17 +92,17 @@ export function createMailReader({ provider, list, message, thread, attachment, 
       for (const key of ['unread', 'has_attachment']) {
         if (args[key] !== undefined && typeof args[key] !== 'boolean') throw new ConnectorError(400, 'Invalid ' + key);
       }
-      if (action === 'search_mail' && !query && !args.provider_query && !from && !subject && !after && !before &&
+      if (action === 'search_mail' && !query && !from && !subject && !after && !before &&
           args.unread === undefined && args.has_attachment === undefined && args.folder === undefined) {
         throw new ConnectorError(400, 'Provide a search term or filter, or list recent mail');
       }
       const size = args.limit ?? 10;
       if (!Number.isInteger(size) || size < 1 || size > 20) throw new ConnectorError(400, 'Use a page size between 1 and 20');
       const page = await list({ query, from, subject, after, before, folder: folders[folder], unread: args.unread,
-        hasAttachment: args.has_attachment, size, cursor, legacyToken: args.pageToken, legacyQuery: field(args.provider_query, 'provider search query') });
+        hasAttachment: args.has_attachment, size, cursor });
       return { messages: page.messages.filter(item => (!after && !before) || (item.receivedDateTime &&
         (!after || Date.parse(item.receivedDateTime) >= Date.parse(after)) && (!before || Date.parse(item.receivedDateTime) < Date.parse(before)))),
-      next_cursor: nextCursor(page.next, cursorScope), ...(args.provider_query && provider === 'gmail' && { nextPageToken: page.next }) };
+        next_cursor: nextCursor(page.next, scope) };
     }
     if (action === 'read_mails') {
       const ids = args.message_ids ?? (input.resourceId ? [input.resourceId] : []);
@@ -114,8 +124,9 @@ export function createMailReader({ provider, list, message, thread, attachment, 
     if (action === 'read_mail_thread') {
       const id = args.thread_id;
       mailId(id);
+      const { cursor, scope } = queryPage(input, client, account, ['thread_id'], 'mail query');
       const page = await thread(id, cursor);
-      return { threadId: id, messages: page.messages, next_cursor: nextCursor(page.next, cursorScope) };
+      return { threadId: id, messages: page.messages, next_cursor: nextCursor(page.next, scope) };
     }
     if (action === 'read_mail_attachment') {
       mailId(input.resourceId);

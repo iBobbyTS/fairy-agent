@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { localMinute } from './chat-references.mjs';
 import { countTokens } from './dream-tokens.mjs';
 import { DatabaseSync } from 'node:sqlite';
+import { initializeSchema } from './sqlite-schema.mjs';
 import { deadline } from './deadline.mjs';
 import type { Delivery, DreamClient, DreamEvent } from './dream-client.mjs';
 import { chatScope, type Thread, type ThreadStore } from './store.mjs';
@@ -74,28 +75,23 @@ function focusRecent(chats: Map<string, Excerpt>, question: string) {
 // Only live events enter this database. Do not open old memory databases or scan session logs.
 export function dreamJournal(path: string, store: ThreadStore, client?: Pick<DreamClient, 'deliver'>, now = Date.now) {
   const db = new DatabaseSync(path);
-  // Keep the local 14-day window. The new notebook service must never drain the
-  // old deliveries table or infer filing changes from pre-cutover origins.
-  db.exec(`
-    PRAGMA journal_mode=WAL;
-    CREATE TABLE IF NOT EXISTS recent (thread TEXT, branch TEXT, message INTEGER, at INTEGER, text TEXT, summary TEXT,
-      PRIMARY KEY(thread, branch, message));
-    CREATE INDEX IF NOT EXISTS recent_at ON recent(at);
-    CREATE INDEX IF NOT EXISTS recent_branch ON recent(branch, message);
-    CREATE TABLE IF NOT EXISTS topic_origins (thread TEXT PRIMARY KEY, scope TEXT);
-    CREATE TABLE IF NOT EXISTS first_filings (thread TEXT PRIMARY KEY, after_seq INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS summary_deliveries (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT, body TEXT,
-      attempts INTEGER DEFAULT 0, due INTEGER DEFAULT 0, waiting INTEGER DEFAULT 0);
-    CREATE INDEX IF NOT EXISTS summary_thread_order ON summary_deliveries(thread, seq);
-  `);
-  // Existing requests remain usable without reconstructing any earlier answers.
-  if (!db.prepare('PRAGMA table_info(recent)').all().some(column => column.name === 'summary')) {
-    db.exec('ALTER TABLE recent ADD COLUMN summary TEXT');
+  try {
+    initializeSchema(db, `
+      CREATE TABLE recent (thread TEXT, branch TEXT, message INTEGER, at INTEGER, text TEXT, summary TEXT, answer_hash TEXT,
+        PRIMARY KEY(thread, branch, message));
+      CREATE INDEX recent_at ON recent(at);
+      CREATE INDEX recent_branch ON recent(branch, message);
+      CREATE INDEX recent_answer ON recent(answer_hash) WHERE answer_hash IS NOT NULL;
+      CREATE TABLE topic_origins (thread TEXT PRIMARY KEY, scope TEXT);
+      CREATE TABLE first_filings (thread TEXT PRIMARY KEY, after_seq INTEGER NOT NULL);
+      CREATE TABLE summary_deliveries (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT, body TEXT,
+        attempts INTEGER DEFAULT 0, due INTEGER DEFAULT 0, waiting INTEGER DEFAULT 0);
+      CREATE INDEX summary_thread_order ON summary_deliveries(thread, seq);
+    `);
+  } catch (error) {
+    db.close();
+    throw error;
   }
-  if (!db.prepare('PRAGMA table_info(recent)').all().some(column => column.name === 'answer_hash')) {
-    db.exec('ALTER TABLE recent ADD COLUMN answer_hash TEXT');
-  }
-  db.exec('CREATE INDEX IF NOT EXISTS recent_answer ON recent(answer_hash) WHERE answer_hash IS NOT NULL');
   const byAnswer = db.prepare(`SELECT summary FROM recent WHERE answer_hash = ? AND at BETWEEN ? AND ?
     AND text != '' ORDER BY at DESC LIMIT 1`);
   const remember = db.prepare('INSERT OR REPLACE INTO topic_origins VALUES (?, ?)');
@@ -301,7 +297,7 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
     recent(current: Thread, query?: string, scope = chatScope(current)) {
       const active: [string, string, number][] = [];
       for (const thread of store.threads) {
-        if (thread.id === current.id || thread.archived || thread.membership?.source === 'pending' || chatScope(thread) !== scope) continue;
+        if (thread.id === current.id || thread.archived || thread.membership.source === 'pending' || chatScope(thread) !== scope) continue;
         // An edit inherits only the prefix preceding its branch point, not the abandoned suffix.
         let branch = store.defaultBranch(thread);
         let through = Number.MAX_SAFE_INTEGER;
@@ -322,7 +318,7 @@ export function dreamJournal(path: string, store: ThreadStore, client?: Pick<Dre
       if (!rows.length) return '';
       const chats = new Map<string, Excerpt>();
       for (const { thread, summary, ...message } of rows) {
-        // Recheck older journal rows written before the current credential filters.
+        // Apply the current credential filter before exposing any local evidence.
         if (hasCredential(String(message.text))) continue;
         if (isSafeAnswer(summary)) message.answerSummary = summary;
         const id = String(thread);

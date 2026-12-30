@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {decodeText, encodeText, fileKind, filePreview, fileSizeText, isMarkdown, lineEnds, looseText, readsAsText} from '../apps/web/src/text-files.ts';
+import {decodeText, encodeText, fileKind, declaredPreviewKind, fileSizeText, isMarkdown, lineEnds, looseText, readsAsText} from '../apps/web/src/text-files.ts';
 
 const bytes = value => new Uint8Array(Buffer.from(value, 'utf8'));
 
@@ -21,27 +21,11 @@ test('a file is Markdown, text, binary or unknown by its name, and by its type w
   assert.equal(fileKind('blob.xyz', 'image/png'), 'unknown');
 });
 
-test('a stated preview kind shows the file, and an unknown kind is read for text by its content', () => {
-  assert.equal(filePreview('deck', 'application/octet-stream', 'office'), 'office');
-  assert.equal(filePreview('paper', 'text/plain', 'pdf'), 'pdf');
-  assert.equal(filePreview('clip', undefined, 'video'), 'video');
-  assert.equal(filePreview('report', 'application/octet-stream', 'image'), 'image');
-  assert.equal(filePreview('notes', 'application/octet-stream', 'text'), 'text');
-  // A kind that is not one the service names is no kind at all.
-  assert.equal(filePreview('report.pdf', undefined, 'docx'), 'pdf');
-  // Older data states none: the type and the name decide as before.
-  assert.equal(filePreview('chart.png', 'image/png'), 'image');
-  assert.equal(filePreview('paper.pdf', undefined), 'pdf');
-  assert.equal(filePreview('deck.pptx', undefined), 'office');
-  assert.equal(filePreview('notes.txt', undefined), 'text');
-  assert.equal(filePreview('archive.zip', undefined), 'binary');
-  assert.equal(filePreview('blob.xyz', undefined), 'unknown');
-  // Unknown is content: a name that reads like that of a binary file is read too. A text kind is shown as text.
-  assert.equal(filePreview('payload.dat', 'application/octet-stream', 'unknown'), 'unknown');
-  assert.equal(filePreview('payload.dat', 'application/octet-stream'), 'binary');
-  assert.equal(filePreview('data.json', 'application/octet-stream', 'unknown'), 'text');
-  assert.equal(filePreview('notes.txt', 'application/octet-stream', 'image'), 'image');
-  assert.equal(filePreview('photo.png', 'application/octet-stream', 'text'), 'text');
+test('only declared preview kinds are accepted, including unknown for content probing', () => {
+  for (const kind of ['office', 'pdf', 'video', 'audio', 'image', 'text', 'unknown']) {
+    assert.equal(declaredPreviewKind(kind), kind);
+  }
+  for (const kind of [undefined, null, 'docx', 'binary', '']) assert.equal(declaredPreviewKind(kind), undefined);
 });
 
 test('bytes are text in their encoding with the byte order mark kept, or are not text at all', () => {

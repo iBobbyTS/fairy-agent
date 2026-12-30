@@ -27,12 +27,12 @@ CLIENT_ROOT = Path("/etc/chat-executor/client-releases")
 EXECUTOR_DEFAULT = "      CHAT_EXEC_ENABLED: ${CHAT_EXEC_ENABLED:-1}\n"
 
 
-def bundle_files(bundle):
-    # Release archives predating the optional overlay have the original three templates.
-    path = bundle / INTEROP
-    if path.is_symlink():
-        raise ValueError("Invalid interop template.")
-    return BUILD_FILES if path.exists() else tuple(name for name in BUILD_FILES if name != INTEROP)
+def check_templates(directory):
+    # Service networking is only valid in the dedicated overlay.
+    for name in COMPOSE[:3]:
+        path = directory / name
+        if path.is_file() and any("fairy-services" in line.partition("#")[0] for line in path.read_text().splitlines()):
+            raise ValueError("Merged Fairy network configuration is not supported; use compose.interop.yaml.")
 
 
 def interop_env(project):
@@ -54,11 +54,12 @@ def interop_env(project):
 
 
 def prepare_interop(project, bundle, candidate, installed):
-    # The 2026-12-15 installation has the network folded into compose.nas.yaml.
     # Only the operator-owned file opts in. Never infer opt-in from shell secrets.
     private = project / ".env.interop"
+    if "fairy-services" in (installed or {}).get("networks", {}) and not (project / INTEROP).is_file():
+        raise ValueError("Refusing to disconnect Fairy services or upgrade a merged network configuration.")
     if not private.exists() and not private.is_symlink():
-        if (project / INTEROP).exists() or "fairy-services" in (installed or {}).get("networks", {}):
+        if (project / INTEROP).exists():
             raise ValueError("Refusing to disconnect installed Fairy services: missing .env.interop.")
         return
     interop_env(project)
@@ -207,8 +208,10 @@ def has_relay(config):
 
 def preflight(project, snapshot, network):
     config = render_config(project, snapshot)
-    if (snapshot / INTEROP).is_file() or "fairy-services" in config["services"]["chat"].get("networks", {}):
+    if (snapshot / INTEROP).is_file():
         check_interop(config)
+    elif "fairy-services" in config["services"]["chat"].get("networks", {}):
+        raise ValueError("Fairy network requires a separate compose.interop.yaml.")
     chat = config["services"]["chat"]
     flag = executor_flag(config)
     if (snapshot / COMPOSE[2]).is_file():
@@ -281,22 +284,18 @@ def checked_release(state, previous):
         if path.is_symlink() or ((name in COMPOSE[:2] or path.exists()) and not path.is_file()):
             raise ValueError("The saved NAS Chat release is incomplete.")
     metadata = previous / "images.json"
-    # A separate overlay cannot silently disappear on rollback. Legacy merged snapshots
-    # predate this manifest and contain no separate interop file.
-    if (previous / INTEROP).exists() or (previous / "SHA256SUMS").exists():
-        verify_manifest(previous, [name for name in COMPOSE if (previous / name).is_file()])
-    images = None
-    if metadata.is_symlink() or (metadata.exists() and not metadata.is_file()):
-        raise ValueError("The saved NAS Chat release has an unexpected images.json.")
-    if metadata.is_file():
-        try:
-            images = json.loads(metadata.read_text())
-        except ValueError:
-            raise ValueError("Invalid rollback image inventory.") from None
-        if not isinstance(images, dict) or set(images) != set(SERVICES):
-            raise ValueError("Invalid rollback image inventory.")
-        for digest in images.values():
-            image_id(digest)
+    verify_manifest(previous, [name for name in COMPOSE if (previous / name).is_file()])
+    check_templates(previous)
+    if metadata.is_symlink() or not metadata.is_file():
+        raise ValueError("Missing or unexpected images.json in the saved NAS Chat release.")
+    try:
+        images = json.loads(metadata.read_text())
+    except ValueError:
+        raise ValueError("Invalid rollback image inventory.") from None
+    if not isinstance(images, dict) or set(images) != set(SERVICES):
+        raise ValueError("Invalid rollback image inventory.")
+    for digest in images.values():
+        image_id(digest)
     return previous, images
 
 
@@ -316,7 +315,7 @@ def running_release(state, running):
         saved, images = previous_release(state)
     except ValueError:
         return None
-    if not images or images["chat"] != running:
+    if images["chat"] != running:
         return None
     return saved, images
 
@@ -368,13 +367,11 @@ def publish_previous(state, source, images):
     # Keep links as links so the checks below reject them instead of silently
     # publishing whatever they point at.
     shutil.copytree(source, target, symlinks=True)
-    if images is not None:
-        save_json(target / "images.json", images)
-    if (target / INTEROP).is_file():
-        paths = [target / name for name in COMPOSE if (target / name).is_file()]
-        if any(path.is_symlink() for path in paths):
-            raise ValueError("Unexpected link in saved Compose files.")
-        atomic(target / "SHA256SUMS", "".join(f"{hash_file(p)}  {p.name}\n" for p in paths).encode())
+    save_json(target / "images.json", images)
+    paths = [target / name for name in COMPOSE if (target / name).is_file()]
+    if any(path.is_symlink() for path in paths):
+        raise ValueError("Unexpected link in saved Compose files.")
+    atomic(target / "SHA256SUMS", "".join(f"{hash_file(p)}  {p.name}\n" for p in paths).encode())
     # Check the target before it can be named, then put its files, its own
     # directory and its parent on disk so a crash right after the cutover still
     # finds a complete release.
@@ -421,6 +418,7 @@ def rollout(project, state, candidate, expected_images=None, *, restoring=False)
     with tempfile.TemporaryDirectory(prefix=".transition-", dir=state) as temp:
         old = Path(temp) / "previous"
         snapshot(project, old)
+        check_templates(old)
         config, flag = preflight(project, candidate, network)
         for service in SERVICES:
             actual = nas_image_id(config["services"][service]["image"])
@@ -500,13 +498,26 @@ def rollout(project, state, candidate, expected_images=None, *, restoring=False)
 
 
 def apply(project, state, bundle):
-    if any((bundle / name).exists() or (bundle / name).is_symlink() for name in ("build.json", "SHA256SUMS")):
-        # The archive is verified and loaded separately. Recheck the config
-        # files in the actual bundle received by the application host.
-        verify_manifest(bundle, bundle_files(bundle), omit_files=(ARCHIVE,))
+    # Image uploads transfer the archive separately. Configuration bundles
+    # from assemble.py include client TLS exactly when setting a VMM origin.
+    build = bundle / "build.json"
+    tls = bundle / "tls"
+    if tls.is_symlink():
+        raise ValueError("Unexpected TLS directory link.")
+    if build.exists() or build.is_symlink():
+        verify_manifest(bundle, BUILD_FILES, omit_files=(ARCHIVE,))
+    else:
+        paths = ["nas.json", *COMPOSE]
+        if tls.is_dir():
+            paths.extend(f"tls/{name}" for name in TLS_FILES)
+        verify_manifest(bundle, paths)
+    check_templates(bundle)
+    check_templates(project)
     data = json.loads((bundle / "nas.json").read_text())
     if not isinstance(data, dict) or set(data) - {"release", "imageIds", "vmmUrl", "chatUid", "poolUrl"}:
         raise ValueError("Unexpected NAS release field.")
+    if bool(data.get("vmmUrl")) != tls.is_dir() or (tls.is_dir() and build.exists()):
+        raise ValueError("A VMM origin requires a configuration bundle with client TLS.")
     release = release_name(data["release"])
     images = data["imageIds"]
     if set(images) != set(SERVICES):

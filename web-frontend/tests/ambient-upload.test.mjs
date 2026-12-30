@@ -9,7 +9,7 @@ import {requestJson} from '../apps/web/src/ambient-api.ts';
 test('an uploaded file is sent by the revision that was uploaded', () => {
   assert.deepEqual(uploadedArtifact({id: 'catalog-id', revisionId: 'uploaded-revision'}),
     {kind: 'file', id: 'uploaded-revision'});
-  assert.deepEqual(uploadedArtifact({id: 'legacy-id'}), {kind: 'file', id: 'legacy-id'});
+  assert.throws(() => uploadedArtifact({id: 'catalog-id'}), /Missing file revision/);
   assert.deepEqual(uploadedTarget({id: 'catalog-id', revisionId: 'uploaded-revision', name: 'report.pdf',
     mediaType: 'application/pdf'}),
   {kind: 'file', id: 'uploaded-revision', title: 'report.pdf', mediaType: 'application/pdf'});

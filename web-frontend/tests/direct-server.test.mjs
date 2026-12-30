@@ -6,7 +6,7 @@ import {once} from 'node:events';
 import http from 'node:http';
 import https from 'node:https';
 import worker from '../services/gateway/src/index.ts';
-import {ticketVerifier} from '../services/gateway/src/direct.ts';
+import {issueTicket, ticketVerifier} from '../services/gateway/src/direct.ts';
 import {directServer} from '../services/gateway/direct-server.mjs';
 
 const portal = 'https://fairy.example.test';
@@ -18,10 +18,10 @@ let tunnel = 0;
 const env = {
   APP_HOST:'fairy.example.test', DSH_DEVICE_HOST:'code.example.test', DSH_FORWARD_HOST:'forward.example.test',
   PC1:{fetch(){tunnel++; throw Error('unexpected VPC request');}}, BRIDGE_KEY_PC1:'private-bridge',
-  FAIRY_DIRECT_ORIGINS:JSON.stringify({'code:pc1':direct}), FAIRY_DIRECT_ACCESS_AUD:'fairy',
+  FAIRY_DIRECT_ORIGINS:JSON.stringify({'code:pc1:lan':direct}), FAIRY_DIRECT_ACCESS_AUD:'fairy',
   FAIRY_DIRECT_SIGNING_JWK:JSON.stringify(keys.privateKey.export({format:'jwk'})),
 };
-function sign(nonce,context=ctx,target='code:pc1',origin=portal) {
+function sign(nonce,context=ctx,target='code:pc1:lan',origin=portal) {
   return worker.fetch(new Request(portal+'/api/direct/ticket',{method:'POST',
     headers:{origin,'content-type':'Application/JSON ; charset=UTF-8'},body:JSON.stringify({target,nonce}),
   }),env,context);
@@ -37,14 +37,21 @@ test('Portal bootstrap does not probe VPC; only the configured Access applicatio
   assert.equal((await sign(nonce,{})).status,403);
   assert.equal((await sign(nonce,{access:{...ctx.access,aud:'wrong'}})).status,403);
   assert.equal((await sign(nonce,{access:{...ctx.access,getIdentity:async()=>undefined}})).status,403);
-  assert.equal((await sign(nonce,ctx,'code:mac1')).status,403);
-  assert.equal((await sign(nonce,ctx,'code:pc1',direct)).status,403);
+  assert.equal((await sign(nonce,ctx,'code:mac1:lan')).status,403);
+  assert.equal((await sign(nonce,ctx,'code:pc1:lan',direct)).status,403);
   await worker.fetch(new Request(portal),{...env,FAIRY_DIRECT_ORIGINS:undefined},ctx);
   assert.equal(tunnel,0);
 });
 
 test('LAN and VPN have separate audiences, hosts and CSP entries',async()=>{
   const lan = 'https://pc1.lan.example.test:9443', vpn = 'https://pc1.vpn.example.test:9443';
+  await assert.rejects(directServer({id:'pc1',origin:direct,portal,bridgeKey:'fixture',publicKey}), /Invalid private route/);
+  await assert.rejects(worker.fetch(new Request(portal), {...env, FAIRY_DIRECT_ORIGINS:JSON.stringify({'code:pc1':direct})}, ctx), /Invalid private route/);
+  await assert.rejects(ticketVerifier(publicKey, portal, lan, 'code:pc1'), /Invalid private target/);
+  const noRoute = await issueTicket(new Request(portal + '/api/direct/ticket', {method:'POST',
+    headers:{origin:portal,'content-type':'application/json'}, body:JSON.stringify({target:'code:pc1',nonce:'x'.repeat(43)}),
+  }),new Map([['code:pc1',lan]]),async()=>({subject:'operator',key:JSON.parse(env.FAIRY_DIRECT_SIGNING_JWK)}));
+  assert.equal(noRoute.status,403);
   const origins = {'code:pc1:lan':lan, 'code:pc1:vpn':vpn};
   const config = {...env,FAIRY_DIRECT_ORIGINS:JSON.stringify(origins)};
   const page = await worker.fetch(new Request(portal),config,ctx);
@@ -67,10 +74,10 @@ test('LAN and VPN have separate audiences, hosts and CSP entries',async()=>{
 test('tickets are origin-, target-, nonce- and time-bound and consumed exactly once',async t=>{
   let now = Date.now();
   t.mock.method(Date,'now',()=>now);
-  const verifier = await ticketVerifier(publicKey,portal,direct,'code:pc1');
+  const verifier = await ticketVerifier(publicKey,portal,direct,'code:pc1:lan');
   const nonce = verifier.challenge();
   const {ticket} = await (await sign(nonce)).json();
-  for (const args of [[portal,direct,'code:mac1'],[direct,portal,'code:pc1'],[portal,direct,'code:pc1']]) {
+  for (const args of [[portal,direct,'code:mac1:lan'],[direct,portal,'code:pc1:lan'],[portal,direct,'code:pc1:lan']]) {
     const other = await ticketVerifier(publicKey,...args);
     assert.equal(await other.redeem(ticket),undefined);
   }
@@ -100,7 +107,7 @@ test('verified HTTPS listener isolates the Portal controls, Code, WebSocket and 
     t.after(()=>{server.close();server.closeAllConnections();});
     return server.address().port;
   }
-  const port = await run(await directServer({id:'pc1',origin:direct,portal,bridgeKey:'private-bridge',
+  const port = await run(await directServer({id:'pc1',route:'lan',origin:direct,portal,bridgeKey:'private-bridge',
     publicKey,port:await run(bridge),tls:{cert,key:pem}}));
   function call(path,headers={},body) {
     return new Promise((resolve,reject)=>{

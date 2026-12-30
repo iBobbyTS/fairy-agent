@@ -1,3 +1,4 @@
+import { createResourceCatalog } from '../dist/host/resource-catalog.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -41,8 +42,10 @@ test('project source handles are separate from chat attachments and respect live
     fileHostPath: ref => ref.path,
   };
   const projectPath = join(directory, 'project-sources');
-  const sources = createProjectSources(projectPath, storage, store);
-  const ordinaryFiles = createFiles(join(directory, 'attachments'), storage);
+  const catalog = createResourceCatalog(':memory:');
+  t.after(() => catalog.close());
+  const sources = createProjectSources(projectPath, storage, store, catalog);
+  const ordinaryFiles = createFiles(join(directory, 'attachments'), storage, catalog);
   const bytes = Buffer.from('项目专属资料');
   function upload() {
     return Object.assign(new EventEmitter(), {
@@ -68,10 +71,10 @@ test('project source handles are separate from chat attachments and respect live
   assert.throws(() => sources.info(other.id, uploaded.id), { status: 404 });
   assert.deepEqual(sources.workspaceFile('second-chat', uploaded.id), uploaded);
   assert.equal(sources.workspaceFile('group-chat', uploaded.id), undefined);
-  assert.deepEqual(await sources.readText('moves', uploaded.id, 0), { text: '项目专属资料', nextOffset: null });
-  assert.throws(() => sources.readBytes('other-chat', uploaded.id), { status: 404 });
+  assert.deepEqual(await sources.indexedRevision(uploaded.id).readText(0), { text: '项目专属资料', nextOffset: null });
+  assert.equal(sources.workspaceFile('other-chat', uploaded.id), undefined);
 
-  const restored = createProjectSources(projectPath, storage, new ThreadStore(join(directory, 'threads.json')));
+  const restored = createProjectSources(projectPath, storage, new ThreadStore(join(directory, 'threads.json')), catalog);
   assert.deepEqual(restored.list(first.id), [uploaded]);
   store.assign(moves.id, other.id);
   assert.equal(await snapshot('moves'), '');
@@ -86,14 +89,16 @@ test('project source handles are separate from chat attachments and respect live
   sources.remove(first.id, uploaded.id);
   assert.equal(await snapshot('second-chat'), '');
   assert.deepEqual(sources.list(first.id), []);
-  assert.throws(() => sources.readText('second-chat', uploaded.id, 0), { status: 404 });
+  assert.equal(sources.workspaceFile('second-chat', uploaded.id), undefined);
+  assert.equal(sources.indexedRevision(uploaded.id), undefined);
 });
 
 test('local resource text uses normalized literal matches and only searches supplied files', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'agent-chat-file-index-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const first = { id: randomUUID(), name: '采购记录.txt' };
-  const other = { id: randomUUID(), name: '独立项目.txt' };
+  const file = (name, id = randomUUID()) => ({ id, name, resourceId: randomUUID(), revisionId: id, bytes: 12, mediaType: 'text/plain' });
+  const first = file('采购记录.txt');
+  const other = file('独立项目.txt');
   const index = createResourceIndex(join(directory, 'index.sqlite'), {
     async load(file, offset) {
       if (file.id === other.id) return { items: [{ location: 'Page 5', text: '其他报价 蓝色型号 AB-12' }], next: null };
@@ -109,8 +114,8 @@ test('local resource text uses normalized literal matches and only searches supp
   }
   assert.equal(index.status(first.id).indexStatus, 'ready');
   assert.equal(index.status(other.id).indexStatus, 'ready');
-  const hits = await index.search([first], '蓝色型号 AB-12', 6, signal, true);
+  const hits = await index.search([first], '蓝色型号 AB-12', 6, signal, 'exact_text');
   assert.deepEqual(hits.map(({ id, location }) => ({ id, location })), [{ id: first.id, location: 'Byte 12' }]);
-  assert.deepEqual(await index.search([first], '其他报价', 6, signal, true), []);
+  assert.deepEqual(await index.search([first], '其他报价', 6, signal, 'exact_text'), []);
   await index.close();
 });

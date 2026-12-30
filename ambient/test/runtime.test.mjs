@@ -44,7 +44,7 @@ test('the first deadline moves on edit; disabled and removed schedules never fir
 });
 
 test('cursor subscription wakes on commit, resumes from persisted cursor and aborts on pause', async t => {
-  const source = { id: 'work:calendar', kind: 'calendar' };
+  const source = { id: 'work:calendar', kind: 'calendar', provider: 'outlook', readEnabled: true };
   const requests = [], seen = [];
   const { service, owner, store } = setup(t, {
     async classify({ context }) { seen.push(context.history); return { decision: 'ask', summary: 'Check' }; },
@@ -123,7 +123,7 @@ test('a child leaves the main conversation available, cannot post or write, and 
 });
 
 test('waiting on the classifier never occupies the main session and stale decisions cannot execute', async t => {
-  const source = { id: 'work:calendar', kind: 'calendar' };
+  const source = { id: 'work:calendar', kind: 'calendar', provider: 'outlook', readEnabled: true };
   const gate = Promise.withResolvers();
   const calls = [];
   const { service, owner } = setup(t, {
@@ -148,7 +148,7 @@ test('waiting on the classifier never occupies the main session and stale decisi
 
 for (const outcome of ['completed', 'failed', 'interrupted']) {
   test(`background run (${outcome}) keeps its delivered notification searchable after restart`, async t => {
-    const source = { id: 'work:calendar', kind: 'calendar' };
+    const source = { id: 'work:calendar', kind: 'calendar', provider: 'outlook', readEnabled: true };
     const notice = 'The Orchid meeting moved.';
     const runs = [];
     const histories = [];

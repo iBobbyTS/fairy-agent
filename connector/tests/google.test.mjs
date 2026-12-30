@@ -52,7 +52,7 @@ function fixture(api) {
   });
   const connector = createConnector({ store, google, now: () => time });
   async function connect(provider, accountId, write, code = 'read') {
-    const state = new URL(connector.googleAccounts.startConnect(provider, accountId, write)).searchParams.get('state');
+    const state = new URL(connector.googleAccounts.startConnect(provider, accountId, write, undefined, write && 'ambient')).searchParams.get('state');
     return connector.googleAccounts.finishConnect(provider === 'google' ? 'gmail' : provider, { state, code });
   }
   return { connector, store, connect, at: delta => { time = start + delta; } };
@@ -77,10 +77,12 @@ test('Google OAuth callback state is provider-bound; Chat only accepts read oper
   assert.equal((await call('google-chat/callback' + query)).headers.get('location'), '/?connector=error#connectors/google');
   const [source] = connector.sources();
   assert.equal(source.provider, 'google-chat');
-  assert.equal((await connector.runAction({ sourceId: source.id, action: 'list_chat_spaces' })).spaces.length, 1);
-  await assert.rejects(connector.runAction({ sourceId: source.id, action: 'reply_mail' }), { status: 403 });
-  connector.patchAccount(source.accountId, { permissions: { chatRead: false } });
-  await assert.rejects(connector.runAction({ sourceId: source.id, action: 'list_chat_spaces' }), { status: 403 });
+  assert.equal((await connector.runAction({ sourceId: source.id, action: 'list_conversations' })).conversations.length, 1);
+  for (const action of ['list_chat_spaces', 'read_chat_message', 'send_mail']) {
+    await assert.rejects(connector.runAction({ sourceId: source.id, action, resourceId: space.name + '/messages/test' }), { status: 403 });
+  }
+  connector.patchAccount(source.accountId, { consumer: 'ambient', permissions: { chatRead: false } });
+  await assert.rejects(connector.runAction({ sourceId: source.id, action: 'list_conversations' }), { status: 403 });
 });
 
 test('Google bulk authorization requests all read scopes and supports linking a declined service later', async () => {
@@ -123,7 +125,7 @@ test('Chat pages use a stable time window; Gmail recovers an expired history cur
     if (path === 'spaces') return { spaces: [space] };
     if (path === space.name + '/messages') {
       assert.match(params.filter, /createTime > ".+" AND createTime < ".+"/);
-      return params.pageToken ? { messages: [message('new-two', 1_500)] }
+      return params.pageToken ? { messages: [{ ...message('new-two', 1_500), thread: { name: space.name + '/threads/root' } }] }
         : { messages: [message('old', -1), message('new-one', 1_000)], nextPageToken: 'second' };
     }
     if (path === 'profile') return { historyId: history };
@@ -144,6 +146,11 @@ test('Chat pages use a stable time window; Gmail recovers an expired history cur
     await connector.googleAccounts.poll();
     assert.deepEqual(connector.eventsAfter(0).events.map(item => item.resourceId).sort(),
       ['new', space.name + '/messages/new-one', space.name + '/messages/new-two'].sort());
+    const { data, resourceId } = connector.eventsAfter(0).events.find(event => event.resourceId.endsWith('/messages/new-two'));
+    assert.equal(data.messageId, resourceId);
+    assert.equal(data.conversationId, space.name);
+    assert.equal(data.threadId, space.name + '/threads/root');
+    for (const key of ['id', 'thread', 'space']) assert.equal(Object.hasOwn(data, key), false);
     history = '20';
     at(6 * 60_000);
     await connector.googleAccounts.poll();
@@ -163,13 +170,17 @@ test('Gmail compose authorization and automatic sending remain independent', asy
   try {
     const gmail = await connect('gmail');
     const sourceId = gmail.sources[0].id;
-    const input = { sourceId, resourceId: 'new', requestId: 'abc', input: { text: 'Reply' } };
-    assert.throws(() => connector.patchAccount(gmail.id, { permissions: { mailSend: true } }), { status: 409 });
+    const input = { sourceId, resourceId: 'new', requestId: 'abc', input: { mode: 'reply', text: 'Reply' } };
+    assert.throws(() => connector.googleAccounts.startConnect('gmail', gmail.id, 'draft'), { status: 400 });
+    assert.throws(() => connector.patchAccount(gmail.id, { consumer: 'ambient', permissions: { mailSend: true } }), { status: 409 });
     await connect('gmail', gmail.id, 'draft', 'compose');
-    const drafted = await connector.runAction({ ...input, action: 'draft_reply' });
+    for (const action of ['read_mail', 'draft_reply', 'reply_mail']) {
+      await assert.rejects(connector.runAction({ ...input, action, input: { text: 'Reply' } }), { status: 403 });
+    }
+    const drafted = await connector.runAction({ ...input, action: 'create_mail_draft' });
     assert.equal(drafted.status, 'drafted');
-    await connector.runAction({ ...input, action: 'draft_reply' });
-    await assert.rejects(connector.runAction({ ...input, action: 'reply_mail', eventId: 'unknown' }), { status: 403 });
+    await connector.runAction({ ...input, action: 'create_mail_draft' });
+    await assert.rejects(connector.runAction({ ...input, action: 'send_mail', eventId: 'unknown' }), { status: 403 });
     assert.deepEqual(writes, ['drafts']);
     assert.equal(connector.sources()[0].allowAutoReply, false);
   } finally {
@@ -202,7 +213,7 @@ test('Gmail event replies stay on the triggering message and thread', async () =
   try {
     const initial = await connect('gmail');
     const gmail = await connect('gmail', initial.id, 'draft', 'compose');
-    connector.patchAccount(gmail.id, { permissions: { mailSend: true } });
+    connector.patchAccount(gmail.id, { consumer: 'ambient', permissions: { mailSend: true } });
     at(3_000);
     await connector.googleAccounts.poll();
     const events = connector.eventsAfter(0).events.filter(item => item.eventType === 'mail.received');
@@ -275,7 +286,7 @@ test('Chat-scoped routes and Gmail OAuth step-up isolate the two permission colu
   assert.equal(updated.chatPermissions.mailDraft, true);
   assert.equal(updated.chatPermissions.mailSend, false);
   assert.equal(updated.permissions.mailDraft, false);
-  connector.patchAccount(account.id, {permissions: {mailRead: false}});
+  connector.patchAccount(account.id, { consumer: 'ambient', permissions: {mailRead: false}});
   connector.patchAccount(account.id, {consumer: 'chat', permissions: {mailRead: true}});
   assert.equal((await call('/internal/chat/v1/actions', chatToken, input)).status, 200);
   assert.equal((await call('/internal/v1/actions', token, {...input, consumer: 'chat'})).status, 403);
@@ -316,7 +327,11 @@ test('Gmail reads recent mail, paged search, batched bodies, threads and attachm
   const account = await connect('gmail');
   const sourceId = account.sources[0].id;
   const run = (action, input = {}, client = 'ambient', resourceId) => connector.runAction({ sourceId, action, input, resourceId }, client);
+  await assert.rejects(run('search_mail', { provider_query: 'in:anywhere' }), { status: 400 });
+  await assert.rejects(run('list_recent_mail', { pageToken: 'provider-page' }), { status: 400 });
+  assert.deepEqual(calls, []);
   const recent = await run('list_recent_mail', { unread: true });
+  assert.equal(Object.hasOwn(recent, 'nextPageToken'), false);
   assert.match(calls[0][1].q, /in:inbox is:unread/);
   assert.equal(recent.messages[0].threadId, 'thread');
   assert.equal(recent.messages[0].body, undefined);
@@ -343,7 +358,7 @@ test('Gmail reads recent mail, paged search, batched bodies, threads and attachm
   const attachment = await run('read_mail_attachment', { attachment_id: messages[0].attachments[0].id }, 'chat', 'five');
   assert.equal(attachment.body, fileData.toString());
   await assert.rejects(run('read_mail_attachment', { attachment_id: 'other-file' }, 'chat', 'five'), { status: 404 });
-  connector.patchAccount(account.id, { permissions: { mailRead: false } });
+  connector.patchAccount(account.id, { consumer: 'ambient', permissions: { mailRead: false } });
   await assert.rejects(run('read_mail_thread', { thread_id: 'thread' }), { status: 403 });
   assert.equal((await run('list_recent_mail', {}, 'chat')).messages.length, 1);
 });
@@ -391,6 +406,7 @@ test('Gmail replies and updated drafts preserve Reply-To, References and thread 
   await assert.rejects(run('send_mail', 'original', { mode: 'reply', text: 'Denied' }), { status: 403 });
   const created = await run('create_mail_draft', 'original', { mode: 'reply_all', text: 'Draft' });
   assert.equal(created.draftId, 'draft-1');
+  assert.equal(Object.hasOwn(created, 'id'), false);
   assert.equal(created.threadId, 'thread');
   const parse = message => simpleParser(Buffer.from(message.raw, 'base64url'));
   const reply = await parse(draft.message);
@@ -432,11 +448,11 @@ test('Gmail replies and updated drafts preserve Reply-To, References and thread 
   assert.match(forward.text, /For your review[\s\S]+Original body/);
   assert.equal(forward.attachments[0].content.toString(), 'Original attachment');
   // Ambient sends with the same permission as Chat: an existing draft, a new message, a reply, or a forward.
-  connector.patchAccount(gmail.id, { permissions: { mailSend: true } });
+  connector.patchAccount(gmail.id, { consumer: 'ambient', permissions: { mailSend: true } });
   assert.equal((await run('send_mail_draft', created.draftId, undefined, 'ambient-send', 'ambient')).status, 'accepted');
   await run('send_mail', 'original', { mode: 'forward', to: ['ambient@example.test'], text: 'For the team' }, 'ambient-forward', 'ambient');
   assert.match((await parse(calls.at(-1).body)).text, /For the team[\s\S]+Original body/);
-  connector.patchAccount(gmail.id, { permissions: { mailSend: false } });
+  connector.patchAccount(gmail.id, { consumer: 'ambient', permissions: { mailSend: false } });
   await assert.rejects(run('send_mail_draft', created.draftId, undefined, 'ambient-off', 'ambient'), { status: 403 });
 });
 
@@ -469,7 +485,8 @@ test('Google Chat lists, searches, reads context and threads, and authorizes att
       }
       if (params.filter?.includes('<')) return { messages: [message('prior', 1000)] };
       if (params.filter?.includes('>')) return { messages: [message('later', 3000)] };
-      return { messages: [anchor] };
+      if (params.pageToken === 'more') return { messages: [message('older', 1000)] };
+      return { messages: [anchor], nextPageToken: 'more' };
     }
     if (path === anchor.name) return anchor;
     if (path === space.name + '/messages/missing') throw new ProviderError(404, 'not_found');
@@ -486,30 +503,44 @@ test('Google Chat lists, searches, reads context and threads, and authorizes att
   t.after(() => store.db.close());
   const account = await connect('google-chat');
   const sourceId = account.id + ':chat';
-  const run = (action, input) => connector.runAction({ action, sourceId, input });
+  const run = (action, input, resourceId) => connector.runAction({ action, sourceId, input, resourceId });
   const list = await run('list_conversations', { type: 'direct' });
   assert.equal(list.conversations[0].name, 'Alex');
   assert.equal((await run('list_conversations', { type: 'direct', cursor: list.next_cursor })).conversations.length, 0);
   await assert.rejects(run('list_conversations', { type: 'group', cursor: list.next_cursor }), { status: 400 });
   assert.equal((await run('list_conversations', { participant: 'alex@example.test' })).conversations[0].participants[0].id, 'users/alex@example.test');
-  assert.equal((await run('list_chat_messages', { conversation_id: space.name })).messages[0].text.length, 600);
+  const conversation = { conversation_id: space.name };
+  await assert.rejects(run('list_chat_messages', { ...conversation, pageToken: 'more' }), { status: 400 });
+  const first = await run('list_chat_messages', conversation);
+  assert.equal(first.messages[0].text.length, 600);
+  assert.equal(first.messages[0].messageId, anchor.name);
+  assert.equal(first.messages[0].conversationId, space.name);
+  assert.equal(first.messages[0].threadId, anchor.thread.name);
+  for (const key of ['id', 'thread', 'space']) assert.equal(Object.hasOwn(first.messages[0], key), false);
+  assert.equal(Object.hasOwn(first, 'nextPageToken'), false);
+  assert.ok(first.next_cursor && first.next_cursor !== 'more');
+  const second = await run('list_chat_messages', { ...conversation, cursor: first.next_cursor });
+  assert.equal(second.messages[0].messageId, space.name + '/messages/older');
+  assert.equal(second.next_cursor, null);
   const search = await run('search_chat_messages', { query: 'ship', after: '2026-01-01T00:00:00Z', conversation_id: space.name, sender: 'users/123' });
   assert.equal(search.messages[0].messageId, anchor.name);
   assert.match(search.coverage, /muted/);
   const batched = await run('read_chat_messages', { message_ids: [anchor.name, space.name + '/messages/missing'] });
   assert.equal(batched.messages[0].nextBodyOffset, 2400);
   assert.equal(batched.messages[1].error, 'message_not_found');
-  const context = await run('read_chat_messages', { message_id: anchor.name, body_offset: 2400, context: 1 });
+  assert.equal(batched.messages[1].messageId, space.name + '/messages/missing');
+  await assert.rejects(run('read_chat_messages', { message_id: anchor.name }), { status: 400 });
+  const context = await run('read_chat_messages', { body_offset: 2400, context: 1 }, anchor.name);
   assert.equal(context.messages[0].text.length, 600);
-  assert.equal(context.context.before[0].id, 'spaces/abc/messages/prior');
-  assert.equal(context.context.after[0].id, 'spaces/abc/messages/later');
+  assert.equal(context.context.before[0].messageId, 'spaces/abc/messages/prior');
+  assert.equal(context.context.after[0].messageId, 'spaces/abc/messages/later');
   assert.equal((await run('read_chat_thread', { thread_id: anchor.thread.name })).messages.length, 2);
-  assert.equal((await run('read_chat_attachment', { message_id: anchor.name, attachment_id: attachment })).body, 'attachment text');
-  assert.equal((await run('read_chat_attachment', { message_id: anchor.name, attachment_id: driveAttachment })).status, 'drive_access_required');
+  assert.equal((await run('read_chat_attachment', { attachment_id: attachment }, anchor.name)).body, 'attachment text');
+  assert.equal((await run('read_chat_attachment', { attachment_id: driveAttachment }, anchor.name)).status, 'drive_access_required');
   const withDrive = await connect('google-chat', account.id, undefined, 'drive');
   assert.equal(withDrive.id, account.id);
-  assert.equal((await run('read_chat_attachment', { message_id: anchor.name, attachment_id: driveAttachment })).body, 'drive text');
-  await assert.rejects(run('read_chat_attachment', { message_id: anchor.name, attachment_id: 'spaces/abc/messages/another/attachments/att' }), { status: 400 });
+  assert.equal((await run('read_chat_attachment', { attachment_id: driveAttachment }, anchor.name)).body, 'drive text');
+  await assert.rejects(run('read_chat_attachment', { attachment_id: 'spaces/abc/messages/another/attachments/att' }, anchor.name), { status: 400 });
   await assert.rejects(connector.runAction({ action: 'search_chat_messages', sourceId, input: { query: 'ship' } }, 'chat'), { status: 403 });
 });
 
@@ -586,7 +617,7 @@ test('Gmail owner edits and sends an existing rich reply with attachments, then 
   assert.deepEqual(revised.attachments.map(file => file.name).sort(), ['result.pdf', 'signature.png']);
   await assert.rejects(run('update_mail_draft', { version: opened.version, html: '<p>Stale edit</p>' }), { status: 409 });
   await assert.rejects(run('send_mail_draft'), { status: 403 });
-  connector.patchAccount(account.id, { permissions: { mailDraft: false, mailSend: false } });
+  connector.patchAccount(account.id, { consumer: 'ambient', permissions: { mailDraft: false, mailSend: false } });
   assert.equal((await owner('send', { version: revised.version, requestId: 'manual-send' })).status, 'pending');
   assert.equal((await owner('send', { version: revised.version, requestId: 'same-click-retried' })).status, 'pending');
   connector.patchAccount(account.id, { consumer: 'chat', permissions: { mailSend: true } });
@@ -634,7 +665,7 @@ test('a rejected draft send is reported as unsent while an unconfirmed send stay
   try {
     const initial = await connect('gmail');
     const gmail = await connect('gmail', initial.id, 'draft', 'compose');
-    connector.patchAccount(gmail.id, { permissions: { mailDraft: true, mailSend: true } });
+    connector.patchAccount(gmail.id, { consumer: 'ambient', permissions: { mailDraft: true, mailSend: true } });
     const sourceId = gmail.sources[0].id;
     const created = await connector.runAction({ sourceId, action: 'create_mail_draft', requestId: 'compose-1',
       input: { mode: 'new', to: ['a@example.test'], subject: 'Status', text: 'Body' } });

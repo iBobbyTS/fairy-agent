@@ -146,7 +146,7 @@ export async function pythonStep(socketPath: string, options: {
   code: unknown;
   // A library file by ID, with the name it enters /work under.
   inputs: { id: string; name: string }[];
-  outputs: (string | Output)[];
+  outputs: Output[];
   readInput(id: string): Promise<{ name: string; data: Buffer }>;
   validateOutput(output: Output): void;
   exportFile(output: Output, data: Buffer): Promise<PublishedFile>;

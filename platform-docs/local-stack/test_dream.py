@@ -37,7 +37,7 @@ class LocalDreamTests(unittest.TestCase):
         self.script.parent.mkdir()
         (self.script.parent / "compose").symlink_to(HERE / "compose", target_is_directory=True)
 
-    def render(self):
+    def render(self, *, reject=None):
         # Load only the function definitions; never dispatch a stack operation.
         prefix, marker, _ = (HERE / "fairy-stack.sh").read_text().partition('\naction=${1:-up}')
         self.assertTrue(marker)
@@ -56,13 +56,17 @@ with_local_settings bash -c 'test -z "${MODEL_SEED_MEMORY_FROM_CHAT-}${DREAM_CHA
             "FAIRY_WORKSPACE": str(self.root), "FAIRY_STACK_HOME": str(self.state),
             "DREAM_CHAT_TOKEN": "not-for-output", SEED: "1",
         })
-        self.assertEqual(result.returncode, 0)
         output = result.stdout + result.stderr
         for marker in ("not-for-output", "fixture-dev", "fixture-prod"):
             self.assertFalse(marker in output)
         for key, value in values(self.settings).items():
             if key.endswith("_TOKEN") and value:
                 self.assertFalse(value in output, key)
+        if reject:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(reject, result.stderr)
+            return
+        self.assertEqual(result.returncode, 0)
         files = list((self.state / "env").glob("*.env"))
         self.assertEqual(len(files), 5)
         for file in [self.settings, *files]:
@@ -126,17 +130,15 @@ with_local_settings bash -c 'test -z "${MODEL_SEED_MEMORY_FROM_CHAT-}${DREAM_CHA
             self.assertEqual("fixture-dev" in env.values(), project == "chat")
             self.assertFalse("stale" in env.values(), project)
 
-    def test_missing_roles_are_bootstrapped_once_without_rotating_other_keys(self):
+    def test_existing_settings_are_never_backfilled(self):
         self.render()
-        before = "\n".join(line for line in self.settings.read_text().splitlines()
-                           if line.partition("=")[0] not in ROLES)
-        self.settings.write_text(before)
-        rendered = self.render()
-        self.assertTrue(self.settings.read_text().startswith(before + "\n"))
-        tokens = {rendered["memory"][key] for key in ROLES}
-        self.assertEqual(len(tokens), 3)
-        self.assertTrue(all(len(token) == 64 for token in tokens))
-        self.assertTrue(self.render() == rendered)
+        original = self.settings.read_text().splitlines()
+        for missing, error in [(ROLES, "Missing Dream role"),
+                               ({"FAIRY_CHAT_CONNECTOR_TOKEN"}, "FAIRY_CHAT_CONNECTOR_TOKEN")]:
+            before = "\n".join(line for line in original if line.partition("=")[0] not in missing)
+            self.settings.write_text(before)
+            self.render(reject=error)
+            self.assertEqual(self.settings.read_text(), before)
 
     def test_existing_disabled_or_partial_install_is_not_enrolled(self):
         self.render()

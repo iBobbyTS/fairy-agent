@@ -46,6 +46,8 @@ test('Python transfers only aliases and declared basenames; revision metadata st
   assert.deepEqual(tool.output.presentationMeta(args, result), {
     kind: 'chat-python-deliveries', fileIds: [saved.id], resourceByRevision: { [saved.id]: saved.resourceId },
   });
+  await assert.rejects(pythonStep(socket, { code: 'generate', inputs: [], outputs: ['out.txt'] }, signal), { status: 400 });
+  assert.equal(requests.length, 1);
   const ambient = await pythonStep(socket, { code: 'generate', inputs: [], outputs: [declaration], validateOutput() {}, exportFile: save }, signal);
   assert.deepEqual(ambient.artifacts, result.artifacts);
   await assert.rejects(tool.execute({ ...args, code: 'extra' }, exec), /Unexpected Python output/);

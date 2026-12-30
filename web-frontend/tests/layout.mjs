@@ -25,7 +25,7 @@ const bridge=state=>({async fetch(url){
 const env={APP_HOST:'shell.example.test',DSH_DEVICE_HOST:'code.example.test',DSH_FORWARD_HOST:'forward.example.test',
   MAC1:bridge('ready'),PC1:bridge('connector_offline'),BRIDGE_KEY_MAC1:'fixture',BRIDGE_KEY_PC1:'fixture'};
 const response=await worker.fetch(new Request(origin),env,{access:{aud:'fixture'}}),html=await response.text(),headers=Object.fromEntries(response.headers);
-const errors=[],seen=[];let frameLoads=0,listReads=0,eventReads=0,pcState='connector_offline',macRestartStatus='restart_required',forwardTitle='Local WebUI';
+const errors=[],seen=[];let frameLoads=0,listReads=0,eventReads=0,pcState='connector_offline',macRestartStatus='legacy_plugin',forwardTitle='Local WebUI';
 async function settle(p){await p.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))))}
 async function viewport(p,values,event='resize'){await p.evaluate(({values,event})=>{Object.assign(visualViewport,values);visualViewport.dispatchEvent(new Event(event))},{values,event});await settle(p)}
 async function geometry(p){return p.evaluate(()=>{const rect=s=>{const r=document.querySelector(s).getBoundingClientRect();return {top:r.top,bottom:r.bottom,height:r.height}};return {shell:rect('.shell'),top:rect('.device-detail-bar'),tabs:rect('.tabbar'),frame:rect('#frame'),scrollY,scrollX}})}
@@ -35,7 +35,7 @@ const ctx=await browser.newContext({viewport:{width:390,height:844},isMobile:tru
 await ctx.addInitScript(()=>{const vv=new EventTarget();Object.assign(vv,{height:844,width:390,offsetTop:0,scale:1});Object.defineProperty(window,'visualViewport',{value:vv})});
 await ctx.route(url=>[origin,code,forward].includes(url.origin),async route=>{const request=route.request(),url=new URL(request.url()),path=url.pathname;seen.push(path);
 if(path==='/fixture-registry-client.js')return route.fulfill({contentType:'text/javascript',path:registryClient});
-if(path==='/api/port-forward')return route.fulfill({json:{services:[{device:'pc1',title:forwardTitle,port:8766,url:forward+'/port-forward/pc1/8766/'}],unavailable:false}});
+if(path==='/api/port-forward')return route.fulfill({json:{services:[{device:'pc1',title:forwardTitle,port:8766,url:forward+'/port-forward/pc1/8766/'}],unavailable:false,unavailableDevices:[]}});
 if(path==='/dsh-port-scope.js'||path==='/__portal/shell.js'||path.startsWith('/__portal/chunks/')){
   const result=await worker.fetch(new Request(url),env,{access:{aud:'fixture'}});
   return route.fulfill({status:result.status,headers:Object.fromEntries(result.headers),body:await result.text()});
@@ -53,10 +53,27 @@ if((path==='/devices/mac1/'||path==='/devices/pc1/')&&url.origin===code){
   return route.fulfill({status:result.status,headers:Object.fromEntries(result.headers),body:await result.text()});
 }
 return route.fulfill({status:200,headers,body:html})});
+const blocked=await ctx.newPage();
+await blocked.addInitScript(()=>localStorage.setItem('fairy.code.connection','direct'));
+await blocked.goto(origin);
+await blocked.getByRole('button',{name:'LAN',exact:true}).waitFor();
+assert.equal(seen.some(path=>path.startsWith('/api/')),false);
+assert.equal(await blocked.evaluate(()=>localStorage.getItem('fairy.code.connection')),'direct');
+await blocked.evaluate(()=>{Storage.prototype.setItem=()=>{throw Error('storage disabled')};});
+await blocked.getByRole('button',{name:'LAN',exact:true}).click();
+await blocked.getByText(/Browser storage unavailable/).waitFor();
+assert.equal(seen.some(path=>path.startsWith('/api/')),false);
+await blocked.evaluate(()=>localStorage.removeItem('fairy.code.connection'));
+await blocked.addInitScript(()=>{Storage.prototype.getItem=()=>{throw Error('storage disabled')};});
+await blocked.reload();
+await blocked.getByText(/Browser storage unavailable/).waitFor();
+assert.equal(seen.some(path=>path.startsWith('/api/')),false);
+await blocked.evaluate(()=>localStorage.removeItem('fairy.code.connection'));
+await blocked.close();
 const p=await ctx.newPage();p.on('pageerror',e=>errors.push(e.message));await p.goto(origin);
 assert.equal(await p.title(),'Code · Fairy');
 await p.locator('[data-device="mac1"] .list-row-subtitle').filter({hasText:'1 task running'}).waitFor();
-await p.waitForFunction(()=>!!document.querySelector('[data-device="mac1"] time').dateTime);
+await p.waitForFunction(()=>!!document.querySelector('[data-device="mac1"] time')?.dateTime);
 assert.equal(await p.locator('[data-device="mac1"] time').getAttribute('datetime'),new Date(completion).toISOString());
 assert.equal(frameLoads,0,'list must not preload an iframe');assert.equal(eventReads,3);
 assert(await p.locator('[data-device="mac1"] .dot.online').isVisible());assert(await p.locator('[data-device="pc1"] .dot.offline').isVisible());assert.equal(await p.locator('[data-device="pc1"] .list-row-subtitle').textContent(),'Task status unknown');
@@ -69,7 +86,7 @@ const moreTab=p.getByRole('tab',{name:'More',exact:true});
 const openFromMore=async name=>{await moreTab.click();await p.locator('[data-view=more]').getByRole('link',{name,exact:true}).click()};
 assert.equal(await headerButtons.count(),0);
 const restartNotice=p.locator('[data-device="mac1"] .restart-notice');
-await restartNotice.getByText('DSH needs a restart').waitFor();
+await restartNotice.getByText('DSH plugin needs an update').waitFor();
 assert(await p.locator('[data-device="pc1"] .restart-notice').isHidden());
 macRestartStatus=null;
 await ambientTab.click();

@@ -8,20 +8,9 @@ import sys
 import tempfile
 
 
-def use_chat_owner(directory):
-    # Older Chat installations are private to the SSH operator, not root.
-    # Drop privileges before opening any file; install still checks both owners.
-    if directory.name != "agent-chat" or os.geteuid() != 0:
-        return
-    owner = directory.lstat().st_uid
-    if owner and str(owner) == os.environ.get("SUDO_UID"):
-        gid = int(os.environ["SUDO_GID"])
-        os.setgroups([])
-        os.setgid(gid)
-        os.setuid(owner)
-
-
 def install(directory, values, apply):
+    if os.geteuid() != 0:
+        raise ValueError("Root is required for credential installation")
     if not values or any(not re.fullmatch(r"[A-Z][A-Z0-9_]*", key) or
                          not re.fullmatch(r"[a-zA-Z0-9_./~+=:@%-]+", value)
                          for key, value in values.items()):
@@ -29,8 +18,8 @@ def install(directory, values, apply):
     path = directory / ".env"
     for item in (directory, path):
         info = item.lstat()
-        if item.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise ValueError("Expected private owner-only files")
+        if item.is_symlink() or info.st_uid != 0 or info.st_mode & 0o077:
+            raise ValueError("Expected private root-owned files")
     if not path.is_file() or path.stat().st_nlink != 1:
         raise ValueError("Invalid env file")
     with path.open("rb") as current:
@@ -74,5 +63,4 @@ if __name__ == "__main__":
     if data["project"] not in ("agent-chat", "fairy-connector", "fairy-model-management"):
         sys.exit(64)
     directory = Path("/volume1/docker") / data["project"]
-    use_chat_owner(directory)
     print(install(directory, data["values"], data["apply"]))

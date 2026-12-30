@@ -5,10 +5,11 @@ import { deadline } from './deadline.mjs';
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
 
-// Where an occurrence runs. A task made before targets existed has none and starts a fresh unfiled chat.
+// Where an occurrence runs.
 export type TaskTarget =
   // A fresh chat for every occurrence. Its title and filing are fixed when the task is created.
-  { kind: 'new_chat'; title: string; organization: 'none' | 'group' | 'project'; collectionId: string | null }
+  { kind: 'new_chat'; title: string; organization: 'none'; collectionId: null }
+  | { kind: 'new_chat'; title: string; organization: 'group' | 'project'; collectionId: string }
   // An existing chat. An occurrence lands on its default branch and queues while that branch is busy.
   | { kind: 'thread'; threadId: string }
   // An Ambient assistant, which starts the task when idle or takes it into its running conversation.
@@ -37,10 +38,7 @@ export interface ScheduledTask {
   name: string;
   prompt: string;
   schedule: TaskSchedule;
-  target?: TaskTarget;
-  pending: boolean;
-  approvalId?: string;
-  pendingEdit?: Pick<ScheduledTask, 'name' | 'prompt' | 'schedule' | 'sourceThreadId'> & { approvalId: string };
+  target: TaskTarget;
   enabled: boolean;
   nextRunAt: number | null;
   sourceThreadId?: string;
@@ -113,7 +111,7 @@ function text(input: unknown, label: string, max: number) {
   return input.trim();
 }
 
-function scheduleOf(input: unknown): TaskSchedule {
+export function taskSchedule(input: unknown): TaskSchedule {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new ScheduledTaskError(400, 'Choose when the task should run.');
   }
@@ -160,31 +158,58 @@ type RunTask = (task: Readonly<ScheduledTask>, reportThread: (id: string) => voi
 type ResolveTarget = (target: TaskTarget, current?: TaskTarget) => TaskTarget;
 const reference = /^[A-Za-z0-9_-]{1,160}$/;
 
-function targetOf(input: unknown, current: TaskTarget | undefined, resolve: ResolveTarget): TaskTarget | undefined {
-  if (input === undefined) return current;
+// Stored tasks and their conversation cards share the same target representation.
+export function taskTarget(input: unknown): TaskTarget {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new ScheduledTaskError(400, 'Choose where the task runs: a new chat, an existing chat, or an Ambient assistant.');
   }
   const fields = input as Record<string, unknown>;
   const { kind } = fields;
   if (kind === 'new_chat') {
-    const { organization, collection_id } = fields;
+    const { organization, collectionId } = fields;
     if (organization !== 'none' && organization !== 'group' && organization !== 'project') {
       throw new ScheduledTaskError(400, 'File each new chat in a group, a project, or none.');
     }
     const title = text(fields.title, 'chat title', 120);
-    if (organization === 'none') return resolve({ kind, title, organization, collectionId: null }, current);
-    if (typeof collection_id !== 'string' || !reference.test(collection_id)) {
+    if (organization === 'none' && collectionId === null) return { kind, title, organization, collectionId };
+    if (organization === 'none' || typeof collectionId !== 'string' || !reference.test(collectionId)) {
       throw new ScheduledTaskError(400, 'Choose the ' + organization + ' that holds each new chat.');
     }
-    return resolve({ kind, title, organization, collectionId: collection_id }, current);
+    return { kind, title, organization, collectionId };
   }
-  const key = kind === 'thread' ? 'thread_id' : kind === 'ambient' ? 'assistant_id' : undefined;
+  const key = kind === 'thread' ? 'threadId' : kind === 'ambient' ? 'assistantId' : undefined;
   const value = key && fields[key];
   if (!key || typeof value !== 'string' || !reference.test(value)) {
     throw new ScheduledTaskError(400, 'Choose the existing chat or the Ambient assistant the task runs in.');
   }
-  return resolve(kind === 'thread' ? { kind: 'thread', threadId: value } : { kind: 'ambient', assistantId: value }, current);
+  return kind === 'thread' ? { kind: 'thread', threadId: value } : { kind: 'ambient', assistantId: value };
+}
+
+function requestedTarget(input: unknown) {
+  if (!input || typeof input !== 'object') return taskTarget(input);
+  const { kind, title, organization, collection_id, thread_id, assistant_id } = input as Record<string, unknown>;
+  return taskTarget({ kind, title, organization, collectionId: collection_id ?? null, threadId: thread_id, assistantId: assistant_id });
+}
+
+const taskFields = ['name', 'prompt', 'schedule', 'target'];
+const savedFields = new Set([...taskFields, 'id', 'enabled', 'nextRunAt', 'sourceThreadId', 'runs']);
+
+function checkInput(input: Record<string, unknown>, edit = false) {
+  if (Object.keys(input).some(key => !taskFields.includes(key) && !(edit && key === 'enabled'))) {
+    throw new ScheduledTaskError(400, 'Unexpected scheduled task field.');
+  }
+}
+
+function checkSaved(task: ScheduledTask) {
+  if (!task || typeof task !== 'object' || Object.keys(task).some(key => !savedFields.has(key)) ||
+      typeof task.id !== 'string' || !reference.test(task.id) || typeof task.enabled !== 'boolean' ||
+      (task.nextRunAt !== null && !Number.isFinite(task.nextRunAt)) || !Array.isArray(task.runs)) {
+    throw new Error('Invalid scheduled task.');
+  }
+  text(task.name, 'task name', 100);
+  text(task.prompt, 'task instruction', 8000);
+  taskSchedule(task.schedule);
+  taskTarget(task.target);
 }
 
 export function createScheduledTasks(path: string, runTask: RunTask, now = Date.now, resolveTarget: ResolveTarget = target => target) {
@@ -210,6 +235,9 @@ export function createScheduledTasks(path: string, runTask: RunTask, now = Date.
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     tasks = [];
   }
+  // Validate the entire file before settling interrupted runs or arming any deadline.
+  if (!Array.isArray(tasks)) throw new Error('Invalid scheduled tasks file.');
+  tasks.forEach(checkSaved);
   if (tasks.some(task => task.runs.some(run => run.status === 'running'))) {
     commit(tasks.map(task => ({
       ...task, runs: task.runs.map(run => run.status !== 'running' ? run : {
@@ -240,61 +268,39 @@ export function createScheduledTasks(path: string, runTask: RunTask, now = Date.
 
   // Saving a task from a conversation takes effect at once. A retried identical creation returns the same task.
   function create(input: Record<string, unknown>, sourceThreadId?: string) {
-    const schedule = scheduleOf(input.schedule);
+    checkInput(input);
+    const schedule = taskSchedule(input.schedule);
     const fields = nameAndPrompt(input);
     const nextRunAt = nextRequired(schedule, now());
-    const target = targetOf(input.target, undefined, resolveTarget)
-      ?? { kind: 'new_chat' as const, title: 'Scheduled · ' + fields.name, organization: 'none' as const, collectionId: null };
+    const target = resolveTarget(requestedTarget(input.target));
     const same = (task: ScheduledTask) => task.enabled && !task.runs.length && task.sourceThreadId === sourceThreadId &&
       task.name === fields.name && task.prompt === fields.prompt &&
       JSON.stringify(task.schedule) === JSON.stringify(schedule) && JSON.stringify(task.target) === JSON.stringify(target);
     return tasks.find(same) ?? save({ id: randomUUID(), ...fields, schedule, target, sourceThreadId,
-      pending: false, enabled: true, nextRunAt, runs: [] });
-  }
-
-  function approve(id: string, approvalId: unknown) {
-    const task = get(id);
-    const expected = task.pending ? task.approvalId : task.pendingEdit?.approvalId;
-    if (!expected || approvalId !== expected) {
-      throw new ScheduledTaskError(409, 'Reload the task and review its current details before approving.');
-    }
-    if (task.pending) {
-      return save({ ...task, pending: false, approvalId: undefined,
-        enabled: true, nextRunAt: nextRequired(task.schedule, now()) });
-    }
-    requireIdle(task);
-    const edit = task.pendingEdit!;
-    const changedSchedule = JSON.stringify(edit.schedule) !== JSON.stringify(task.schedule);
-    const nextRunAt = changedSchedule ? nextRequired(edit.schedule, now()) : task.nextRunAt;
-    return save({ ...task, name: edit.name, prompt: edit.prompt, schedule: edit.schedule,
-      sourceThreadId: edit.sourceThreadId ?? task.sourceThreadId,
-      pendingEdit: undefined, nextRunAt: task.enabled ? nextRunAt : null });
+      enabled: true, nextRunAt, runs: [] });
   }
 
   function requireIdle(task: ScheduledTask) {
     if (task.runs[0]?.status === 'running') throw new ScheduledTaskError(409, 'Wait for the current run to finish.');
   }
 
-  // An edit replaces the task as it runs. A proposal or proposed edit that no one approved is superseded the same way.
-  function update(id: string, input: Record<string, unknown>, _sourceThreadId?: string) {
+  function update(id: string, input: Record<string, unknown>) {
+    checkInput(input, true);
     const task = get(id);
     if (input.enabled !== undefined && typeof input.enabled !== 'boolean') {
       throw new ScheduledTaskError(400, 'Choose whether the task should run.');
     }
-    if (task.pending && input.enabled === false) return task;
-    if (!task.pending) requireIdle(task);
-    const original = task.pending ? task : task.pendingEdit ?? task;
-    const fields = nameAndPrompt(input, original);
-    const schedule = input.schedule === undefined ? original.schedule : scheduleOf(input.schedule);
-    const target = targetOf(input.target, task.target, resolveTarget);
-    const enabled = input.enabled ?? (task.pending ? true : task.enabled);
-    const changed = task.pending || JSON.stringify(schedule) !== JSON.stringify(task.schedule) ||
+    requireIdle(task);
+    const fields = nameAndPrompt(input, task);
+    const schedule = input.schedule === undefined ? task.schedule : taskSchedule(input.schedule);
+    const target = input.target === undefined ? task.target : resolveTarget(requestedTarget(input.target), task.target);
+    const enabled = input.enabled ?? task.enabled;
+    const changed = JSON.stringify(schedule) !== JSON.stringify(task.schedule) ||
       JSON.stringify(target) !== JSON.stringify(task.target);
     let nextRunAt: number | null = null;
     if (enabled && (changed || !task.enabled || task.nextRunAt === null)) nextRunAt = nextRequired(schedule, now());
     else if (enabled) nextRunAt = task.nextRunAt;
-    return save({ ...task, ...fields, schedule, target, enabled, nextRunAt, pending: false,
-      approvalId: undefined, pendingEdit: undefined });
+    return save({ ...task, ...fields, schedule, target, enabled, nextRunAt });
   }
 
   function remove(id: string) {
@@ -303,21 +309,11 @@ export function createScheduledTasks(path: string, runTask: RunTask, now = Date.
     scheduleNext();
   }
 
-  function dismiss(id: string, approvalId: unknown) {
-    const task = get(id);
-    const expected = task.pending ? task.approvalId : task.pendingEdit?.approvalId;
-    if (!expected || approvalId !== expected) {
-      throw new ScheduledTaskError(409, 'Reload the task to review the current proposal before dismissing.');
-    }
-    if (task.pending) remove(id);
-    else save({ ...task, pendingEdit: undefined });
-  }
-
   function scheduleNext() {
     if (!started || running) return;
     let next = Infinity;
     for (const task of tasks) {
-      if (task.enabled && !task.pending && task.nextRunAt !== null) next = Math.min(next, task.nextRunAt);
+      if (task.enabled && task.nextRunAt !== null) next = Math.min(next, task.nextRunAt);
     }
     arm(next);
   }
@@ -331,7 +327,7 @@ export function createScheduledTasks(path: string, runTask: RunTask, now = Date.
     if (running) return;
     arm();
     const time = now();
-    const due = tasks.filter(task => !task.pending && task.enabled && task.nextRunAt !== null && task.nextRunAt <= time)
+    const due = tasks.filter(task => task.enabled && task.nextRunAt !== null && task.nextRunAt <= time)
       .sort((a, b) => a.nextRunAt! - b.nextRunAt!)[0];
     if (!due) {
       scheduleNext();
@@ -364,7 +360,7 @@ export function createScheduledTasks(path: string, runTask: RunTask, now = Date.
 
   return {
     list: () => tasks,
-    get, create, update, remove, approve, dismiss, runDue,
+    get, create, update, remove, runDue,
     start() {
       started = true;
       scheduleNext();

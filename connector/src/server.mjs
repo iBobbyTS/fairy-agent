@@ -34,7 +34,7 @@ function json(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-export function createConnectorServer({ connector, token, chatToken, returnUrl = '/#settings/connectors' }) {
+export function createConnectorServer({ connector, token, chatToken, returnUrl = '/' }) {
   if (!token || token.length < 32) throw new Error('FAIRY_INTEROP_TOKEN must contain at least 32 characters');
   if (chatToken && (chatToken.length < 32 || chatToken === token)) throw new Error('Use a separate private Chat Connector token of at least 32 characters');
   const landing = new URL(returnUrl, 'https://fairy.invalid');

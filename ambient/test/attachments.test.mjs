@@ -172,6 +172,11 @@ test('an oversized or unreadable file stays a reference with its preview', async
     { attachments: store, chatInput: async () => ({ ok: false, headers: { get: () => null } }) }), { status: 502 });
 });
 
+test('file attachment requires the returned revision, never an inferred artifact ID', async () => {
+  const chat = async () => ({ kind: 'file', id: fileId, resourceId });
+  await assert.rejects(resolveAttachments(chat, [{ kind: 'file', id: fileId }]), { status: 404 });
+});
+
 test('the attach answer pins the revision used for the preview, card and bytes', async () => {
   const store = memoryStore();
   const body = Buffer.from('pinned');

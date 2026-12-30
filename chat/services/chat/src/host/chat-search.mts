@@ -338,21 +338,21 @@ export function createChatSearch(options: {
     let unfiledCount = 0;
     for (const thread of store.threads) {
       if (!includeArchived && thread.archived) continue;
-      const cid = thread.membership?.collectionId ?? null;
+      const cid = thread.membership.collectionId;
       if (cid) counts.set(cid, (counts.get(cid) ?? 0) + 1);
       else unfiledCount++;
     }
 
     const filteredThreads = store.threads.filter(thread => {
       if (!includeArchived && thread.archived) return false;
-      const cid = thread.membership?.collectionId ?? null;
+      const cid = thread.membership.collectionId;
       if (projectId === 'none') return cid === null;
       if (projectId !== undefined) return cid === projectId;
       return true;
     });
 
     const chats = filteredThreads.slice(0, rawLimit).map(thread => {
-      const cid = thread.membership?.collectionId ?? null;
+      const cid = thread.membership.collectionId;
       const collection = cid ? collectionById.get(cid) : undefined;
       return {
         chat_id: thread.id,
@@ -439,7 +439,7 @@ export function createChatSearch(options: {
         branch_id: item.branch.id,
         message_id: item.messageId,
         title,
-        project_id: item.thread.membership?.collectionId ?? null,
+        project_id: item.thread.membership.collectionId,
         role: item.role,
         date: item.time ? new Date(item.time).toISOString() : '',
         excerpt: item.excerpt,
@@ -560,8 +560,8 @@ export function createChatSearch(options: {
       const threads = store.threads.filter(thread => {
         if (params.chat_id && thread.id !== params.chat_id) return false;
         if (!params.chat_id && thread.id === params.excludeThreadId) return false;
-        if (params.project_id === 'none') return !(thread.membership?.collectionId);
-        if (params.project_id !== undefined) return thread.membership?.collectionId === params.project_id;
+        if (params.project_id === 'none') return thread.membership.collectionId === null;
+        if (params.project_id !== undefined) return thread.membership.collectionId === params.project_id;
         return true;
       });
       return targetsFor(threads, params.references);
@@ -717,7 +717,7 @@ export function createChatSearch(options: {
     const live = store.get(thread.id);
     const selected = live && (branchId ? live.branches.find(b => b.id === branchId) : store.defaultBranch(live));
     if (!live || selected?.id !== branch.id || selected.sessionId !== branch.sessionId ||
-        live.membership?.collectionId !== thread.membership?.collectionId || revisions.get(branch.sessionId) !== revision || !rows.length) {
+        live.membership.collectionId !== thread.membership.collectionId || revisions.get(branch.sessionId) !== revision || !rows.length) {
       throw new HttpError(404, 'No visible messages found in this chat.');
     }
 
@@ -739,7 +739,7 @@ export function createChatSearch(options: {
       branch_id: branch.id,
       message_id: anchor.id,
       title,
-      project_id: thread.membership?.collectionId ?? null,
+      project_id: thread.membership.collectionId,
       role: anchor.role,
       date: anchor.time ? localMinute(anchor.time) : '',
       excerpt,

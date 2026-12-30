@@ -10,6 +10,7 @@ import { checkAnswer, collectAnswerEvidence, type AnswerCheck } from './answer-c
 import { NATIVE_DELIVERY, NATIVE_TOOL } from './native-execution.mjs';
 import { AMBIENT_REQUEST, DELEGATION_NOTICE } from './delegations.mjs';
 import { ARTIFACT_SAVED, ARTIFACT_UNSAVED } from './artifact-edits.mjs';
+import { taskSchedule, taskTarget, type TaskSchedule, type TaskTarget } from './scheduled-tasks.mjs';
 
 import { fileIdPattern, isAttachmentContext } from './files.mjs';
 
@@ -220,16 +221,14 @@ function toolDescription(rawArgs: string, fallback: string): string {
   return fallback;
 }
 
-// The card of a scheduled task that a tool created, edited, or deleted. A task made before targets existed has none.
+// The card of a scheduled task that a tool created, edited, or deleted.
 export interface ScheduleCard {
   id: string;
   action: 'created' | 'edited' | 'deleted';
   name: string;
   prompt: string;
-  // The card looks the project or group up by this ID, so that two tasks filed apart do not read the same.
-  target: { kind: 'new_chat'; title: string; organization: 'none' | 'group' | 'project'; collectionId?: string }
-    | { kind: 'thread'; threadId: string } | { kind: 'ambient'; assistantId: string } | null;
-  schedule: { frequency: 'once' | 'daily' | 'weekly'; timeZone: string; time: string; date?: string; weekdays?: number[] } | null;
+  target: TaskTarget;
+  schedule: TaskSchedule;
   nextRunAt: string | null;
   enabled: boolean;
 }
@@ -242,27 +241,12 @@ function scheduleCard(meta: unknown): ScheduleCard | undefined {
       !['created', 'edited', 'deleted'].includes(value.action as string) || typeof value.name !== 'string' ||
       typeof value.prompt !== 'string' || typeof value.enabled !== 'boolean') return;
   const label = (text: string) => text.slice(0, 512);
-  let target: ScheduleCard['target'] = null;
-  if (value.target && typeof value.target === 'object') {
-    const item = value.target as Record<string, unknown>;
-    if (item.kind === 'new_chat' && typeof item.title === 'string' && ['none', 'group', 'project'].includes(item.organization as string)) {
-      target = { kind: 'new_chat', title: label(item.title), organization: item.organization as 'none' | 'group' | 'project',
-        ...(typeof item.collectionId === 'string' && /^[A-Za-z0-9_-]{1,160}$/.test(item.collectionId) ? { collectionId: item.collectionId } : {}) };
-    } else if (item.kind === 'thread' && typeof item.threadId === 'string' && fileIdPattern.test(item.threadId)) {
-      target = { kind: 'thread', threadId: item.threadId };
-    } else if (item.kind === 'ambient' && typeof item.assistantId === 'string' && fileIdPattern.test(item.assistantId)) {
-      target = { kind: 'ambient', assistantId: item.assistantId };
-    } else return;
-  }
-  let schedule: ScheduleCard['schedule'] = null;
-  const saved = value.schedule as Record<string, unknown> | null;
-  if (saved && typeof saved === 'object') {
-    if (!['once', 'daily', 'weekly'].includes(saved.frequency as string) || typeof saved.timeZone !== 'string' ||
-        typeof saved.time !== 'string') return;
-    schedule = { frequency: saved.frequency as 'once' | 'daily' | 'weekly',
-      timeZone: saved.timeZone.slice(0, 80), time: saved.time,
-      ...(typeof saved.date === 'string' ? { date: saved.date } : {}),
-      ...(Array.isArray(saved.weekdays) && saved.weekdays.length <= 7 ? { weekdays: saved.weekdays as number[] } : {}) };
+  let target: TaskTarget, schedule: TaskSchedule;
+  try {
+    target = taskTarget(value.target);
+    schedule = taskSchedule(value.schedule);
+  } catch {
+    return;
   }
   const nextRunAt = value.nextRunAt;
   return { id: value.id, action: value.action as ScheduleCard['action'], name: label(value.name), prompt: value.prompt.slice(0, 8000),

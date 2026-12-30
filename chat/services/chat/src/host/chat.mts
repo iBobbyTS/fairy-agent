@@ -355,8 +355,8 @@ export function configureChat(ctx: FairyRuntime) {
   }
   const scheduledTasks = createScheduledTasks(join(home, 'chat-scheduled-tasks.json'), async (task, reportThread, signal) => {
     const target = task.target;
-    if (target?.kind === 'thread') return runInExistingChat(task, target.threadId, reportThread, signal);
-    if (target?.kind === 'ambient') return sendToAmbient(task, target.assistantId, signal);
+    if (target.kind === 'thread') return runInExistingChat(task, target.threadId, reportThread, signal);
+    if (target.kind === 'ambient') return sendToAmbient(task, target.assistantId, signal);
     signal.throwIfAborted();
     const state = await create({ meta: { cwd } });
     signal.throwIfAborted();
@@ -371,9 +371,8 @@ export function configureChat(ctx: FairyRuntime) {
     const startSeq = state.agent.session.seq;
     try {
       // The title and the filing were fixed when the task was created, so nothing asks about them later.
-      const filing = task.target?.kind === 'new_chat' ? task.target : undefined;
-      const collectionId = filing?.collectionId ?? null;
-      store.save({ id: threadId, title: filing?.title ?? 'Scheduled · ' + task.name, branches: [branch],
+      const { title, collectionId } = target;
+      store.save({ id: threadId, title, branches: [branch],
         membership: { source: 'manual', collectionId } });
       reportThread(threadId);
       await new Promise<void>((resolve, reject) => {
@@ -475,8 +474,6 @@ export function configureChat(ctx: FairyRuntime) {
         const live = store.get(snapshot.id);
         if (!refs || !live || !allowed(live) || !live.branches.some(item => item.sessionId === branch.sessionId)) continue;
         for (const [id, ref] of refs) if (!result.has(id) && files.available(id)) {
-          files.info(id);
-          resourceCatalog.recordOrigin(id, currentProject(live)?.id ?? null);
           const relation = { threadId: live.id, branchId: branch.id, sessionId: branch.sessionId, ...ref };
           if (allowed(live, id, relation)) result.set(id, relation);
         }
@@ -487,20 +484,8 @@ export function configureChat(ctx: FairyRuntime) {
   function resolveVisibleFile(sessionId: string, id: string, chatIds: ReadonlySet<string>) {
     if (!fileIdPattern.test(id)) return;
     const source = projectSources.workspaceFile(sessionId, id);
-    if (source) return {
-      file: source,
-      kind: 'project' as const,
-      read: () => projectSources.readBytes(sessionId, id),
-      stream: () => projectSources.stream(sessionId, id),
-      readText: (offset: number) => projectSources.readText(sessionId, id, offset),
-    };
-    if (chatIds.has(id)) return {
-      file: files.info(id),
-      kind: 'chat' as const,
-      read: () => files.read(id),
-      stream: () => files.stream(id),
-      readText: (offset: number) => files.readText(id, offset),
-    };
+    if (source) return { file: source, kind: 'project' as const };
+    if (chatIds.has(id)) return { file: files.info(id), kind: 'chat' as const };
   }
   const nativeExecution = process.env.CHAT_EXEC_ENABLED === '1' ? createNativeExecution({
     directory: join(home, 'chat-native-execution'),
@@ -534,7 +519,7 @@ export function configureChat(ctx: FairyRuntime) {
               files.original(delivery.id).attachmentId !== 'sha256:' + delivery.sha256) {
             throw new Error('A delivered file conflicts with an existing attachment.');
           }
-          const versions = resourceCatalog.revisions(existing.resourceId!);
+          const versions = resourceCatalog.revisions(existing.resourceId);
           staged.push({ delivery, existing: { ...existing, version: 1 + versions.findIndex(v => v.revisionId === existing.id) } });
           continue;
         }
@@ -579,7 +564,7 @@ export function configureChat(ctx: FairyRuntime) {
     canEmbed(file) {
       const draft = artifactStore.emailDraft(file.id);
       if (draft) return embedAttachments && draft.title === file.name;
-      if (file.resourceId && artifactStore.isCurrentDocument(file.resourceId, file.id)) return embedAttachments;
+      if (artifactStore.isCurrentDocument(file.resourceId, file.id)) return embedAttachments;
       if (resourceCatalog.removed(file.id)) return false;
       return files.available(file.id) ? embedAttachments : Boolean(projectSources.indexedRevision(file.id));
     },
@@ -587,12 +572,12 @@ export function configureChat(ctx: FairyRuntime) {
       const artifact = artifactStore.byRevision(file.id);
       if (artifact) return { items: [{ text: artifact.markdown, location: 'Document' }], next: null };
       const source = files.available(file.id)
-        ? { read: () => files.read(file.id), stream: () => files.stream(file.id), readText: (offset: number) => files.readText(file.id, offset) }
+        ? { stream: () => files.stream(file.id), readText: (offset: number) => files.readText(file.id, offset) }
         : projectSources.indexedRevision(file.id);
       if (!source) return { items: [], next: null };
       if (structuredDocument(file.name)) {
         if (!documents) throw new Error('Document indexing is unavailable.');
-        const batch = await documents.index(file, source.read, signal, { cursor }, source.stream);
+        const batch = await documents.index(file, source.stream, signal, { cursor });
         const next = batch.next ?? null;
         return { ...batch, items: batch.items ?? [], next, ...(batch.pageCount ?
           { coverage: { through: next ?? batch.pageCount, total: batch.pageCount, unit: 'pages' } } : {}) };
@@ -608,7 +593,7 @@ export function configureChat(ctx: FairyRuntime) {
   ctx.effect(() => () => resourceIndex.close().catch(() => console.error('[agent-chat] Could not close the resource index')));
   projectSources.configure(resourceIndex, documents || undefined);
   function queueChatFile(file: ReturnType<typeof files.info>) {
-    const title = file.resourceId ? resourceCatalog.management(file.resourceId)?.name ?? file.name : file.name;
+    const title = resourceCatalog.management(file.resourceId)?.name ?? file.name;
     resourceIndex.queue(file, { semantic: embedAttachments, title });
   }
   function resourceFilesChanged() {
@@ -666,7 +651,7 @@ export function configureChat(ctx: FairyRuntime) {
     queueChatFile(file);
     return file.id;
   }, projection?.search);
-  async function deliverAmbient(output: Output, data: AsyncIterable<Buffer>, signal: AbortSignal, producer: 'run_python' | 'run_container') {
+  async function deliverAmbient(output: Output, data: AsyncIterable<Buffer>, signal: AbortSignal, producer: 'run_python' | 'run_container' | 'imagegen') {
     const ref = await files.stageOutput(output.name, data, signal);
     signal.throwIfAborted();
     const file = publisher.publish(ref, output, 'ambient', producer);
@@ -775,7 +760,7 @@ export function configureChat(ctx: FairyRuntime) {
   modelSettings.onChange(filing.invalidate);
   function memoryScope(thread: Thread, state: BranchState) {
     const hint = state.memoryContext?.previewId;
-    return thread.membership?.source === 'pending' && hint && store.collections.some(c => c.id === hint)
+    return thread.membership.source === 'pending' && hint && store.collections.some(c => c.id === hint)
       ? hint : chatScope(thread);
   }
   let memoryRevision = 0;
@@ -869,8 +854,7 @@ export function configureChat(ctx: FairyRuntime) {
       if (previous) return selectedRoute(previous, preferred?.reasoningEffort);
       return selectedRoute(fallback);
     }
-    const choice = catalog.models.find(item => item.id === model) ??
-      catalog.models.find(item => item.provider === route.provider && item.model === model);
+    const choice = catalog.models.find(item => item.id === model);
     if (!choice || (reasoningEffort !== undefined && !choice.efforts.some(item => item.id === reasoningEffort))) {
       throw new HttpError(400, 'Choose an available model and thinking depth.');
     }
@@ -979,7 +963,7 @@ export function configureChat(ctx: FairyRuntime) {
       return thread && state?.dream?.current(memoryScope(thread, state));
     } : undefined, () => {
       const prior = states.get(agent.id)?.previewMemory;
-      if (!prior || threadForSession(agent.id)?.membership?.source !== 'auto') return;
+      if (!prior || threadForSession(agent.id)?.membership.source !== 'auto') return;
       if (prior.scope === 'unfiled' || store.collections.some(c => c.id === prior.scope)) return prior.before;
     });
     providers.setup(agentCtx, allowedTools.filter(name => !interactiveNames.includes(name)));
@@ -1530,14 +1514,14 @@ export function configureChat(ctx: FairyRuntime) {
         if (controller.signal.aborted) return;
         turnTools.set(state.agent, state);
         interactive.set(state.agent, scheduled ? [] : interactiveNames);
-        const pending = !delegationId && !scheduled && getThread(threadId).membership?.source === 'pending';
+        const pending = !delegationId && !scheduled && getThread(threadId).membership.source === 'pending';
         if (pending) filing.begin(state.agent.id);
         const journalEvent = delegationId ? undefined : captureTurn(journal, threadId, branchId, message.id, scheduled,
           summaries.begin(state.agent.id, state.agent.session));
         if (journalEvent) {
           state.captureMemory = event => {
             if (pending && event.type === 'turn/end' && event.data.reason.kind === 'completed' &&
-                store.get(threadId)?.membership?.source === 'pending') {
+                store.get(threadId)?.membership.source === 'pending') {
               ownsFiling = journal.captureFiling(threadId, () => journalEvent(event));
             } else journalEvent(event);
           };
@@ -1610,7 +1594,7 @@ export function configureChat(ctx: FairyRuntime) {
       title: threadTitle(current),
       archived: current.archived ?? false,
       pinned: current.pinned ?? false,
-      collectionId: current.membership?.collectionId ?? null,
+      collectionId: current.membership.collectionId,
       visitedBranches: current.visitedBranches ?? [],
       lastCompletedAt: times.reduce<number | null>((latest, time) => time !== null && (latest === null || time > latest) ? time : latest, null),
       branches: thread.branches.map(({ sessionId, turnReceipt, ...branch }: VersionBranch) => branch),
@@ -1668,12 +1652,12 @@ export function configureChat(ctx: FairyRuntime) {
       for (const [key, version] of conditions) {
         if (!/^[0-9]+:[0-9]+$/.test(key) || typeof version !== 'string') throw new HttpError(400, 'Invalid widget version.');
       }
-      // Under the parent branch lock, a replay can only open the original child. Never infer
-      // intent from the message, title or widget values alone. Legacy requests always create.
+      // Retry resumes a failed generation. Every other operation must identify its replay.
       let receipt: Receipt | undefined;
-      if (body.operationId !== undefined) {
-        if ((!newThread && body.mode !== 'edit' && body.mode !== 'regenerate') ||
-            typeof body.operationId !== 'string' || !/^[a-f0-9]{32}$/.test(body.operationId)) {
+      if (body.mode === 'retry') {
+        if (body.operationId !== undefined) throw new HttpError(400, 'A failed generation retry has no operation ID.');
+      } else {
+        if (typeof body.operationId !== 'string' || !/^[a-f0-9]{32}$/.test(body.operationId)) {
           throw new HttpError(400, 'Invalid fork operation.');
         }
         const key = `${threadId}/${branch.id}/${body.operationId}`;
@@ -1724,7 +1708,7 @@ export function configureChat(ctx: FairyRuntime) {
       const latest = getThread(threadId);
       if (newThread) {
         const thread: ForkThread = { id: randomUUID(), forkReceipt: receipt, title: threadTitle(latest) + ' (fork)', branches: [newBranch],
-          membership: { source: 'fork', collectionId: latest.membership?.collectionId ?? null },
+          membership: { source: 'fork', collectionId: latest.membership.collectionId },
         };
         store.save(thread);
         return { thread: await publicThread(thread), branchId: newBranch.id };
@@ -1839,7 +1823,7 @@ export function configureChat(ctx: FairyRuntime) {
   }
 
   function currentProject(thread: Thread | undefined) {
-    return store.collections.find(item => item.kind === 'project' && item.id === thread?.membership?.collectionId);
+    return store.collections.find(item => item.kind === 'project' && item.id === thread?.membership.collectionId);
   }
 
   function threadForSession(id: SessionId) {
@@ -2019,6 +2003,8 @@ export function configureChat(ctx: FairyRuntime) {
   let delegateTool: ToolDefinition | undefined;
   if (delegations && (delegations.ambient || delegations.code)) {
     for (const tool of delegationTools(delegations, originFor, agentId => Boolean(states.get(agentId)?.delegationAllowed))) {
+      if (tool.name === 'list_code_computers' && !delegations.code) continue;
+      if (tool.name === 'list_ambient_assistants' && !delegations.ambient) continue;
       allowedTools.push(tool.name);
       if (tool.name === 'delegate_task') delegateTool = tool;
       else ctx.tools.register(tool);
@@ -2043,17 +2029,17 @@ export function configureChat(ctx: FairyRuntime) {
     // input is a library file, read as any product reads it; a delivered file joins the library as an Ambient file.
     execution: resourceLibrary ? {
       input: id => resourceLibrary.executionInput(id),
-      async deliver(name, data, source, signal, output) {
+      async deliver(name, data, producer, signal, output) {
         if (typeof name !== 'string' || !name.trim() || name.length > 240 || /[\u0000-\u001f/\\]/.test(name)) {
           throw new HttpError(400, 'Use a valid filename.');
         }
         signal.throwIfAborted();
-        return deliverAmbient(output, data, signal, 'run_container');
+        return deliverAmbient(output, data, signal, producer);
       },
     } : undefined,
     // The Python sandbox for Ambient: the same step, with the shared library for its files.
     python: sandboxSocket ? {
-      async run(code, inputs, outputs, source, signal) {
+      async run(code, inputs, outputs, signal) {
         return await pythonStep(sandboxSocket, {
           code, inputs, outputs,
           validateOutput: publisher.title,
@@ -2094,7 +2080,7 @@ export function configureChat(ctx: FairyRuntime) {
       }
       const collection = options.get('collection');
       if (collection !== null) store.collection(collection);
-      const sorted = store.threads.filter(thread => collection === null || thread.membership?.collectionId === collection)
+      const sorted = store.threads.filter(thread => collection === null || thread.membership.collectionId === collection)
         .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
       if (!options.has('limit') && !options.get('q')?.trim()) {
         const items: PublicThread[] = [];
@@ -2160,7 +2146,7 @@ export function configureChat(ctx: FairyRuntime) {
           const view = await snapshot(state, paged);
           const rows = view.rows.map(presentRow);
           const latest = getThread(threadId);
-          return { ...view, rows, title: threadTitle(latest), collectionId: latest.membership?.collectionId ?? null };
+          return { ...view, rows, title: threadTitle(latest), collectionId: latest.membership.collectionId };
         },
         async history(cursor) {
           getThread(threadId);
@@ -2200,15 +2186,13 @@ export function configureChat(ctx: FairyRuntime) {
           const { values, createOnly, expected } = input;
           if (!values || typeof values !== 'object' || Array.isArray(values) ||
               Buffer.byteLength(JSON.stringify(values)) > 16000 ||
-              (createOnly !== undefined && typeof createOnly !== 'boolean') ||
-              (expected !== undefined && (createOnly || !expected || typeof expected !== 'object' || Array.isArray(expected) ||
-                Buffer.byteLength(JSON.stringify(expected)) > 16000))) {
+              (expected === undefined ? createOnly !== true :
+                createOnly !== undefined || !expected || typeof expected !== 'object' || Array.isArray(expected) ||
+                Buffer.byteLength(JSON.stringify(expected)) > 16000)) {
             throw new HttpError(400, 'Invalid interactive answer state.');
           }
-          // A browser that kept a state from before the server stored one creates the record with it. A record that
-          // another device saved in the meantime is returned as it is, instead of being replaced.
+          // Compare and write synchronously so a stale client cannot overwrite another device.
           if (createOnly === true && Object.hasOwn(records, key)) return records[key];
-          // Compare and write synchronously in the same turn. Older clients may omit the precondition.
           if (expected !== undefined && JSON.stringify(records[key]) !== JSON.stringify(expected)) return records[key] ?? null;
           records[key] = values as Record<string, unknown>;
           widgets.write(state.agent.id, records);
@@ -2343,9 +2327,7 @@ export function configureChat(ctx: FairyRuntime) {
           const live = store.get(thread.id);
           if (!refs || !live?.branches.some(item => item.sessionId === branch.sessionId)) continue;
           for (const id of refs.keys()) if (files.available(id)) {
-            const file = files.info(id);
-            resourceCatalog.recordOrigin(id, currentProject(live)?.id ?? null);
-            queueChatFile(file);
+            queueChatFile(files.info(id));
           }
           await new Promise<void>(resolve => setImmediate(resolve));
         }

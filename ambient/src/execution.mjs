@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import {
-  createBrokerClient, hash, isOutputDigest, isSafeFilename, isTransferBytes, isWorkspaceGeneration, readScope,
-  runInWorkspace, BrokerError,
+  createBrokerClient, hash, isOutputDigest, isSafeFilename, isTransferBytes, readScope, runInWorkspace,
 } from '../executor/client.mjs';
 
 // Native execution for an Ambient Assistant. The protocol is the one Chat uses; what differs is the workspace and
@@ -31,29 +30,38 @@ const executionFiles = {
   } },
 };
 
-function transfers(args) {
-  const inputs = (args.inputs ?? []).map(item => ({ id: item?.revision_id ?? item?.id, alias: item?.alias ?? item?.name }));
-  const outputs = (args.outputs ?? []).map(item => typeof item === 'string' ? { name: item } : item);
-  const bases = outputs.flatMap(item => item?.base_revision_id === undefined ? [] : [item.base_revision_id]);
-  if (inputs.length > 6 || outputs.length > 6 || inputs.some(item => !isSafeFilename(item.alias) || !fileIdPattern.test(item.id)) ||
-      outputs.some(item => !item || !isSafeFilename(item.name)) || new Set(inputs.map(item => item.alias)).size !== inputs.length ||
-      new Set(outputs.map(item => item.name)).size !== outputs.length || new Set(bases).size !== bases.length ||
-      bases.some(id => !fileIdPattern.test(id))) {
+const revision = value => typeof value === 'string' && fileIdPattern.test(value);
+const declared = (item, fields) => item && typeof item === 'object' && !Array.isArray(item) &&
+  Object.keys(item).every(key => Object.hasOwn(fields, key));
+
+function transfers({ inputs = [], outputs = [] }) {
+  if (!Array.isArray(inputs) || !Array.isArray(outputs) || inputs.length > 6 || outputs.length > 6 ||
+      inputs.some(item => !declared(item, executionFiles.inputs.items.properties) ||
+        !revision(item.revision_id) || !isSafeFilename(item.alias)) ||
+      outputs.some(item => !declared(item, executionFiles.outputs.items.properties) || !isSafeFilename(item.name) ||
+        (item.title !== undefined && typeof item.title !== 'string') ||
+        (item.base_revision_id !== undefined && !revision(item.base_revision_id)))) {
     throw expected('Choose up to six library files as inputs and six outputs with unique ASCII basenames and distinct revision targets.');
   }
-  return { inputs, outputs };
+  const bases = outputs.flatMap(item => item.base_revision_id === undefined ? [] : [item.base_revision_id]);
+  if (new Set(inputs.map(item => item.alias)).size !== inputs.length ||
+      new Set(outputs.map(item => item.name)).size !== outputs.length || new Set(bases).size !== bases.length) {
+    throw expected('Use unique input aliases, output names and revision targets.');
+  }
+  return { inputs: inputs.map(({ revision_id, alias }) => ({ id: revision_id, alias })), outputs };
 }
 
-function sourceHeader(assistantId, assistantName) {
-  // HTTP header values must remain ASCII; JSON.parse restores the original name.
-  return JSON.stringify({ assistantId, assistantName }).replace(/[^\x00-\x7f]/g, char =>
-    '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+export async function deliveredFile(response) {
+  const file = await response.json();
+  if (!revision(file?.revisionId) || !revision(file.resourceId) || !Number.isSafeInteger(file.version) || file.version < 1) {
+    throw new Error('The shared library returned an invalid file.');
+  }
+  return file;
 }
 
-// `chat` turns an internal path of Chat into its absolute URL; `token` is the service token both products share.
-export function createAmbientExecution({ env = process.env, chat, logger = console }) {
+// `chat` turns an internal path of Chat into its absolute URL.
+export function createAmbientExecution({ env = process.env, chat }) {
   const client = createBrokerClient(env);
-  const scopes = new Map();
   let network;
   let readiness;
   let readyUntil = 0;
@@ -105,16 +113,16 @@ export function createAmbientExecution({ env = process.env, chat, logger = conso
         ...executionFiles,
       },
       // Runs the step for one run of an Assistant. It answers the text and the IDs of the files it delivered.
-      async run(turn, args, signal) {
+      async run(args, signal) {
         if (Object.keys(args).some(key => !['code', 'inputs', 'outputs'].includes(key))) {
           throw expected('Use the arguments declared by run_python.');
         }
-        const { code, outputs = [] } = args;
-        const inputs = transfers(args).inputs.map(({ id, alias }) => ({ id, name: alias }));
+        const { code } = args;
+        const { inputs, outputs } = transfers(args);
         const response = await fetch(chat('/internal/v1/python'), {
           method: 'POST',
           headers: { ...headers(), 'content-type': 'application/json' },
-          body: JSON.stringify({ code, inputs, outputs, source: { assistantId: turn.assistantId, assistantName: turn.assistantName } }),
+          body: JSON.stringify({ code, inputs: inputs.map(({ id, alias }) => ({ id, name: alias })), outputs }),
           redirect: 'error',
           signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
         });
@@ -123,7 +131,8 @@ export function createAmbientExecution({ env = process.env, chat, logger = conso
           throw expected(typeof reason?.error === 'string' ? reason.error : 'Python could not run.');
         }
         const result = await response.json();
-        return { ...result, artifacts: result.artifacts ?? [] };
+        if (!Array.isArray(result?.fileIds) || !Array.isArray(result.artifacts)) throw expected('Invalid Python result.');
+        return result;
       },
     },
     tool: {
@@ -169,11 +178,6 @@ export function createAmbientExecution({ env = process.env, chat, logger = conso
           throw expected('The workspace of this Assistant was destroyed. Its /work files are gone. Call run_container with recreate=true to start fresh.');
         }
         if (recreate && previous.state !== 'destroyed') throw expected('Recreate requires a destroyed workspace.');
-        const known = new Set(previous.state === 'active' ? previous.inputs.map(item => item.id) : []);
-        const staged = inputs.map(item => ({ id: item.id, alias: item.alias }));
-        const ids = [...new Set([...known, ...staged.map(item => item.id)])];
-        for (const item of inputs) known.add(item.id);
-
         // The input's size comes from the library, and is read once per upload.
         const sizes = new Map();
         async function sizeOf(id) {
@@ -185,7 +189,6 @@ export function createAmbientExecution({ env = process.env, chat, logger = conso
           return sizes.get(id);
         }
         for (const item of inputs) await sizeOf(item.id);
-        scopes.set(scope, { assistant, ids });
 
         const outcome = await runInWorkspace(client, {
           scope, operationId, command, recreate, expectedGeneration: previous.generation,
@@ -209,16 +212,18 @@ export function createAmbientExecution({ env = process.env, chat, logger = conso
           if (result.outputs.length > outputs.length) throw new Error('Invalid native execution result.');
           saved = [];
           for (const delivery of deliveries) {
-            if (!isOutputDigest(delivery.sha256) || !isTransferBytes(delivery.bytes)) throw new Error('The execution service returned an unexpected output.');
-            // A delivered file joins the shared library under this Assistant, and is shown as its card.
+            const declaration = outputs.find(item => item.name === delivery.name);
+            if (!declaration || !isOutputDigest(delivery.sha256) || !isTransferBytes(delivery.bytes)) {
+              throw new Error('The execution service returned an unexpected output.');
+            }
             const response = await fetch(chat('/internal/v1/execution/deliver'), {
               method: 'POST',
               headers: {
                 ...headers(),
                 'content-type': 'application/octet-stream',
                 'x-fairy-file-name': delivery.name,
-                'x-fairy-output': encodeURIComponent(JSON.stringify(outputs.find(item => item.name === delivery.name))),
-                'x-fairy-file-source': sourceHeader(assistant, turn.assistantName),
+                'x-fairy-output': encodeURIComponent(JSON.stringify(declaration)),
+                'x-fairy-file-producer': NATIVE_TOOL,
               },
               body: Readable.toWeb(Readable.from(await delivery.open())),
               duplex: 'half',
@@ -227,16 +232,14 @@ export function createAmbientExecution({ env = process.env, chat, logger = conso
             });
             if (response.status === 409) throw expected('The file changed. Read its current revision before retrying with a new base_revision_id.');
             if (!response.ok) throw new Error('A delivered file could not be stored in the shared library.');
-            const file = await response.json();
-            if (!fileIdPattern.test(file.id)) throw new Error('The shared library returned an invalid file.');
-            saved.push(file);
+            saved.push(await deliveredFile(response));
           }
-          const text = [output, ...saved.map(file => `Delivered ${file.name} (ID ${file.id}).`)].filter(Boolean).join('\n') ||
+          const text = [output, ...saved.map(file => `Delivered ${file.name} (ID ${file.revisionId}).`)].filter(Boolean).join('\n') ||
             'Command completed without output.';
-          const artifacts = saved.filter(file => file.resourceId && file.version).map(file => ({
-            resource_id: file.resourceId, revision_id: file.id, title: file.name, version: file.version, bytes: file.bytes,
+          const artifacts = saved.map(file => ({
+            resource_id: file.resourceId, revision_id: file.revisionId, title: file.name, version: file.version, bytes: file.bytes,
           }));
-          return { text, fileIds: saved.map(file => file.id), artifacts };
+          return { text, fileIds: saved.map(file => file.revisionId), artifacts };
         } finally {
           await outcome.done();
         }

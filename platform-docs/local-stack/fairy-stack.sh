@@ -60,14 +60,17 @@ ensure_vm() {
 ensure_local_env() {
   [ ! -L "$state/local.env" ] || die "Refusing linked local.env"
   [ -d "$state" ] || mkdir -m 700 "$state"
-  [ -d "$state/env" ] || mkdir -m 700 "$state/env"
-  if [ ! -f "$state/local.env" ]; then
+  if [ ! -e "$state/local.env" ]; then
     log "Creating $state/local.env"
-    (umask 077
+    (umask 077; set -C
     cat >"$state/local.env" <<EOF
 # Private settings of this machine's Fairy stack. Edit freely; this file is never committed.
 MODEL_ADMIN_TOKEN=$(openssl rand -hex 32)
 FAIRY_INTEROP_TOKEN=$(openssl rand -hex 32)
+FAIRY_CHAT_CONNECTOR_TOKEN=$(openssl rand -hex 32)
+DREAM_CHAT_TOKEN=$(openssl rand -hex 32)
+DREAM_AMBIENT_TOKEN=$(openssl rand -hex 32)
+DREAM_CODE_TOKEN=$(openssl rand -hex 32)
 # Model management, Chat and Ambient share this token to report search provider cooldowns.
 MODEL_SERVICE_TOKEN=$(openssl rand -hex 32)
 # Provider keys and OAuth clients come from the workspace .env.
@@ -85,30 +88,16 @@ EOF
   fi
   [ -f "$state/local.env" ] && [ ! -L "$state/local.env" ] && [ "$(stat -f '%Lp' "$state/local.env")" = 600 ] ||
     die "Expected a private regular local.env (0600)"
-  if ! grep -q '^FAIRY_CHAT_CONNECTOR_TOKEN=' "$state/local.env"; then
-    printf '\nFAIRY_CHAT_CONNECTOR_TOKEN=%s\n' "$(openssl rand -hex 32)" >>"$state/local.env"
-  fi
   local name
   for name in FAIRY_CHAT_CONNECTOR_TOKEN MODEL_ADMIN_TOKEN FAIRY_INTEROP_TOKEN MODEL_SERVICE_TOKEN CONNECTOR_ENCRYPTION_KEY; do
     grep -q "^$name=[^[:space:]]" "$state/local.env" || die "$name is empty in $state/local.env"
   done
-  # Only bootstrap a stack with no role settings. An explicit blank disables that role.
-  case "$action" in
-    up | build | restart)
-      grep -Eq '^[[:space:]]*DREAM_(CHAT|AMBIENT|CODE)_TOKEN[[:space:]]*=' "$state/local.env" || {
-        [ "$?" -eq 1 ] || die "Cannot check local Dream settings"
-        local chat ambient code
-        chat=$(openssl rand -hex 32)
-        ambient=$(openssl rand -hex 32)
-        code=$(openssl rand -hex 32)
-        printf '\nDREAM_CHAT_TOKEN=%s\nDREAM_AMBIENT_TOKEN=%s\nDREAM_CODE_TOKEN=%s\n' \
-          "$chat" "$ambient" "$code" >>"$state/local.env"
-      } ;;
-  esac
+  grep -Eq '^[[:space:]]*DREAM_(CHAT|AMBIENT|CODE)_TOKEN[[:space:]]*=' "$state/local.env" ||
+    die "Missing Dream role settings in $state/local.env; use explicit blank tokens to disable Dream"
+  [ -d "$state/env" ] || mkdir -m 700 "$state/env"
 }
 
 prepare_env() {
-  ensure_local_env
   chat_id=$(src_id chat)
   model_id=$(src_id model-management)
   memory_id=$(src_id memory)
@@ -441,10 +430,14 @@ if [ "$action" != status ]; then
 fi
 
 case "$action" in
+  up | build | restart | logs | compose) ensure_local_env ;;
+esac
+
+case "$action" in
   features) show_features "$@" ;;
   down)
     portal_down
-    if vm_running; then prepare_env; stop_projects; stop_executor; fi
+    if vm_running; then ensure_local_env; prepare_env; stop_projects; stop_executor; fi
     gateway down ;;
   status)
     if vm_running; then show_status; else die "Colima VM $profile is not running"; fi

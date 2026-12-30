@@ -66,7 +66,8 @@ export function createPeers(env = process.env) {
     connector: peerClient(env.FAIRY_CONNECTOR_URL, env.FAIRY_CONNECTOR_TOKEN ?? token, {}, true),
     peers: {
       chat: peerClient(env.FAIRY_CHAT_URL, env.FAIRY_CHAT_TOKEN ?? token),
-      code: peerClient(env.FAIRY_CODE_URL, env.FAIRY_CODE_TOKEN || token, headers),
+      code: env.FAIRY_CODE_URL && env.FAIRY_CODE_TOKEN?.trim()
+        ? peerClient(env.FAIRY_CODE_URL, env.FAIRY_CODE_TOKEN, headers) : undefined,
     },
   };
 }

@@ -1,3 +1,4 @@
+import { initializeSchema } from './sqlite-schema.mjs';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { setImmediate as yieldToIo } from 'node:timers/promises';
@@ -86,9 +87,8 @@ export function createResourceIndex(path: string, options: Options) {
   });
   const vectorsAvailable = enableVectors(db, options.loadVectorExtension);
   try {
-    db.exec(`PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = FULL;
-      CREATE TABLE IF NOT EXISTS resource_index_files (
+    initializeSchema(db, `
+      CREATE TABLE resource_index_files (
         id TEXT PRIMARY KEY, generation TEXT NOT NULL, file TEXT NOT NULL,
         semantic INTEGER NOT NULL, cursor INTEGER NOT NULL DEFAULT 0,
         chunk_count INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, partial INTEGER NOT NULL DEFAULT 0,
@@ -96,36 +96,24 @@ export function createResourceIndex(path: string, options: Options) {
         extract_failures INTEGER NOT NULL DEFAULT 0, embed_failures INTEGER NOT NULL DEFAULT 0,
         extract_retry_at INTEGER DEFAULT 0, embed_retry_at INTEGER DEFAULT 0
       ) STRICT;
-      CREATE TABLE IF NOT EXISTS resource_index_chunks (
+      CREATE TABLE resource_index_chunks (
         id INTEGER PRIMARY KEY, file_id TEXT NOT NULL REFERENCES resource_index_files(id) ON DELETE CASCADE,
         location TEXT NOT NULL, text TEXT NOT NULL, normalized TEXT NOT NULL,
         is_title INTEGER NOT NULL DEFAULT 0,
         vector BLOB CHECK (length(vector) = ${vectorBytes})
       ) STRICT;
-      CREATE INDEX IF NOT EXISTS resource_chunks_by_file ON resource_index_chunks(file_id);
-      CREATE INDEX IF NOT EXISTS resource_chunks_waiting_for_vector ON resource_index_chunks(file_id, id) WHERE vector IS NULL;
-      CREATE TABLE IF NOT EXISTS resource_index_pages (
+      CREATE INDEX resource_chunks_by_file ON resource_index_chunks(file_id);
+      CREATE INDEX resource_chunks_waiting_for_vector ON resource_index_chunks(file_id, id) WHERE vector IS NULL;
+      CREATE TABLE resource_index_pages (
         file_id TEXT NOT NULL REFERENCES resource_index_files(id) ON DELETE CASCADE,
         page INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY(file_id, page)
       ) STRICT;
-      CREATE TABLE IF NOT EXISTS resource_index_config (
+      CREATE TABLE resource_index_config (
         key TEXT PRIMARY KEY, value TEXT NOT NULL
       ) STRICT;
+      CREATE UNIQUE INDEX resource_title_by_file ON resource_index_chunks(file_id) WHERE is_title = 1;
     `);
-    if (!db.prepare('PRAGMA table_info(resource_index_chunks)').all().some(column => column.name === 'is_title')) {
-      db.exec('ALTER TABLE resource_index_chunks ADD COLUMN is_title INTEGER NOT NULL DEFAULT 0');
-    }
-    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS resource_title_by_file ON resource_index_chunks(file_id) WHERE is_title = 1');
-    const columns = new Set(db.prepare('PRAGMA table_info(resource_index_files)').all().map(column => column.name));
-    // Previously failed revisions receive a new bounded attempt when retry state is first installed.
-    for (const stage of ['extract', 'embed']) {
-      if (!columns.has(stage + '_failures')) {
-        db.exec(`ALTER TABLE resource_index_files ADD COLUMN ${stage}_failures INTEGER NOT NULL DEFAULT 0`);
-      }
-      if (!columns.has(stage + '_retry_at')) {
-        db.exec(`ALTER TABLE resource_index_files ADD COLUMN ${stage}_retry_at INTEGER DEFAULT 0`);
-      }
-    }
+    db.exec('PRAGMA synchronous = FULL');
   } catch (error) {
     db.close();
     throw error;
@@ -405,8 +393,8 @@ export function createResourceIndex(path: string, options: Options) {
       return { indexStatus, textStatus, semanticStatus, indexedChunks: file?.chunk_count ?? 0, indexError: indexError ?? undefined, coverage, incompletePages };
     },
     async search(files: readonly ChatFile[], phrase: string, limit: number, signal: AbortSignal,
-      type: SearchType | true = 'exact_text', { distinctFiles = false, content = true, keywords = false } = {}) {
-      const mode = searchType(type === true ? undefined : type);
+      type: SearchType = 'exact_text', { distinctFiles = false, content = true, keywords = false } = {}) {
+      const mode = searchType(type);
       const query = normalize(phrase.trim());
       if (!query || !Number.isSafeInteger(limit) || limit < 1) return [];
       signal.throwIfAborted();
@@ -444,7 +432,7 @@ export function createResourceIndex(path: string, options: Options) {
       }) : candidates;
       return hits.slice(0, limit).map(hit => {
         const file = fileMap.get(hit.file_id)!;
-        return { id: file.id, version: file.revisionId ?? file.id, resourceId: file.resourceId,
+        return { id: file.id, version: file.revisionId, resourceId: file.resourceId,
           name: file.name, location: hit.location,
           ...(mode === 'semantic' ? { score: hit.score, excerpt: clipExcerpt(hit.text, 650) } : { excerpt: excerpt(hit.text, query, terms) }) };
       });

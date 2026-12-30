@@ -32,7 +32,7 @@ test('a Codex imagegen tool on any Ambient model delivers its attachment through
     for await (const chunk of req) chunks.push(chunk);
     deliveries.push({ url: req.url, method: req.method, headers: req.headers, body: Buffer.concat(chunks).toString() });
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ id: fileId, name: 'generated.png' }));
+    res.end(JSON.stringify({ id: fileId, revisionId: fileId, resourceId: 'd34a115a-1d9b-4c43-8eea-65188c684efc', version: 1, name: 'generated.png' }));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -106,6 +106,7 @@ test('a Codex imagegen tool on any Ambient model delivers its attachment through
   assert.equal(deliveries[0].headers['content-type'], 'application/octet-stream');
   assert.equal(deliveries[0].headers['x-fairy-file-name'], 'generated.png');
   assert.deepEqual(JSON.parse(decodeURIComponent(deliveries[0].headers['x-fairy-output'])), { name: 'generated.png' });
-  assert.deepEqual(JSON.parse(deliveries[0].headers['x-fairy-file-source']), { assistantId: 'assistant-1', assistantName: '☃ Work' });
+  assert.equal(deliveries[0].headers['x-fairy-file-producer'], 'imagegen');
+  assert.equal(deliveries[0].headers['x-fairy-file-source'], undefined);
   assert.equal(deliveries[0].body, 'png-bytes');
 });

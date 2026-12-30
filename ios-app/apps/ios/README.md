@@ -4,7 +4,7 @@ This SwiftUI app opens the production Fairy Portal in a persistent `WKWebView`. 
 
 ## Build and install
 
-With Xcode and XcodeGen installed, run `bash apps/ios/build-ipa.sh` from the repository root. Import `apps/ios/build/Fairy-SideStore.ipa` from Files into SideStore on an iPhone with Developer Mode enabled. SideStore signs the device build during installation. Keep the existing `app.ibobby.agent` app identifier when refreshing or updating the installation.
+With Xcode and XcodeGen installed, run `bash ios-app/apps/ios/build-ipa.sh` from the Fairy monorepo root. Import `ios-app/apps/ios/build/Fairy-SideStore.ipa` from Files into SideStore on an iPhone with Developer Mode enabled. SideStore signs the device build during installation. Keep the existing `app.ibobby.agent` app identifier when refreshing or updating the installation.
 
 Set `FairyPortalHost` and `FairyAccessHost` in `project.yml` before building for another deployment. XcodeGen embeds them in the app's Info.plist.
 

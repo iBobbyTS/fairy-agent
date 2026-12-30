@@ -12,7 +12,7 @@ const memoryPrefix = '/api/shared/memory';
 test('Ambient and Outlook use private bindings and restrict callback navigation and redirects', async () => {
   const origin = 'https://agent.example.test';
   const forwarded = [];
-  let callbackRedirect = '/#settings/connectors';
+  let callbackRedirect = '/#connectors/microsoft';
   const upstream = {
     fetch: async (target, options) => {
       assert.equal(options.headers.get('authorization'), 'Bearer private-interop');
@@ -56,10 +56,10 @@ test('Ambient and Outlook use private bindings and restrict callback navigation 
   assert.equal((await call('/api/connectors/accounts')).status, 200);
   const returned = await call(callback, 'GET', navigation);
   assert.equal(returned.status, 303);
-  assert.equal(returned.headers.get('location'), '/#connectors/outlook');
+  assert.equal(returned.headers.get('location'), callbackRedirect);
   assert.equal(returned.headers.get('referrer-policy'), 'no-referrer');
   callbackRedirect = '/?connector=error#settings/connectors';
-  assert.equal((await call(callback, 'GET', navigation)).headers.get('location'), '/?connector=error#connectors/outlook');
+  assert.equal((await call(callback, 'GET', navigation)).status, 502);
   callbackRedirect = '/#connectors/outlook/9a2d76d9-b98c-466f-9989-32b905d2431e';
   assert.equal((await call(callback, 'GET', navigation)).headers.get('location'), callbackRedirect);
   callbackRedirect = 'https://untrusted.example.test/#settings/connectors';
@@ -146,12 +146,13 @@ test('model settings go directly to their private service with a Worker-owned cr
   assert.equal((await call(prefix + '/internal/v1/runtime')).status, 404);
   assert.equal((await call(prefix)).status, 200);
   const change = {
+    assignmentRevision: 'initial',
     assignments: {
       chat: {models: ['flash'], defaultModel: 'flash'},
       ambient: {models: ['flash'], defaultModel: 'flash'},
       memory: {models: ['pro'], defaultModel: 'pro'},
     },
-    searchProviders: {order: ['go']},
+    searchProviders: {order: ['codex', 'deepseek']},
   };
   assert.equal((await call(prefix, 'PATCH', origin, access, '{}', 'application/jsonp')).status, 415);
   assert.equal((await call(prefix, 'PATCH', origin, access, JSON.stringify(change), 'Application/JSON ; charset=utf-8')).status, 200);

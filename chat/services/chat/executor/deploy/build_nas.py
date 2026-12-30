@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 from common import hash_file, image_id, image_identity, output, release_name, run, save_json, verify_manifest
-from nas import ARCHIVE, BUILD_FILES, COMPOSE, SERVICES, bundle_files
+from nas import ARCHIVE, BUILD_FILES, COMPOSE, SERVICES, check_templates
 
 
 CHAT = Path(__file__).resolve().parents[2]
@@ -106,12 +106,23 @@ def check_context(root=ROOT):
         raise ValueError("Chat build stage must copy the shared Fairy runtime.")
     if "COPY packages/ui/ ./packages/ui/" not in build_stage.splitlines():
         raise ValueError("Chat build stage must copy the allowed packages/ui directory.")
-    if "COPY packages/contracts/chat.ts ./packages/contracts/" not in build_stage.splitlines():
-        raise ValueError("Chat build stage must copy the shared Chat contract.")
+    copied = set()
+    for line in build_stage.splitlines():
+        parts = line.split()
+        if parts[:1] == ["COPY"] and parts[-1] == "./packages/contracts/":
+            copied.update(parts[1:-1])
+    for path in required:
+        if path.parent == root / "packages/contracts" and path.relative_to(root).as_posix() not in copied:
+            raise ValueError(f"Chat build stage must copy the shared contract: {path.name}")
 
 
 def shared_sources(action):
     run('node', 'tools/shared.mjs', action, 'chat', cwd=ROOT.parent)
+
+
+def dirty_sources():
+    shared = json.loads(output('node', 'tools/shared.mjs', 'inputs', 'chat', cwd=ROOT.parent))
+    return output('git', '-C', ROOT.parent, 'status', '--porcelain', '--', ROOT.name, *shared)
 
 
 def build(release, target, reuse):
@@ -119,8 +130,8 @@ def build(release, target, reuse):
     if target.exists():
         raise ValueError('Choose a new bundle output directory.')
     source = output('git', '-C', ROOT, 'rev-parse', 'HEAD')
-    if output('git', '-C', ROOT, 'status', '--porcelain'):
-        raise ValueError('Commit the monorepo release source before building a NAS bundle.')
+    if dirty_sources():
+        raise ValueError('Commit the Chat release sources before building a NAS bundle.')
     shared_sources('sync')
     check_context()
     companions = companion_images(reuse) if reuse else {}
@@ -134,7 +145,7 @@ def build(release, target, reuse):
             build_image(build_target, reference, source)
     # Git status covers the canonical packages but not their ignored Docker inputs.
     shared_sources('check')
-    if output('git', '-C', ROOT, 'rev-parse', 'HEAD') != source or output('git', '-C', ROOT, 'status', '--porcelain'):
+    if output('git', '-C', ROOT, 'rev-parse', 'HEAD') != source or dirty_sources():
         raise ValueError('The release source changed while building the images.')
 
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -157,7 +168,8 @@ def build(release, target, reuse):
 
 
 def check(bundle):
-    verify_manifest(bundle, bundle_files(bundle))
+    verify_manifest(bundle, BUILD_FILES)
+    check_templates(bundle)
     config = json.loads((bundle / 'nas.json').read_text())
     if set(config['imageIds']) != set(SERVICES):
         raise ValueError('NAS archive must contain the three Chat images.')

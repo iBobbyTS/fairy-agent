@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { codexAccount } from '../src/credentials.mjs';
-import { openAssignments } from '../src/assignments.mjs';
+import { assignmentRevision, openAssignments } from '../src/assignments.mjs';
 import { modelServer } from '../src/http.mjs';
 import { createModelProviders } from '../src/providers.mjs';
 import { projectionWriter } from '../src/projections.mjs';
@@ -28,6 +28,10 @@ const replacement = 'rotated-opencode-key';
 const secrets = [...Object.values(keys), adminToken, serviceToken, replacement];
 const empty = { models: [], defaultModel: null };
 const selection = id => ({ models: [id], defaultModel: id });
+
+function update(store, catalog, assignments, search) {
+  store.update(catalog, assignments, search, assignmentRevision(store.current(catalog)));
+}
 
 function fixtureSources(lists, failing) {
   return Object.fromEntries(Object.keys(lists).map(provider => [provider, {
@@ -63,6 +67,22 @@ async function launch(env) {
     },
   };
 }
+
+test('invalid assignments stop startup before credentials or projections are written', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'fairy-invalid-settings-'));
+  const path = join(home, 'model-assignments.json');
+  const before = JSON.stringify({ chat: selection('previous'), ambient: empty });
+  await writeFile(path, before);
+  const run = await launch({ ...keys, FAIRY_HOME: home, MODEL_BIND: '127.0.0.1', MODEL_PORT: '0',
+    MODEL_ADMIN_TOKEN: adminToken, MODEL_CHAT_OUTPUT_DIR: home, MODEL_AMBIENT_OUTPUT_DIR: home,
+    MODEL_MEMORY_OUTPUT_DIR: home, NODE_OPTIONS: '--import=' + fixtures });
+  t.after(async () => { await run.stop(); await rm(home, { recursive: true, force: true }); });
+  const [code] = await once(run.child, 'exit', { signal: AbortSignal.timeout(5000) });
+  assert.equal(code, 1);
+  assert.match(run.logs(), /startup failed/);
+  assert.equal(await readFile(path, 'utf8'), before);
+  for (const name of ['.credentials.yaml', 'models.json']) await assert.rejects(stat(join(home, name)), { code: 'ENOENT' });
+});
 
 test('native Fairy manager authenticates writes, distributes scoped files, and restores state', async t => {
   const root = await mkdtemp(join(tmpdir(), 'fairy-model-management-'));
@@ -158,8 +178,8 @@ test('native Fairy manager authenticates writes, distributes scoped files, and r
   const assignments = { chat: selection(deepseek.id), ambient: selection(go),
     memory: { ...selection(go), reasoningEffort: 'low' } };
   const order = ['deepseek', 'codex'];
-  const patch = (assignments, order, status = 200) => request('/v1/settings', { method: 'PATCH', status,
-    body: { assignments, searchProviders: { order } } });
+  const patch = async (assignments, order, status = 200) => request('/v1/settings', { method: 'PATCH', status,
+    body: { assignments, assignmentRevision: (await settings()).assignmentRevision, searchProviders: { order } } });
   assert.match((await patch(assignments, ['unknown'], 400)).output, /Keep known search providers in the order/);
   assert.match((await patch({ ...assignments, memory: selection('fake') }, order, 400)).output, /Choose an available model for Memory/);
   await patch({ ...assignments, memory: { models: [go], defaultModel: null } }, order, 400);
@@ -278,6 +298,27 @@ async function settingsFixture(t, beforePublish) {
   return { path, failing, providers, settings, projection, order, server };
 }
 
+test('assignment edits require a revision and all three surfaces before saving or publishing', async t => {
+  let publications = 0;
+  const { path, settings, order } = await settingsFixture(t, () => { publications++; });
+  const { assignments, assignmentRevision } = await settings();
+  const edit = { assignments, assignmentRevision, ...order() };
+  for (const invalid of [{ assignments }, { assignments, ...order() }, { ...edit, assignmentRevision: null },
+    { ...edit, assignmentRevision: '' }, { ...edit, assignmentRevision: 1 }, { ...edit, memory: empty },
+    { ...edit, searchProviders: { order: [], items: [] } }, { ...edit, assignments: { ...assignments, extra: empty } },
+    ...Object.keys(assignments).map(key => ({ ...edit, assignments: { ...assignments, [key]: undefined } })),
+  ]) await settings(invalid, 400);
+  assert.equal(publications, 0);
+  await assert.rejects(stat(path), { code: 'ENOENT' });
+  const saved = await settings({ ...edit, assignments: { ...assignments, ambient: assignments.chat } });
+  const before = await readFile(path, 'utf8');
+  await settings(edit, 409);
+  await settings({ assignments }, 400);
+  assert.equal(publications, 1);
+  assert.equal(await readFile(path, 'utf8'), before);
+  assert.deepEqual(await settings(), saved);
+});
+
 test('saved settings remain pending for concurrent readers until publication completes', async t => {
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
@@ -291,6 +332,8 @@ test('saved settings remain pending for concurrent readers until publication com
     return response.status;
   };
   await settings(order('unknown'), 400);
+  await settings(order('go'), 400);
+  await settings(order('go', 'other'), 400);
   const original = await settings();
   assert.equal(original.applied, true);
   assert.equal(await health(), 200);
@@ -337,7 +380,7 @@ test('search order and access edits preserve or revoke Memory through a catalogu
     { ...order(), memory: empty }, { ...order(), retryPublish: true }, { ...order(), assignments: latest },
     { ...order(), assignments: { ...latest, memory: empty } },
     { ...order(), assignments: { ...stale.assignments, memory: selection('alpha:one') } },
-  ]) await settings(invalid, 400);
+  ]) await settings(Object.hasOwn(invalid, 'assignments') ? { ...invalid, assignmentRevision: saved.assignmentRevision } : invalid, 400);
   assert.deepEqual((await settings()).searchProviders.order, saved.searchProviders.order);
   const subset = await settings(order('codex', 'codex'));
   assert.deepEqual(subset.searchProviders.order, ['codex']);
@@ -372,9 +415,9 @@ test('search order and access edits preserve or revoke Memory through a catalogu
   assert.deepEqual(await projection('memory'), memory);
   assert.deepEqual(openAssignments(path, {}).current([]), edited);
   await settings({ assignments: latest, assignmentRevision: saved.assignmentRevision }, 409);
-  const revoked = await settings({ assignments: { ...edited, memory: empty } });
+  const revoked = await settings({ assignments: { ...edited, memory: empty }, assignmentRevision: changed.assignmentRevision });
   assert.deepEqual(await projection('memory'), { revision: '', url: '', model: '', apiKey: '' });
-  await settings({ assignments: edited }, 400);
+  await settings({ assignments: edited, assignmentRevision: revoked.assignmentRevision }, 400);
   failing.clear();
   providers.invalidate();
   const recovered = await settings({ assignments: stale.assignments, assignmentRevision: revoked.assignmentRevision });
@@ -382,38 +425,40 @@ test('search order and access edits preserve or revoke Memory through a catalogu
   assert.deepEqual(recovered.searchProviders.order, []);
 });
 
-test('first order save needs a complete catalogue and keeps both old assignment formats readable', async t => {
+test('first order save requires a complete catalogue; incomplete files are rejected unchanged', async t => {
   const root = await mkdtemp(join(tmpdir(), 'fairy-search-defaults-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const initial = { provider: 'deepseek-official', memoryModel: 'flash' };
-  const catalog = [{ id: 'deepseek-official:flash', provider: initial.provider, model: 'flash', contextWindow: 32_768 }];
+  const path = join(root, 'model-assignments.json');
+  const initial = { provider: 'deepseek-official', memoryModel: 'deepseek-official:flash' };
+  const catalog = [{ id: initial.memoryModel, provider: initial.provider, model: 'flash', contextWindow: 32_768 }];
   const expected = selection(catalog[0].id);
-  const legacy = { chat: selection('previous'), ambient: empty };
-  const partial = { entries: [], unavailable: new Set([initial.provider]) };
-  for (const stored of [undefined, legacy]) {
-    const path = join(root, stored ? 'legacy.json' : 'new.json');
-    if (stored) await writeFile(path, JSON.stringify(stored));
-    const settings = openAssignments(path, initial);
-    if (!stored) {
-      assert.throws(() => settings.updateOrder(partial, []), /before the first save/);
-      await assert.rejects(stat(path), { code: 'ENOENT' });
-    }
-    settings.updateOrder(stored ? partial : { entries: catalog, unavailable: new Set() }, []);
-    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {
-      ...(stored ?? { chat: expected, ambient: empty, memory: expected }), search: { order: [] },
-    });
-    const reopened = openAssignments(path, initial);
-    assert.deepEqual(reopened.order(), []);
-    assert.deepEqual(reopened.current(catalog), { chat: stored?.chat ?? expected, ambient: empty, memory: expected });
+  const assignments = { chat: expected, ambient: empty, memory: expected };
+  const settings = openAssignments(path, initial);
+  assert.throws(() => settings.updateOrder({ entries: [], unavailable: new Set([initial.provider]) }, []), /before the first save/);
+  assert.throws(() => settings.update(catalog, assignments), /assignmentRevision/);
+  await assert.rejects(stat(path), { code: 'ENOENT' });
+  settings.updateOrder({ entries: catalog, unavailable: new Set() }, []);
+  const complete = { ...assignments, search: { order: [] } };
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), complete);
+  const reopened = openAssignments(path, initial);
+  assert.deepEqual(reopened.order(), []);
+  assert.deepEqual(reopened.current([]), assignments);
+  for (const invalid of [{ chat: expected, ambient: empty }, ...Object.keys(complete).map(key => ({ ...complete, [key]: undefined })),
+    { ...complete, search: {} }, { ...complete, search: { order: null } }, { ...complete, memory: null },
+    { ...complete, chat: { ...expected, extra: 1 } }, { ...complete, extra: 1 }]) {
+    const before = JSON.stringify(invalid);
+    await writeFile(path, before);
+    assert.throws(() => openAssignments(path, initial));
+    assert.equal(await readFile(path, 'utf8'), before);
+    await assert.rejects(stat(path + '.new'), { code: 'ENOENT' });
   }
 });
 
-test('legacy assignments migrate a matching Memory model once and reject unsupported protocols', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'fairy-model-migration-'));
+test('Memory uses only exact catalogue IDs and rejects unsupported protocols', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'fairy-model-protocols-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const path = join(root, 'model-assignments.json');
-  const legacy = { chat: selection('go'), ambient: selection('codex') };
-  await writeFile(path, JSON.stringify(legacy));
+  const choices = { chat: selection('go'), ambient: selection('codex') };
   const catalog = [
     { id: 'codex', provider: 'openai-codex', model: 'deepseek-v4.1-flash', contextWindow: 32_768 },
     { id: 'go', provider: 'opencode-go', model: 'deepseek-v4.1-flash', contextWindow: 65_536 },
@@ -421,18 +466,18 @@ test('legacy assignments migrate a matching Memory model once and reject unsuppo
     { id: 'custom', provider: 'custom', model: 'chat' },
   ];
   const piProfiles = { custom: { api: 'openai-completions', baseURL: 'https://example.invalid/v1/' } };
-  const assignments = openAssignments(path, { memoryModel: 'deepseek-v4.1-flash', piProfiles });
-  assert.deepEqual(assignments.current(catalog), { ...legacy, memory: selection('go') });
+  const assignments = openAssignments(path, { memoryModel: 'go', piProfiles });
+  assert.deepEqual(assignments.current(catalog).memory, selection('go'));
   assert.deepEqual(assignments.order(), ['codex', 'deepseek']);
   assert.equal(assignments.memoryUrl(catalog[3]), 'https://example.invalid/v1/chat/completions');
-  assert.deepEqual(openAssignments(path, { memoryModel: 'missing' }).current(catalog).memory, empty);
+  assert.deepEqual(openAssignments(path, { memoryModel: 'deepseek-v4.1-flash' }).current(catalog).memory, empty);
   assert.deepEqual(openAssignments(path, {}).current(catalog).memory, empty);
-  assert.throws(() => assignments.update(catalog, { ...legacy, memory: selection('other') }), /Choose an available model for Memory/);
-  assignments.update(catalog, { ...legacy, memory: selection('codex') });
+  assert.throws(() => update(assignments, catalog, { ...choices, memory: selection('other') }), /Choose an available model for Memory/);
+  update(assignments, catalog, { ...choices, memory: selection('codex') });
   assert.deepEqual(assignments.current(catalog).memory, selection('codex'));
-  assignments.update(catalog, { ...legacy, memory: empty }, { order: ['deepseek'] });
-  const saved = openAssignments(path, { memoryModel: 'deepseek-v4.1-flash' });
-  assert.deepEqual(saved.current(catalog), { ...legacy, memory: empty });
+  update(assignments, catalog, { ...choices, memory: empty }, { order: ['deepseek'] });
+  const saved = openAssignments(path, { memoryModel: 'go' });
+  assert.deepEqual(saved.current(catalog), { ...choices, memory: empty });
   assert.deepEqual(saved.order(), ['deepseek']);
 });
 
@@ -540,7 +585,7 @@ test('Memory never reuses a stale subscription or mixes credentials when namesak
   const other = { id: 'deepseek-official:' + model, provider: 'deepseek-official', model, contextWindow: 32_768 };
   const catalog = [other, subscription];
   const assignments = openAssignments(join(root, 'assignments.json'), {});
-  const select = memory => assignments.update(catalog, { chat: selection(other.id), ambient: empty, memory });
+  const select = memory => update(assignments, catalog, { chat: selection(other.id), ambient: empty, memory });
   const providers = { project: async () => ({ [other.provider]: { apiKey: keys.DEEPSEEK_API_KEY } }) };
   const publish = projectionWriter({ providers, assignments, directories });
   const read = async () => JSON.parse(await readFile(join(directories.memory, 'models.json'), 'utf8'));
@@ -561,12 +606,12 @@ test('Memory never reuses a stale subscription or mixes credentials when namesak
   const unavailable = new Set([subscription.provider]);
   const offline = [other];
   const edited = { ...assignments.current(offline), ambient: selection(other.id) };
-  assignments.update(offline, edited);
-  assignments.update(offline, { chat: edited.chat, ambient: empty });
+  update(assignments, offline, edited);
+  assert.throws(() => update(assignments, offline, { chat: edited.chat, ambient: empty }), /Memory/);
   assert.deepEqual(assignments.current(offline).memory, { ...memory, reasoningEffort: 'low' });
   for (const invalid of [memory, { ...memory, reasoningEffort: 'high' },
     { ...edited.memory, models: [...memory.models, 'unknown'] }]) {
-    assert.throws(() => assignments.update(offline, { ...edited, memory: invalid }), /Memory/);
+    assert.throws(() => update(assignments, offline, { ...edited, memory: invalid }), /Memory/);
   }
   await publish([other], { unavailable, codex: { credential: { ...credential, access: 'rotated' } } });
   const retained = await read();
@@ -580,8 +625,8 @@ test('Memory never reuses a stale subscription or mixes credentials when namesak
   }
   await publish([other], { codex });
   assert.deepEqual(await read(), cleared);
-  assignments.update(offline, { ...edited, memory: { ...memory, defaultModel: other.id } });
-  assert.throws(() => assignments.update(offline, edited), /Memory/);
+  update(assignments, offline, { ...edited, memory: { ...memory, defaultModel: other.id } });
+  assert.throws(() => update(assignments, offline, edited), /Memory/);
   select(selection(other.id));
   await publish(catalog, { codex });
   const api = await read();
@@ -609,7 +654,7 @@ test('Memory follows the resolved window and never borrows it across identical c
   const providers = createModelProviders({}, sources);
   const publish = projectionWriter({ providers, assignments, directories });
   const { entries } = await providers.current();
-  const select = id => assignments.update(entries, { chat: selection('alpha:chat'), ambient: empty, memory: selection(id) });
+  const select = id => update(assignments, entries, { chat: selection('alpha:chat'), ambient: empty, memory: selection(id) });
   const sync = async () => {
     providers.invalidate();
     const snapshot = await providers.current();
@@ -694,11 +739,14 @@ test('an unavailable provider keeps its published models while another provider 
   const read = async directory => JSON.parse(await readFile(join(directory, 'models.json'), 'utf8'));
   const ids = catalog => (Array.isArray(catalog) ? catalog : catalog.models).map(({ id }) => id);
 
+  const save = async assignments => request('/v1/settings', { method: 'PATCH',
+    body: { assignments, assignmentRevision: (await request('/v1/settings')).assignmentRevision } });
   const selection = {
+    memory: empty,
     chat: { models: ['alpha:one', 'alpha:two', 'beta:one'], defaultModel: 'alpha:one' },
     ambient: { models: ['beta:one'], defaultModel: 'beta:one' },
   };
-  const saved = await request('/v1/settings', { method: 'PATCH', body: { assignments: selection } });
+  const saved = await save(selection);
   assert.deepEqual(ids(saved.catalog), ['alpha:one', 'alpha:two', 'beta:one']);
   const healthyChat = await read(chat);
   const healthyAmbient = await read(ambient);
@@ -709,7 +757,7 @@ test('an unavailable provider keeps its published models while another provider 
   failing.add('alpha');
   providers.invalidate();
   const before = published.length;
-  const savedWhileFailing = await request('/v1/settings', { method: 'PATCH', body: { assignments: selection } });
+  const savedWhileFailing = await save(selection);
   assert.deepEqual(ids(savedWhileFailing.catalog), ['beta:one'], 'the live catalogue reports the outage');
   assert.equal(published.length, before + 1);
   assert.deepEqual(await read(chat), healthyChat, 'an unrelated save must not publish away Alpha models');
@@ -723,7 +771,7 @@ test('an unavailable provider keeps its published models while another provider 
 
   lists.alpha = ['one'];
   providers.invalidate();
-  const afterRemoval = await request('/v1/settings', { method: 'PATCH', body: { assignments: selection } });
+  const afterRemoval = await save(selection);
   assert.deepEqual(ids(afterRemoval.catalog), ['alpha:one', 'beta:one']);
   assert.deepEqual(ids((await read(chat)).catalog), ['alpha:one', 'beta:one'],
     'a reachable provider that drops a model still removes it');
@@ -733,10 +781,11 @@ test('an unavailable provider keeps its published models while another provider 
   providers.invalidate();
   lists.beta = ['one', 'two'];
   const withBeta = {
+    memory: empty,
     chat: { models: ['alpha:one', 'beta:one', 'beta:two'], defaultModel: 'alpha:one' },
     ambient: { models: ['beta:one', 'beta:two'], defaultModel: 'beta:one' },
   };
-  const republished = await request('/v1/settings', { method: 'PATCH', body: { assignments: withBeta } });
+  const republished = await save(withBeta);
   assert.deepEqual(ids(republished.catalog), ['beta:one', 'beta:two']);
   const whileFailing = await read(chat);
   assert.deepEqual(ids(whileFailing.catalog), ['alpha:one', 'beta:one', 'beta:two'],
@@ -746,10 +795,11 @@ test('an unavailable provider keeps its published models while another provider 
 
   // Dropping an unavailable provider from the assignment also drops its credentials.
   const withoutAlpha = {
+    memory: empty,
     chat: { models: ['beta:one', 'beta:two'], defaultModel: 'beta:one' },
     ambient: { models: ['beta:one', 'beta:two'], defaultModel: 'beta:one' },
   };
-  await request('/v1/settings', { method: 'PATCH', body: { assignments: withoutAlpha } });
+  await save(withoutAlpha);
   const dropped = await read(chat);
   assert.deepEqual(ids(dropped.catalog), ['beta:one', 'beta:two']);
   assert.deepEqual(Object.keys(dropped.providers), ['beta'],
@@ -812,7 +862,7 @@ test('a healthy catalogue that lost a model publishes the loss at startup as on 
   const read = async directory => (JSON.parse(await readFile(join(directory, 'models.json'), 'utf8')).catalog.models)
     .map(({ id }) => id);
   const selection = (...ids) => ({ models: ids, defaultModel: ids[0] ?? null });
-  assignments.update(entries, { chat: selection('a', 'b'), ambient: selection('a') });
+  update(assignments, entries, { chat: selection('a', 'b'), ambient: selection('a'), memory: empty });
   await publish(entries);
   assert.deepEqual({ chat: await read(chat), ambient: await read(ambient) }, { chat: ['a', 'b'], ambient: ['a'] });
   // The provider is reachable and no longer offers one model. Only an enumeration failure keeps the last published
@@ -861,7 +911,8 @@ test('a selection that was saved but not published is published on its own and s
   });
   const selection = (...ids) => ({ models: ids, defaultModel: ids[0] ?? null });
   const first = await request('/v1/settings', { method: 'PATCH',
-    body: { assignments: { chat: selection('a', 'b'), ambient: selection('a') } } });
+    body: { assignmentRevision: (await request('/v1/settings')).body.assignmentRevision,
+      assignments: { chat: selection('a', 'b'), ambient: selection('a'), memory: empty } } });
   assert.equal(first.status, 200);
   assert.equal(first.body.applied, true);
   assert.deepEqual(await view(), { chat: ['a', 'b'], ambient: ['a'] });
@@ -869,7 +920,8 @@ test('a selection that was saved but not published is published on its own and s
   // The selection is saved, and then the files cannot be written.
   broken = true;
   const revoked = { memory: empty, chat: selection('b'), ambient: selection() };
-  assert.equal((await request('/v1/settings', { method: 'PATCH', body: { assignments: revoked } })).status, 500);
+  assert.equal((await request('/v1/settings', { method: 'PATCH',
+    body: { assignments: revoked, assignmentRevision: first.body.assignmentRevision } })).status, 500);
   const pending = await request('/v1/settings');
   assert.equal(pending.body.applied, false, 'the settings say that the files are not in effect');
   assert.deepEqual(pending.body.assignments, revoked, 'the saved selection is what was asked for');

@@ -38,17 +38,17 @@
   const emptySourceRule = {sourceId: '', mustWhen: '', mustTask: '', askWhen: '', askTask: '', ignoreWhen: ''};
   let connectorRule = $state({...emptySourceRule});
   let schedule = $state<Schedule>(newSchedule());
-  // Where a scheduled task runs. It is absent for a rule made before targets existed, which runs in its Assistant.
+  // Where a scheduled task runs.
   let target = $state<ScheduleTarget>({module: 'ambient'});
   let targetComplete = $state(true);
-  const sourceChoices = $derived(sources.filter(source => source.readEnabled !== false &&
+  const sourceChoices = $derived(sources.filter(source => source.readEnabled === true &&
     !rules.some(rule => rule.type === 'connector' && rule.sourceId === source.id && rule.id !== editing)));
   const missingSource = $derived(Boolean(connectorRule.sourceId && !sourceChoices.some(source => source.id === connectorRule.sourceId)));
   // The names of the projects, groups and chats that the rules name by ID. Two tasks that differ only there read
   // apart once they are read; a name that cannot be read leaves the ID in place of the name.
   type Places = {collections: Record<string, string> | null; titles: Record<string, string | null>};
   let names = $state.raw<Places>({collections: null, titles: {}});
-  const chatTargets = $derived(rules.flatMap(rule => rule.type === 'schedule' && rule.target?.module === 'chat'
+  const chatTargets = $derived(rules.flatMap(rule => rule.type === 'schedule' && rule.target.module === 'chat'
     ? [editableTarget(rule.target)] : []));
   let lookedUp = '';
   $effect(() => {
@@ -71,7 +71,7 @@
   });
 
   const isChatSource = $derived(sourceChoices.some(source => source.id === connectorRule.sourceId && source.kind === 'chat'));
-  let scopeMode = $state<ChatScope['mode']>('all');
+  let scopeMode = $state<ChatScope['mode'] | ''>('');
   let selectedIds = $state<string[]>([]);
   let savedNames = $state<Record<string, string>>({});
   let conversations = $state<ConnectorConversation[]>([]);
@@ -148,13 +148,19 @@
   }
 
   async function refreshRules() {
-    rules = (await requestJson<{rules: Rule[]}>(path)).rules;
+    const result = await requestJson<{rules: Rule[]}>(path);
+    for (const rule of result.rules) if (rule.type === 'schedule') editableTarget(rule.target);
+    rules = result.rules;
   }
 
   async function refreshSources() {
     sourceError = '';
     try {
-      sources = (await requestJson<{sources: Source[]}>('/api/ambient/sources')).sources;
+      const result = await requestJson<{sources: Source[]}>('/api/ambient/sources');
+      if (result.sources.some(source => !['outlook', 'gmail', 'google-chat'].includes(source.provider))) {
+        throw Error('Invalid connector source');
+      }
+      sources = result.sources;
     } catch (failure) {
       sourceError = errorText(failure);
     }
@@ -179,13 +185,13 @@
       askWhen: rule.askWhen, askTask: rule.askTask, ignoreWhen: rule.ignoreWhen,
     } : {...emptySourceRule};
     const scope = rule?.type === 'connector' ? rule.chatScope : undefined;
-    scopeMode = scope?.mode ?? 'all';
+    scopeMode = scope?.mode ?? '';
     savedNames = scope?.mode === 'selected' ? {...scope.conversationNames} : {};
     selectedIds = scope?.mode === 'selected' ? [...scope.conversationIds] : [];
     resetConversations();
     if (scopeMode === 'selected') void loadConversations();
     schedule = rule?.type === 'schedule' ? {...newSchedule(), ...rule.schedule} : newSchedule();
-    target = editableTarget(rule?.type === 'schedule' ? rule.target : undefined);
+    target = rule?.type === 'schedule' ? editableTarget(rule.target) : {module: 'ambient'};
     targetComplete = true;
     task = rule?.type === 'schedule' ? rule.task : '';
     viewHistory = '';
@@ -221,7 +227,8 @@
       error = 'Choose at least one weekday.';
       return;
     }
-    const chatScope: ChatScope | undefined = isChatSource
+    if (kind === 'connector' && (missingSource || !connectorRule.sourceId || (isChatSource && !scopeMode))) return;
+    const chatScope: ChatScope | undefined = isChatSource && scopeMode
       ? scopeMode === 'selected' ? {
         mode: 'selected', conversationIds: selectedIds,
         conversationNames: Object.fromEntries(selectedIds.flatMap(id => {
@@ -238,10 +245,8 @@
     });
   }
 
-  // Where a task runs, in a line under its task. A rule that names no place runs in its own Assistant.
   // Where a task runs, with the name of what it names by ID. Until a name is read the kind alone is said.
-  function targetLabel(value: ScheduleTarget | undefined) {
-    const where = value ?? {module: 'ambient'};
+  function targetLabel(where: ScheduleTarget) {
     if (where.module === 'ambient') {
       if (!where.assistant_id || where.assistant_id === assistantId) return st('runsHere');
       const name = assistants.find(item => item.id === where.assistant_id)?.name;
@@ -315,7 +320,7 @@
         <SettingsField label={t('source')}>
           <select required value={connectorRule.sourceId} onchange={event => {
             connectorRule.sourceId = event.currentTarget.value;
-            scopeMode = 'all';
+            scopeMode = '';
             selectedIds = [];
             savedNames = {};
             resetConversations();
@@ -331,7 +336,8 @@
         {/if}
         {#if isChatSource}
           <SettingsField label={t('chatScope')}>
-            <select value={scopeMode} onchange={event => setScope(event.currentTarget.value as ChatScope['mode'])}>
+            <select required value={scopeMode} onchange={event => setScope(event.currentTarget.value as ChatScope['mode'])}>
+              <option value="" disabled>{t('selectChatScope')}</option>
               <option value="all">{t('chatScopeAll')}</option>
               <option value="direct">{t('chatScopeDirect')}</option>
               <option value="group">{t('chatScopeGroup')}</option>
@@ -415,7 +421,7 @@
       <SettingsField label={t('enabled')} inline><input type="checkbox" bind:checked={enabled} /></SettingsField>
       {#if error}<p role="alert" class="setting-feedback">{ambientErrorMessage($language, error)}</p>{/if}
       <SettingsActions placement="sticky">
-        <button type="submit" class="setting-button" disabled={pending || (kind === 'schedule' && !targetComplete) || (kind === 'connector' && (!connectorRule.sourceId || missingSource || (isChatSource && scopeMode === 'selected' && !selectedIds.length)))}>{t('save')}</button>
+        <button type="submit" class="setting-button" disabled={pending || (kind === 'schedule' && !targetComplete) || (kind === 'connector' && (!connectorRule.sourceId || missingSource || (isChatSource && (!scopeMode || (scopeMode === 'selected' && !selectedIds.length)))))}>{t('save')}</button>
         <button type="button" class="setting-button secondary" disabled={pending} onclick={() => { editing = null; error = ''; }}>{t('cancel')}</button>
       </SettingsActions>
     </form>

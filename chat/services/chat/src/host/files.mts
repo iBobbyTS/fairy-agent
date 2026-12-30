@@ -33,8 +33,8 @@ export interface ChatFile {
   name: string;
   bytes: number;
   mediaType: string;
-  resourceId?: string;
-  revisionId?: string;
+  resourceId: string;
+  revisionId: string;
 }
 
 const ATTACHMENT_PREFIX = 'Chat attachment handles:\n';
@@ -49,23 +49,27 @@ export function isAttachmentContext(text: string) {
 }
 
 
-export function createFiles(directory: string, store: AttachmentStore, catalog?: ReturnType<typeof createResourceCatalog>,
+export function createFiles(directory: string, store: AttachmentStore, catalog: ReturnType<typeof createResourceCatalog>,
   onUpload?: (file: ChatFile) => void) {
   const files = chatData<StoredFile>(directory, true);
   const images = chatData<ImageAttachmentRef>(directory + '-images');
   const messages = chatData<string[]>(directory + '-messages');
 
+  function available(id: string) {
+    return fileIdPattern.test(id) && Boolean(catalog.available(id) && files.read(id));
+  }
+
   function lookup(id: string) {
-    const file = fileIdPattern.test(id) && !catalog?.removed(id) ? files.read(id) : undefined;
+    const file = fileIdPattern.test(id) && catalog.available(id) && files.read(id);
     if (!file) throw new HttpError(404, 'File not found.');
     return file;
   }
 
   function info(id: string): ChatFile {
-    const file = lookup(id);
-    const metadata = { id, name: file.displayName ?? file.ref.name, bytes: file.ref.bytes, mediaType: storedType(file) };
-    const revision = catalog?.lookup(id) ?? catalog?.register(metadata);
-    return revision ? { ...metadata, resourceId: revision.resourceId, revisionId: revision.revisionId } : metadata;
+    const revision = fileIdPattern.test(id) && catalog.available(id);
+    if (!revision || !files.read(id)) throw new HttpError(404, 'File not found.');
+    const { resourceId, revisionId, name, bytes, mediaType } = revision;
+    return { id, resourceId, revisionId, name, bytes, mediaType };
   }
 
   function typeOf(name: string) {
@@ -74,16 +78,12 @@ export function createFiles(directory: string, store: AttachmentStore, catalog?:
     return Object.hasOwn(mediaTypes, ext) ? mediaTypes[ext] : 'application/octet-stream';
   }
 
-  function storedType(file: StoredFile) {
-    return file.mediaType === 'application/octet-stream' ? typeOf(file.displayName ?? file.ref.name) : file.mediaType;
-  }
-
-  // Every version of a file records who made it, so the history of a file reads as one timeline across the
-  // user, Chat and Ambient. A file linked from an older message, or read before it was recorded, states no maker.
-  function save(ref: FileAttachmentRef, id: string = randomUUID(), replaces?: string, createdBy?: RevisionActor, producer?: Producer, displayName = ref.name) {
+  // Register before publishing the handle. A retried upload can resume after either durable write.
+  function save(ref: FileAttachmentRef, id: string = randomUUID(), replaces: string | undefined, createdBy: RevisionActor,
+    producer?: Producer, displayName = ref.name) {
     const mediaType = typeOf(displayName);
     const metadata = { id, name: displayName, bytes: ref.bytes, mediaType };
-    if (replaces || createdBy) catalog?.register(metadata, { replaces, createdBy, producer });
+    catalog.register(metadata, { replaces, createdBy, producer });
     // The display title is independent of the immutable content-addressed object.
     files.write(id, { ref, mediaType, ...(displayName !== ref.name && { displayName }) });
     const file = info(id);
@@ -136,7 +136,7 @@ export function createFiles(directory: string, store: AttachmentStore, catalog?:
     const file = lookup(id);
     const { bytes } = file.ref;
     const name = file.displayName ?? file.ref.name;
-    const mediaType = storedType(file);
+    const mediaType = file.mediaType;
     const path = pathFor(file);
     const entry = await stat(path).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== 'ENOENT') throw error;
@@ -202,12 +202,11 @@ export function createFiles(directory: string, store: AttachmentStore, catalog?:
   return {
     info, upload, serve, image,
     saveOutput: save,
-    available(id: string) {
-      return fileIdPattern.test(id) && !catalog?.removed(id) && Boolean(files.read(id));
-    },
+    available,
     linkHandle(id: string, ref: FileAttachmentRef) {
-      if (!fileIdPattern.test(id) || catalog?.removed(id)) throw new HttpError(404, 'File not found.');
-      if (!files.read(id)) files.write(id, { ref, mediaType: typeOf(ref.name) });
+      const revision = fileIdPattern.test(id) && catalog.available(id);
+      if (!revision) throw new HttpError(404, 'File not found.');
+      if (!files.read(id)) files.write(id, { ref, mediaType: revision.mediaType, displayName: revision.name });
       return info(id);
     },
     stream(id: string) { return createReadStream(pathFor(lookup(id))); },
@@ -230,7 +229,7 @@ export function createFiles(directory: string, store: AttachmentStore, catalog?:
     async importUpload(id: string, name: string, data: AsyncIterable<Buffer>, replaces?: string, signal?: AbortSignal) {
       if (files.read(id)) {
         const existing = info(id);
-        if (existing.name !== name || (replaces && catalog && catalog.lookup(id)?.parentRevisionId !== replaces)) {
+        if (existing.name !== name || catalog.lookup(id)?.parentRevisionId !== (replaces ?? null)) {
           throw new HttpError(409, 'The upload conflicts with a stored file.');
         }
         onUpload?.(existing);
@@ -238,7 +237,6 @@ export function createFiles(directory: string, store: AttachmentStore, catalog?:
       }
       return save(await store.saveFileStream({ name, data, signal }), id, replaces, 'user');
     },
-    discard(id: string) { files.remove(id); },
     previewText(id: string) {
       const file = lookup(id);
       return textPreview(pathFor(file), file.ref.bytes);
@@ -249,21 +247,13 @@ export function createFiles(directory: string, store: AttachmentStore, catalog?:
       return readTextPage(pathFor(file), file.ref.bytes, offset);
     },
     original: (id: string) => lookup(id).ref,
-    // A file a Chat turn delivers, from run_python.
-    async export(name: string, data: Buffer) { return save(await store.saveFile({ name, data }), undefined, undefined, 'chat'); },
-    // A file another product delivers, streamed, as a native workspace publishes its outputs. The maker names who
-    // delivered it, so the library shows it as their version.
-    async deliver(name: string, data: AsyncIterable<Buffer>, createdBy: RevisionActor, signal: AbortSignal) {
-      return save(await store.saveFileStream({ name, data, signal }), undefined, undefined, createdBy);
-    },
-    async read(id: string) { return readFile(pathFor(lookup(id))); },
     assign(message: string, ids: string[]) { if (ids.length) messages.write(message, ids); },
     hasRemovedAttachment(message: string) {
-      return Boolean(catalog && messages.read(message)?.some(id => catalog.removed(id)));
+      return Boolean(messages.read(message)?.some(id => !available(id)));
     },
     forMessage(message: string) {
       const ids = messages.read(message) ?? [];
-      return catalog ? ids.filter(id => !catalog.removed(id)) : ids;
+      return ids.filter(available);
     },
   };
 }

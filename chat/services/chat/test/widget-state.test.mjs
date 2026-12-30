@@ -98,21 +98,37 @@ test('only a record or explicit JSON null can confirm widget state', () => {
   }
 });
 
-test('a saved state that could not be read is not the same as no saved state', () => {
-  const local = { months: 12 };
-  const elsewhere = { months: 48 };
-  // Nothing is written while the saved state is unknown, whatever this browser has kept.
-  assert.deepEqual(reconcileRead('unread', undefined, local), { kind: 'unread' });
-  assert.deepEqual(reconcileRead('unread', { months: 24 }, local), { kind: 'unread' });
-  // No saved state moves the copy of this browser over, with the change that was held meanwhile.
-  assert.deepEqual(reconcileRead(null, undefined, local), { kind: 'create', values: local });
-  assert.deepEqual(reconcileRead(null, { months: 24 }, local), { kind: 'create', values: { months: 24 } });
+test('only an unconfirmed tab draft can create state after a confirmed empty read', () => {
+  const draft = { months: 24 }, saved = { months: 48 };
+  assert.deepEqual(reconcileRead('unread', draft), { kind: 'unread' });
   assert.deepEqual(reconcileRead(null), { kind: 'show', values: undefined });
-  // A state saved elsewhere is shown, and is not replaced by the older copy of this browser.
-  assert.deepEqual(reconcileRead(elsewhere, undefined, local), { kind: 'show', values: elsewhere });
-  assert.deepEqual(reconcileRead(elsewhere, { months: 48 }, local), { kind: 'show', values: elsewhere },
-    'a held change that equals what is stored is no conflict');
-  assert.deepEqual(reconcileRead(elsewhere, { months: 24 }, local), { kind: 'conflict', saved: elsewhere });
+  assert.deepEqual(reconcileRead(null, draft), { kind: 'create', values: draft });
+  assert.deepEqual(reconcileRead(saved), { kind: 'show', values: saved });
+  assert.deepEqual(reconcileRead(saved, { ...saved }), { kind: 'show', values: saved });
+  assert.deepEqual(reconcileRead(saved, draft), { kind: 'conflict', saved });
+});
+
+test('widget restoration ignores shared browser state and recovers the current tab draft', () => {
+  const key = 'chat-openui:/chat/1/answer:0:0/0:draft';
+  const session = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const local = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  let stored = null;
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => '{"months":12}' } });
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem: name => name === key ? stored : null, removeItem: () => { stored = null; },
+  } });
+  try {
+    assert.equal(claimWidgetDraft(key), undefined);
+    stored = '{"months":24}';
+    const draft = claimWidgetDraft(key);
+    assert.deepEqual(draft.values, { months: 24 });
+    acknowledgeDetached(key, draft);
+    assert.equal(claimWidgetDraft(key), undefined);
+  } finally {
+    storeWidgetDraft(key);
+    if (session) Object.defineProperty(globalThis, 'sessionStorage', session); else delete globalThis.sessionStorage;
+    if (local) Object.defineProperty(globalThis, 'localStorage', local); else delete globalThis.localStorage;
+  }
 });
 
 test('preflight checks belong to the confirmed snapshot from which they started', () => {
@@ -228,7 +244,7 @@ test('one document guard survives unmount, another save and stale acknowledgemen
   Object.defineProperty(globalThis, 'window', { configurable: true, value: target });
   try {
     const unregister = registerWidget('/chat/1/widgets/1/0', async () => false, a);
-    const old = claimWidgetDraft(a, { name: 'restored' });
+    const old = storeWidgetDraft(a, { values: { name: 'restored' } });
     unregister();
     assert.equal(guarded(), true);
     const large = storeWidgetDraft(b, { values: { name: '测'.repeat(6000) }, oversized: { base: null } });

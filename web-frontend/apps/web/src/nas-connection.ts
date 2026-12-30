@@ -1,5 +1,5 @@
 import {writable} from 'svelte/store';
-import {connection, readConnectionMode, type ConnectionMode, type PrivateOrigins, type Route} from './connection.ts';
+import {connection, type ConnectionMode, type PrivateOrigins, type Route} from './connection.ts';
 
 export const nasStatus = writable<Route | 'connecting' | 'direct_error' | undefined>();
 let change: ((mode: ConnectionMode) => void) | undefined;
@@ -70,9 +70,8 @@ function ready(workers: ServiceWorkerContainer, origins: PrivateOrigins) {
   });
 }
 
-export async function installNas(origins?: PrivateOrigins) {
+export async function installNas(origins: PrivateOrigins | undefined, mode: ConnectionMode) {
   const workers = navigator.serviceWorker;
-  let mode = readConnectionMode();
   let client: ReturnType<typeof nasConnection> | undefined;
   workers?.addEventListener('message', event => {
     if (event.source !== workers.controller) return;

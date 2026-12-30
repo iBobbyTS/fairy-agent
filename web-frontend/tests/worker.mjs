@@ -56,17 +56,15 @@ const versioned=info=>({async fetch(){return Response.json({ok:true,profile:'des
 for(const [info,expected] of [
   [{pluginVersion:'0.0.0'},'legacy_plugin'],
   [{managedUpdates:true,pluginVersion:'0.0.0'},'legacy_plugin'],
-  [{managedUpdates:true,pluginVersion:'0.4.4'},null],
+  [{managedUpdates:true,pluginVersion:'0.8.0'},null],
   // Managed Bridge with a manually installed plugin reports no pluginUpdate.
-  [{deviceOnline:true,appRunning:true,hostReady:true,managedUpdates:true,pluginVersion:'0.4.5',time:'2026-12-02T00:00:00Z'},null],
+  [{deviceOnline:true,appRunning:true,hostReady:true,managedUpdates:true,pluginVersion:'0.8.1',time:'2026-12-02T00:00:00Z'},null],
   [{managedUpdates:true,pluginVersion:null},'legacy_plugin'],
   [{managedUpdates:true},'legacy_plugin'],
-  [{managedUpdates:true,pluginVersion:'0.0.0',pluginUpdate:'current'},null],
-  [{managedUpdates:true,pluginVersion:'0.0.0',pluginUpdate:'restart_required'},'restart_required'],
-  [{managedUpdates:true,pluginUpdate:'update_failed'},'update_failed'],
-  [{managedUpdates:true,pluginUpdate:'updating'},'updating'],
-  [{pluginVersion:'0.4.3'},'legacy_plugin'],
-  [{pluginVersion:'0.4.4'},null],
+  [{managedUpdates:true,pluginVersion:'0.0.0',pluginUpdate:'current'},'legacy_plugin'],
+  [{managedUpdates:true,pluginVersion:'0.8.0',pluginUpdate:'restart_required'},null],
+  [{pluginVersion:'0.7.9'},'legacy_plugin'],
+  [{pluginVersion:'0.8.0'},null],
   [{pluginVersion:'999.0.0'},null],
   [{pluginVersion:null},'legacy_plugin'],
   [{},'bridge_update'],
@@ -118,9 +116,11 @@ const assetPath='/devices/mac1/plugins/test.js?rev=1';
 const retired=await worker.fetch(new Request('https://agent.ibobby.app'+assetPath),proxyEnv,context);
 assert.equal(retired.status,404);
 assert.equal(retired.headers.get('location'),null);
-const redirect=await worker.fetch(new Request(portal+assetPath),proxyEnv,context);
-assert.equal(redirect.status,308);
-assert.equal(redirect.headers.get('location'),code+assetPath);
+for (const path of [assetPath, '/port-forward/mac1/8080/']) {
+  const retiredPath=await worker.fetch(new Request(portal+path),proxyEnv,context);
+  assert.equal(retiredPath.status,404);
+  assert.equal(retiredPath.headers.get('location'),null);
+}
 assert.equal(forwarded,undefined);
 assert.equal((await worker.fetch(new Request(portal+assetPath),{...proxyEnv,DSH_FORWARD_HOST:undefined},context)).status,404);
 assert.equal((await worker.fetch(new Request(portal+assetPath),{...proxyEnv,DSH_FORWARD_HOST:'code.example.com'},context)).status,404);
@@ -153,6 +153,9 @@ assert.deepEqual(JSON.parse(forwarded.init.body).payload.args.request,{address:{
 assert.equal((await worker.fetch(new Request(portal+'/api/devices/mac1/activity/events?sessionId=bad%2Fid'),proxyEnv,context)).status,400);
 assert.equal((await worker.fetch(new Request(portal+'/api/devices/mac1/activity/execute'),proxyEnv,context)).status,404);
 console.log('PASS: separate origins, old links, Portal protection, worker credentials and readonly activity');
+
+const emptyPorts=await worker.fetch(new Request(portal+'/api/port-forward'),{APP_HOST:env.APP_HOST},context);
+assert.deepEqual(await emptyPorts.json(),{services:[],unavailable:false,unavailableDevices:[]});
 
 // A partial listing identifies the failing device without dropping the reachable service.
 const partialPorts = await worker.fetch(new Request('https://agent.example.com/api/port-forward'), {

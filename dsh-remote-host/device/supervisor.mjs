@@ -94,7 +94,7 @@ async function checkout(commit) {
 async function start(commit, tree) {
   tree ??= await releaseTree(commit);
   const root = await checkout(commit);
-  const child = fork(join(root, 'mac', 'bridge.mjs'), [], {
+  const child = fork(join(root, 'integrations', 'dsh', 'mac', 'bridge.mjs'), [], {
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
     windowsHide: true,
     env: { ...process.env, DSH_BRIDGE_SHARED_KEY: config.sharedKey, DSH_BRIDGE_REGISTRY: registry,

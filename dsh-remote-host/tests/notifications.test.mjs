@@ -9,6 +9,23 @@ import { runInNewContext } from 'node:vm';
 import { installNotifications } from '../integrations/dsh/plugin/notifications.js';
 import { timers } from './plugin-timers.mjs';
 
+test('incomplete persisted notifications are not silently rewritten', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'notification-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'events.json');
+  const previous = JSON.stringify([{id:'old', kind:'completed', sessionId:'s', time:Date.now()}]);
+  await writeFile(file, previous);
+  const listeners = new Map();
+  const { flush } = installNotifications({
+    agents: new Map(), on(name, fn) { listeners.set(name, fn); }, effect(fn) { fn(); },
+  }, file);
+  listeners.get('session/event')({id:'s',header:{cwd:dir}}, {
+    type:'turn/end',seq:1,data:{reason:{kind:'completed'}},
+  });
+  await flush();
+  assert.equal(await readFile(file,'utf8'),previous);
+});
+
 test('view reports renew a single nearest expiry and stop suppressing completions at expiry', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'notification-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

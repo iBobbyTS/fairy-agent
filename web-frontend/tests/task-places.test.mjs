@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import {editableTarget} from '../apps/web/src/ambient-api.ts';
 import {placeName} from '../apps/web/src/task-places.ts';
+
+test('editing a stored rule requires an explicit target module', () => {
+  for (const target of [undefined, {}, {module: 'other'}, {module: 'chat'}]) {
+    assert.throws(() => editableTarget(target), /Invalid schedule target/);
+  }
+  assert.deepEqual(editableTarget({module: 'ambient', assistantId: 'a1'}), {module: 'ambient', assistant_id: 'a1'});
+});
 
 const words = {
   kind: 'filed in a project', named: 'filed in the project “{name}”', missing: 'filed in a project that cannot be found · {id}',

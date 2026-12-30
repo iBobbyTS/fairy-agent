@@ -210,10 +210,11 @@ test('scheduled tasks rearm on edits, avoid timer overflow and interrupt the act
   const stop = tasks.start();
   time.idle();
   const schedule = { frequency: 'once', timeZone: 'UTC', time: '00:01', date: '2026-03-01' };
-  const late = tasks.create({ name: 'later', prompt: 'later', schedule });
+  const target = { kind: 'new_chat', title: 'Reminder', organization: 'none' };
+  const late = tasks.create({ name: 'later', prompt: 'later', schedule, target });
   await time.fire(2_147_483_647);
   assert.deepEqual(runs, []);
-  const early = tasks.create({ name: 'early', prompt: 'early', schedule: { ...schedule, date: '2026-01-26' } });
+  const early = tasks.create({ name: 'early', prompt: 'early', target, schedule: { ...schedule, date: '2026-01-26' } });
   tasks.remove(late.id);
   await time.fire(early.nextRunAt - Date.now());
   assert.deepEqual(runs, [early.id]);

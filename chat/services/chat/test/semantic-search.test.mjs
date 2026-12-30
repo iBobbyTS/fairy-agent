@@ -76,8 +76,8 @@ async function host(t, { history, files, dream = false, select = visible }) {
   store.recordEmailDraft({ accountId: randomUUID(), draftId: 'private-mail-id', title: 'Draft subject' });
   store.close();
   const branch = { id: randomUUID(), sessionId: 'session-test', title: 'Original' };
-  const thread = { id: randomUUID(), title: 'Hosting', archived: true, branches: [branch] };
-  await writeFile(join(home, 'chat-threads.json'), JSON.stringify([thread]));
+  const thread = { id: randomUUID(), title: 'Hosting', archived: true, branches: [branch], membership: { collectionId: null, source: 'manual' } };
+  await writeFile(join(home, 'chat-threads.json'), JSON.stringify({ threads: [thread], collections: [], searchRevision: 1 }));
   const seed = [
     { type: 'turn/start', time: 90, seq: 0, data: { turn: 'original' } },
     { type: 'user/message', time: 100, seq: 1, data: { source: { kind: 'user' }, content: [
@@ -193,7 +193,7 @@ test('chat semantics are available to agents but not a standalone browser mode',
   await t.waitFor(() => assert.ok(outbound.some(text => text.includes('sentinel-file-body'))), { timeout: 4000 });
   const count = outbound.length;
   assert.deepEqual((await request('/api/chat/threads?q=' + encodeURIComponent(concept) + '&limit=10')).data.items, []);
-  assert.deepEqual((await request('/api/chat/artifacts?q=' + encodeURIComponent(concept) + '&exact=1')).data.items, []);
+  assert.deepEqual((await request('/api/chat/artifacts?q=' + encodeURIComponent(concept) + '&search_type=exact_text')).data.items, []);
   assert.equal((await request('/api/chat/threads?q=x&search_type=bad')).status, 400);
   assert.equal((await request('/internal/v1/chats/search', { ...query, regex: true })).status, 400);
   assert.equal((await request('/api/chat/artifacts?search_type=semantic')).data.items.length, 3);

@@ -18,9 +18,8 @@ export function previewKind({ name, mediaType }: ChatFile): MediaKind | 'pdf' | 
 }
 
 type Options = DocumentLocation & { action: string; cursor?: number; kind?: MediaKind; visual?: boolean };
-type ReadFile = (file: ChatFile) => Promise<Buffer>;
-type StreamFile = (file: ChatFile) => Readable;
-export type DocumentSource = { file: ChatFile; read: ReadFile; stream?: StreamFile };
+type StreamFile = () => Readable;
+export type DocumentSource = { file: ChatFile; stream: StreamFile };
 // A located read of a structured document: a PDF page or slide, an Excel sheet and range, an embedded image, a page region.
 export type DocumentLocation = { page?: number; offset?: number; image?: number; bbox?: number[]; sheet?: string; range?: string; ocr?: boolean;
   atSeconds?: number; transcribe?: boolean };
@@ -68,7 +67,7 @@ export async function verifyDocument(socket: string | undefined, kind: string, b
 }
 
 export function createDocuments(socket: string, ctx: FairyRuntime) {
-  async function run(file: ChatFile, read: ReadFile, options: Options, signal: AbortSignal, stream?: StreamFile) {
+  async function run(file: ChatFile, stream: StreamFile, options: Options, signal: AbortSignal) {
     const isPdf = /\.pdf$/i.test(file.name);
     if (options.action === 'media' && file.bytes > maxPdf) {
       throw new HttpError(413, 'Media reads accept up to 64 MiB. Use run_container and ffmpeg to extract a smaller sample.');
@@ -94,12 +93,12 @@ export function createDocuments(socket: string, ctx: FairyRuntime) {
       }
     }
     requestSignal.throwIfAborted();
-    return sidecar(socket, '/document', stream ? { stream: stream(file), bytes: file.bytes } : await read(file),
+    return sidecar(socket, '/document', { stream: stream(), bytes: file.bytes },
       requestSignal, { limit, headers });
   }
 
-  async function parse(file: ChatFile, read: ReadFile, options: Options, signal: AbortSignal, stream?: StreamFile) {
-    const result = JSON.parse((await run(file, read, options, signal, stream)).toString());
+  async function parse(file: ChatFile, stream: StreamFile, options: Options, signal: AbortSignal) {
+    const result = JSON.parse((await run(file, stream, options, signal)).toString());
     if (typeof result.error === 'string') throw new Error(result.error);
     return result;
   }
@@ -115,7 +114,7 @@ export function createDocuments(socket: string, ctx: FairyRuntime) {
       visual: boolean, inline: boolean) {
       const { atSeconds = 0, transcribe, ocr } = location;
       const { image, media, streams, durationSeconds, frameText, transcript, sampleSeconds, nextSeconds, visualUnavailable, speechUnavailable } =
-        await parse(source.file, source.read, { action: 'media', kind, visual, atSeconds, transcribe, ocr }, signal, source.stream)
+        await parse(source.file, source.stream, { action: 'media', kind, visual, atSeconds, transcribe, ocr }, signal)
           .catch(error => {
             signal.throwIfAborted();
             if (error instanceof HttpError) throw error;
@@ -125,10 +124,9 @@ export function createDocuments(socket: string, ctx: FairyRuntime) {
       return { media, streams, durationSeconds, atSeconds, frameText, transcript, sampleSeconds, nextSeconds, visualUnavailable, speechUnavailable,
         ...(visual && image ? await pixels(image, 'sample.png', inline) : {}) };
     },
-    async index(file: ChatFile, read: ReadFile, signal: AbortSignal, { cursor = 0 }: { cursor?: number } = {},
-      stream?: StreamFile): Promise<DocumentChunks> {
+    async index(file: ChatFile, stream: StreamFile, signal: AbortSignal, { cursor = 0 }: { cursor?: number } = {}): Promise<DocumentChunks> {
       if (!Number.isSafeInteger(cursor) || cursor < 0) throw new Error('Invalid document index cursor.');
-      const result: DocumentChunks & { kind?: string } = await parse(file, read, { action: 'index', cursor }, signal, stream);
+      const result: DocumentChunks & { kind?: string } = await parse(file, stream, { action: 'index', cursor }, signal);
       if (result.kind === 'pdf' && result.pageCount === undefined) {
         throw new Error('Update the document service before indexing PDF files in batches.');
       }
@@ -138,13 +136,13 @@ export function createDocuments(socket: string, ctx: FairyRuntime) {
       }
       return result;
     },
-    async preview(req: IncomingMessage, res: ServerResponse, file: ChatFile, read: ReadFile, authorize?: () => void, stream?: StreamFile) {
+    async preview(req: IncomingMessage, res: ServerResponse, file: ChatFile, stream: StreamFile, authorize: () => void) {
       if (!office.test(file.name)) throw new HttpError(415, 'File is not an Office document.');
       const cancel = new AbortController();
       res.once('close', () => cancel.abort());
       try {
-        const data = await run(file, read, { action: 'preview' }, cancel.signal, stream);
-        authorize?.();
+        const data = await run(file, stream, { action: 'preview' }, cancel.signal);
+        authorize();
         if (!data.subarray(0, 5).equals(Buffer.from('%PDF-'))) throw new Error('Invalid preview.');
         res.writeHead(200, { 'content-type': 'application/pdf', 'content-length': data.length,
           'content-disposition': 'inline', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
@@ -177,8 +175,8 @@ export function createDocuments(socket: string, ctx: FairyRuntime) {
       if ((action === 'image' && !location.image) || (action === 'region' && bbox?.length !== 4)) {
         throw new Error('Supply the image number or a four-coordinate PDF bounding box.');
       }
-      const { image, ...result } = await parse(source.file, source.read,
-        { action, page, offset, image: imageNumber, sheet, range, bbox, ocr: location.ocr }, signal, source.stream);
+      const { image, ...result } = await parse(source.file, source.stream,
+        { action, page, offset, image: imageNumber, sheet, range, bbox, ocr: location.ocr }, signal);
       const text = JSON.stringify({ file: source.file.name, ...result });
       if (Buffer.byteLength(text) > 96 * 1024) throw new Error('This location is too large. Request a narrower range.');
       if (!image) return { text };

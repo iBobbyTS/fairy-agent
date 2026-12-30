@@ -46,21 +46,14 @@ test('a task detail names the new chat it will create and its filing', () => {
     'Runs in a new chat for every run: “Notes”, in a group');
   assert.equal(describeTaskTarget({ kind: 'new_chat', title: 'Notes', organization: 'none', collectionId: null }, text).text,
     'Runs in a new chat for every run: “Notes”, not filed');
-  assert.equal(describeTaskTarget({ kind: 'new_chat', title: '', organization: 'none', collectionId: null }, text).text,
-    'Runs in a new chat for every run: “New chat”, not filed');
-});
-
-test('a task saved before targets existed runs in a new unfiled chat', () => {
-  assert.deepEqual(describeTaskTarget(undefined, text), { text: 'Runs in a new chat for every run, not filed' });
 });
 
 test('two tasks filed in different projects or groups read apart once their names are read', () => {
   const other = 'bbbbbbbb-1111-4111-8111-111111111111';
   const task = { kind: 'new_chat', title: '周报', organization: 'project', collectionId: threadId };
-  // Until the name is read, and for a task that names no collection, the kind alone is said.
+  // Until the name is read, the kind alone is shown.
   const generic = 'Runs in a new chat for every run: “周报”, in a project';
   assert.equal(describeTaskTarget(task, text).text, generic);
-  assert.equal(describeTaskTarget({ ...task, collectionId: null }, text, undefined, { collectionName: 'Official' }).text, generic);
   const place = collectionName => describeTaskTarget(task, text, undefined, { collectionName }).text;
   assert.equal(place('Official project'), 'Runs in a new chat for every run: “周报”, in the project “Official project”');
   assert.equal(describeTaskTarget({ ...task, collectionId: other }, text, undefined, { collectionName: 'Internal project' }).text,

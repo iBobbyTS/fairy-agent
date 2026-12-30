@@ -1,3 +1,4 @@
+import { buffer } from 'node:stream/consumers';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -44,6 +45,26 @@ test('resource management preserves revision identity and revokes old access pat
     headers: {},
     async *iterator() { yield Buffer.from(text); },
   });
+  // Neither a loose handle nor a message pointing to it authorizes a new catalog entry.
+  const loose = randomUUID();
+  const ref = { name: 'loose.txt', bytes: 4 };
+  await writeFile(join(home, 'files', loose + '.json'), JSON.stringify({ ref, mediaType: 'text/plain' }));
+  files.assign('missing', [loose]);
+  assert.equal(files.available(loose), false);
+  assert.throws(() => files.info(loose), { status: 404 });
+  assert.throws(() => files.linkHandle(loose, ref), { status: 404 });
+  assert.deepEqual(files.forMessage('missing'), []);
+  assert.equal(files.hasRemovedAttachment('missing'), true);
+  assert.deepEqual(catalog.allRevisions(), []);
+
+  // Resume an upload interrupted after catalog registration, then replay after the handle was saved.
+  const id = randomUUID();
+  const staged = catalog.register({ id, ...ref, mediaType: 'text/plain' }, { createdBy: 'user', createdAt: 100 });
+  const resumed = await files.importUpload(id, ref.name, [Buffer.from('test')]);
+  assert.equal(resumed.resourceId, staged.resourceId);
+  assert.deepEqual(await files.importUpload(id, ref.name, []), resumed);
+  assert.deepEqual(catalog.allRevisions(), [staged]);
+  assert.equal(catalog.origin(id), undefined);
   const ordinary = await files.upload(upload('original'), '备忘.txt', false);
   const photo = await files.upload(upload('native image fixture'), 'photo.png', false);
   const first = await projects.upload(upload('v1'), project.id, '合同.pdf', false);
@@ -76,7 +97,7 @@ test('resource management preserves revision identity and revokes old access pat
   assert.deepEqual(library.meta(ordinary.id).projectIds, [other.id]);
   library.unlink(ordinary.resourceId, other.id);
   assert.deepEqual(library.meta(ordinary.id).projectIds, []);
-  assert.equal((await files.read(ordinary.id)).toString(), 'original');
+  assert.equal((await buffer(files.stream(ordinary.id))).toString(), 'original');
 
   library.unlink(latest.resourceId, project.id);
   assert.throws(() => library.meta(first.id), { status: 404 });
@@ -110,7 +131,7 @@ test('resource management preserves revision identity and revokes old access pat
   assert.equal(attached.revisionId, projectOnly.id);
   assert.deepEqual(files.original(attached.id), projects.retained.original(projectOnly.id));
   assert.deepEqual(library.attach(projectOnly.id), attached);
-  assert.equal((await files.read(attached.id)).toString(), 'project original');
+  assert.equal((await buffer(files.stream(attached.id))).toString(), 'project original');
   library.remove(next.resourceId);
   assert.throws(() => library.attach(projectOnly.id), { status: 404 });
   assert.equal(files.available(attached.id), false);

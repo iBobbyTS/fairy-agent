@@ -8,8 +8,8 @@ import { createAmbientDriver } from '../src/driver.mjs';
 import { createMemoryPreferences } from '../src/dream.mjs';
 
 const assistant = { id: 'owner', name: 'Owner', mainModelId: 'main', classifierModelId: 'fast' };
-const mail = { id: 'inbox', kind: 'mail', draftEnabled: true, allowAutoReply: true };
-const calendar = { id: 'events', kind: 'calendar', calendarWrite: true };
+const mail = { id: 'inbox', kind: 'mail', provider: 'outlook', readEnabled: true, draftEnabled: true, allowAutoReply: true };
+const calendar = { id: 'events', kind: 'calendar', provider: 'outlook', readEnabled: true, calendarWrite: true };
 const signal = new AbortController().signal;
 const event = { eventType: 'mail.received', resourceId: 'mail-id', data: { preview: 'uncapped-preview', body: 'uncapped-body' } };
 const conditions = { mustWhen: 'Important', askWhen: 'Unsure', ignoreWhen: 'Spam' };
@@ -138,11 +138,13 @@ test('classification is isolated, uses the assigned route and includes complete 
   assert.deepEqual(decisions[0].payload.context, context);
   assert.deepEqual(decisions[0].payload.conditions, conditions);
   assert.doesNotMatch(JSON.stringify(decisions[0]), /uncapped/);
-  const data = { text: 'a'.repeat(20_000) + 'tail', conversationId: 'space' };
+  const data = { text: 'a'.repeat(20_000) + 'tail', conversationId: 'spaces/room',
+    messageId: 'spaces/room/messages/1', threadId: 'spaces/room/threads/1' };
   responses.push({ decision: 'must' });
-  assert.deepEqual(await driver.classify({ ...params, source: { kind: 'chat' }, context: { history: [], chat: [] },
-    run: { conditions, event: { eventType: 'chat.message.created', data } } }), { decision: 'must' });
+  assert.deepEqual(await driver.classify({ ...params, source: { kind: 'chat', provider: 'google-chat' }, context: { history: [], chat: [] },
+    run: { conditions, event: { eventType: 'chat.message.created', resourceId: data.messageId, data } } }), { decision: 'must' });
   assert.deepEqual(JSON.parse(decisions[1].payload.connectorEvent.serializedData), data);
+  for (const key of ['messageId', 'conversationId', 'threadId']) assert.equal(decisions[1].payload.connectorEvent[key], data[key]);
   for (const decision of ['may', 'conflict']) {
     responses.push({ decision });
     await assert.rejects(driver.classify(params), /invalid rule decision/);

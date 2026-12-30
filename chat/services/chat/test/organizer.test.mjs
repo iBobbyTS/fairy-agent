@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -17,19 +17,36 @@ function pending(id) {
   return { id, title: null, firstMessage: 'First user message', branches: [], membership: { source: 'pending', collectionId: null } };
 }
 
-test('reads existing histories, and persists split, merge and deletion without removing threads', t => {
+test('refuses unrecognized thread indexes without replacing the saved data', t => {
   const path = index(t);
-  writeFileSync(path, JSON.stringify([{ id: 'legacy', title: 'Legacy', branches: [] }]));
+  const current = { threads: [pending('one')], collections: [], searchRevision: 1 };
+  for (const invalid of [null, current.threads, { threads: [], collections: [] },
+    ...[-1, null, '1', 1.5].map(searchRevision => ({ ...current, searchRevision })),
+    ...[undefined, {}, { source: 'manual' }, { source: 'unknown', collectionId: null }, { source: 'fork', collectionId: 1 }]
+      .map(membership => ({ ...current, threads: [{ ...pending('one'), membership }] })),
+    { ...current, threads: [{ ...pending('one'), memorySpaceId: 'old' }] },
+    { ...current, collections: [{ id: 'p', kind: 'project', name: 'P', description: '', memorySpace: 'dedicated' }] },
+  ]) {
+    writeFileSync(path, JSON.stringify(invalid));
+    assert.throws(() => new ThreadStore(path), /Invalid Chat thread index/);
+    assert.equal(readFileSync(path, 'utf8'), JSON.stringify(invalid));
+  }
+});
+
+test('persists split, merge, deletion and operation receipts without removing threads', t => {
+  const path = index(t);
   const store = new ThreadStore(path);
+  const receipt = { key: 'create', fingerprint: 'original' };
+  store.save({ ...pending('existing'), forkReceipt: receipt, branches: [{ id: 'branch', title: 'Edited', sessionId: 's', turnReceipt: receipt }] });
   const source = store.createCollection('group', 'Planning', '');
   const project = store.createCollection('project', 'Build', 'Release work');
   const destination = store.createCollection('group', 'Work', '');
   assert.throws(() => store.createCollection('group', 'build', ''), { status: 409 });
   store.save(pending('new'));
-  store.assign('legacy', source.id);
+  store.assign('existing', source.id);
   store.assign('new', source.id);
   const split = store.splitGroup(source.id, ['new'], 'Scheduling', '');
-  assert.equal(store.get('legacy').membership.collectionId, source.id);
+  assert.equal(store.get('existing').membership.collectionId, source.id);
   assert.equal(store.get('new').membership.collectionId, split.id);
   assert.throws(() => store.mergeGroup(split.id, project.id), { status: 400 });
   store.mergeGroup(split.id, destination.id);
@@ -38,10 +55,12 @@ test('reads existing histories, and persists split, merge and deletion without r
 
   const reloaded = new ThreadStore(path);
   assert.equal(reloaded.collection(destination.id).name, 'Team');
-  assert.deepEqual(reloaded.get('legacy').membership, { collectionId: null, source: 'manual' });
+  assert.deepEqual(reloaded.get('existing').membership, { collectionId: null, source: 'manual' });
   assert.deepEqual(reloaded.get('new').membership, { collectionId: destination.id, source: 'manual' });
   assert.equal(reloaded.collection(project.id).description, 'Release work');
   assert.equal(reloaded.collections.length, 2);
+  assert.deepEqual(reloaded.get('existing').forkReceipt, receipt);
+  assert.deepEqual(reloaded.get('existing').branches[0].turnReceipt, receipt);
 });
 
 for (const kind of ['group', 'project']) {
@@ -276,6 +295,19 @@ test('organizer model settings persist and accept only assigned Chat models with
   assert.deepEqual(await loadModelSettings(path, async () => [], initial).get(), { organizerModel: null, models: [] });
 });
 
+test('a provider model name cannot select an organizer by alias', async t => {
+  const path = index(t);
+  const initial = { provider: 'provider', model: 'small' };
+  const catalog = async () => ['small', 'large'].map(model => ({
+    provider: initial.provider, model, id: 'provider:' + model, efforts: [{ id: 'low' }],
+  }));
+  writeFileSync(path, JSON.stringify({ organizerModel: 'large' }));
+  const settings = loadModelSettings(path, catalog, initial);
+  assert.equal((await settings.get()).organizerModel, 'provider:small');
+  await assert.rejects(settings.change({ organizerModel: 'large' }), { status: 400 });
+  assert.equal((await settings.change({ organizerModel: 'provider:large' })).organizerModel, 'provider:large');
+});
+
 test('Chat and Ambient persist independent assignments and fall back only within their own lists', async t => {
   const path = index(t);
   const initial = { provider: 'original', model: 'flash' };
@@ -347,19 +379,16 @@ test('AI search revision advances only for new conversations and survives a relo
   assert.equal(new ThreadStore(path).searchRevision, initial + 1);
 });
 
-test('current membership replaces legacy memory settings throughout a chat’s life', t => {
+test('filing notifications follow current membership across a chat’s life', t => {
   const path = index(t);
-  writeFileSync(path, JSON.stringify({ collections: [{ id: 'old', name: 'Old', kind: 'project', description: '', memorySpace: 'dedicated' }],
-    threads: [{ ...pending('legacy'), memorySpaceId: 'project-old', membership: { source: 'manual', collectionId: 'old' } }] }));
   const store = new ThreadStore(path);
-  assert.equal(store.collection('old').memorySpace, undefined);
-  const group = store.createCollection('group', 'Planning', '', 'dedicated');
-  assert.equal(group.memorySpace, undefined);
+  store.save({ ...pending('existing'), membership: { source: 'manual', collectionId: null } });
+  const group = store.createCollection('group', 'Planning', '');
   const changes = [];
   store.onFilingChange = (id, thread) => changes.push([id, thread?.membership.collectionId]);
-  store.assign('legacy', group.id);
+  store.assign('existing', group.id);
   store.removeCollection(group.id);
-  assert.equal(new ThreadStore(path).get('legacy').membership.collectionId, null);
-  store.deleteThread('legacy');
-  assert.deepEqual(changes, [['legacy', group.id], ['legacy', null], ['legacy', undefined]]);
+  assert.equal(new ThreadStore(path).get('existing').membership.collectionId, null);
+  store.deleteThread('existing');
+  assert.deepEqual(changes, [['existing', group.id], ['existing', null], ['existing', undefined]]);
 });

@@ -61,9 +61,10 @@ test('browser and Ambient share the artifact collection without sharing containe
     'Upload.txt', false);
   const notes = await projects.upload(Object.assign(Readable.from([Buffer.from('supplier budget')]), { headers: {} }),
     project.id, 'Project budget.txt', false);
-  const output = await files.export('Container report.txt', Buffer.from('verified VM output'));
-  const pdf = await files.export('Contract.pdf', Buffer.from('%PDF-1.7'));
-  const word = await files.export('Terms.docx', Buffer.from('PK'));
+  const saveOutput = async (name, data) => files.saveOutput(await storage.saveFile({ name, data }), undefined, undefined, 'chat', 'run_container');
+  const output = await saveOutput('Container report.txt', Buffer.from('verified VM output'));
+  const pdf = await saveOutput('Contract.pdf', Buffer.from('%PDF-1.7'));
+  const word = await saveOutput('Terms.docx', Buffer.from('PK'));
   catalog.rename(word.resourceId, 'Supplier terms');
   const extractedDocuments = new Map([
     [pdf.id, { filename: 'Contract.pdf', location: 'Page 7', text: 'Applies to the fuselage inspection.' }],
@@ -110,9 +111,11 @@ test('browser and Ambient share the artifact collection without sharing containe
   let stop;
   const { executionPublisher, outputDeclarations } = await import('../dist/host/execution-files.mjs');
   const publisher = executionPublisher(files, library);
+  const producers = [];
   startHttp({ effect(effect) { stop = effect(); } }, { artifacts, resourceLibrary: library, files, execution: {
-    async deliver(name, data, source, signal, declaration) {
-      return publisher.publish(await files.stageOutput(name, data, signal), declaration, 'ambient', 'run_container');
+    async deliver(name, data, producer, signal, declaration) {
+      producers.push(producer);
+      return publisher.publish(await files.stageOutput(name, data, signal), declaration, 'ambient', producer);
     },
   } });
   t.after(async () => {
@@ -177,7 +180,11 @@ test('browser and Ambient share the artifact collection without sharing containe
   assert.equal((await request(api + '?q=Supplier&search_type=mixed')).status, 400);
   assert.equal((await request(api + '?q=Supplier&search_type=semantic&content=false')).status, 503);
   assert.equal((await ambient('search', { query: 'Supplier', search_type: 'semantic', exact: true })).status, 400);
-  assert.equal((await (await ambient('search', { query: 'Supplier', exact: true, content: false })).json()).search_type, 'exact_text');
+  for (const exact of [true, false]) {
+    assert.equal((await ambient('search', { query: 'Supplier', exact, content: false })).status, 400);
+    assert.equal((await request(api + '?q=Supplier&exact=' + Number(exact))).status, 400);
+  }
+  assert.equal((await (await ambient('search', { query: 'Supplier', search_type: 'exact_text', content: false })).json()).search_type, 'exact_text');
   assert.equal((await request(api + '?content=maybe')).status, 400);
   assert.equal((await ambient('search', { content: 'false' })).status, 400);
 
@@ -311,7 +318,7 @@ test('browser and Ambient share the artifact collection without sharing containe
   // The tool schema refuses a value of the wrong kind before the library sees it.
   await assert.rejects(as({ id: pdf.id, sheet: 5 }), /must be a string/);
   assert.equal(reads.length, 3);
-  const video = await files.export('recording.MP4', Buffer.from([0, 2]));
+  const video = await saveOutput('recording.MP4', Buffer.from([0, 2]));
   const sample = { id: video.id, at_seconds: 2.5, transcribe: true };
   const hidden = JSON.parse(await as(sample));
   assert.equal(hidden.media, 'video');
@@ -339,11 +346,22 @@ test('browser and Ambient share the artifact collection without sharing containe
     outputDeclarations([item])[0], 'chat', 'run_python');
   const v1 = await python(report, 'one');
   const declaration = { name: 'next.txt', base_revision_id: v1.id };
-  const send = () => request('/internal/v1/execution/deliver', 'two', { raw: true, headers: {
-    authorization: 'Bearer ' + token, 'x-fairy-file-name': declaration.name,
-    'x-fairy-output': encodeURIComponent(JSON.stringify(declaration)),
+  const deliver = (item, overrides = {}) => request('/internal/v1/execution/deliver', 'two', { raw: true, headers: {
+    ...auth, 'x-fairy-file-name': item.name, 'x-fairy-file-producer': 'run_container',
+    'x-fairy-output': encodeURIComponent(JSON.stringify(item)), ...overrides,
   } });
+  for (const producer of [undefined, 'run_python', 'unknown']) {
+    assert.equal((await deliver(declaration, { 'x-fairy-file-producer': producer })).status, 400);
+  }
+  for (const output of [undefined, '%', 'null', JSON.stringify(declaration.name), JSON.stringify({ name: 'other.txt' })]) {
+    assert.equal((await deliver(declaration, { 'x-fairy-output': output })).status, 400);
+  }
+  assert.deepEqual(producers, []);
+  const image = await (await deliver({ name: 'image.png' }, { 'x-fairy-file-producer': 'imagegen' })).json();
+  assert.equal(catalog.lookup(image.revisionId).producer, 'imagegen');
+  const send = () => deliver(declaration);
   const v2 = await (await send()).json();
+  assert.deepEqual(producers, ['imagegen', 'run_container']);
   assert.equal(v2.version, 2);
   assert.equal(v2.name, report.title);
   assert.equal((await send()).status, 409);

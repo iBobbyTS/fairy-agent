@@ -20,9 +20,11 @@ const [colors, portalCss] = await Promise.all([
   readFile(join(repo, 'apps/web/src/portal.css'), 'utf8'),
 ]);
 
+const http = createHttpServer();
 const vite = await createViteServer({
   root: join(repo, 'apps/web'), configFile: false, appType: 'custom', cacheDir, plugins: [svelte()],
-  server: {middlewareMode: true, hmr: false, fs: {allow: [repo, cacheDir]}},
+  optimizeDeps: {entries: ['src/main.ts']},
+  server: {middlewareMode: true, hmr: {server: http}, fs: {allow: [repo, cacheDir]}},
 });
 const props = {
   devices: [
@@ -36,7 +38,7 @@ const pageHtml = '<!doctype html><html><head><meta charset="utf-8"><meta name="v
   '<style>' + colors + '\n' + portalCss + '</style></head>' +
   '<body><div id="portal"></div><script type="application/json" id="portal-data">' + data + '</script>' +
   '<script type="module" src="/src/main.ts"></script></body></html>';
-const http = createHttpServer((request, response) => {
+http.on('request', (request, response) => {
   if (request.url === '/') { response.setHeader('content-type', 'text/html'); response.end(pageHtml); return; }
   vite.middlewares(request, response, () => response.writeHead(404).end());
 });
@@ -54,7 +56,7 @@ function deferred() {
 function syntheticPage(query, searchType, offset) {
   const label = searchType === 'semantic' ? 'Semantic' : 'Exact';
   const document = (id, title) => ({kind: 'file', id, revisionId: 'revision-' + id, resourceId: 'resource-' + id,
-    title, mediaType: 'text/plain', bytes: 1, updatedAt: '2026-12-04T10:00:00Z'});
+    title, previewKind: 'text', mediaType: 'text/plain', bytes: 1, updatedAt: '2026-12-04T10:00:00Z'});
   if (!query) return {
     items: [document(searchType + '-library-1', 'Library 1'), document(searchType + '-library-2', 'Library 2')],
     nextOffset: null, search_type: searchType, incomplete: false,
@@ -75,7 +77,7 @@ function artifactSearchFixture() {
   const requests = [];
   const gates = new Map();
   const failures = new Set(['embedding-down']);
-  // Semantic must be explicitly labelled. The exact endpoint may omit it for an older service.
+  // Test semantic failures independently of successful, labelled exact responses.
   const mislabelled = new Map([['mislabelled', 'exact_text'], ['unmarked', undefined]]);
   return {
     requests, failures, mislabelled,

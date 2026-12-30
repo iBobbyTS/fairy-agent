@@ -1,3 +1,4 @@
+import { initializeSchema } from './sqlite-schema.mjs';
 import { mergeText } from '@agent/contracts/document-merge';
 import { validDraftId } from './attached-artifacts.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -81,47 +82,41 @@ function originOf(value: unknown): ArtifactSource | undefined {
 export function createArtifactStore(path: string, now = Date.now) {
   const db = new DatabaseSync(path, { enableForeignKeyConstraints: true, timeout: 5000 });
   try {
-    db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = FULL;
-      BEGIN IMMEDIATE;
-      CREATE TABLE IF NOT EXISTS artifact_documents (
+    initializeSchema(db, `
+      CREATE TABLE artifact_documents (
         id TEXT PRIMARY KEY, head TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       ) STRICT;
-      CREATE TABLE IF NOT EXISTS artifact_document_revisions (
+      CREATE TABLE artifact_document_revisions (
         ordinal INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
         artifact_id TEXT NOT NULL REFERENCES artifact_documents(id), parent_id TEXT,
         title TEXT NOT NULL, markdown TEXT NOT NULL, created_at TEXT NOT NULL,
-        created_by TEXT NOT NULL CHECK (created_by IN ('user', 'chat', 'ambient'))
+        created_by TEXT NOT NULL CHECK (created_by IN ('user', 'chat', 'ambient')),
+        version_id TEXT NOT NULL REFERENCES artifact_document_revisions(id), edit_session_id TEXT,
+        save_kind TEXT NOT NULL CHECK (save_kind IN ('auto', 'explicit', 'restore')),
+        restored_from TEXT REFERENCES artifact_document_revisions(id)
       ) STRICT;
-      CREATE INDEX IF NOT EXISTS artifact_document_history ON artifact_document_revisions(artifact_id, ordinal);
-      CREATE TABLE IF NOT EXISTS artifact_email_drafts (
+      CREATE INDEX artifact_document_history ON artifact_document_revisions(artifact_id, ordinal);
+      CREATE TABLE artifact_email_drafts (
         id TEXT PRIMARY KEY, account_id TEXT NOT NULL, draft_id TEXT NOT NULL,
         title TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (account_id, draft_id)
       ) STRICT;
-      CREATE TABLE IF NOT EXISTS artifact_origins (artifact_id TEXT PRIMARY KEY, source TEXT NOT NULL) STRICT;
-      CREATE TABLE IF NOT EXISTS artifact_document_operations (
+      CREATE TABLE artifact_origins (artifact_id TEXT PRIMARY KEY, source TEXT NOT NULL) STRICT;
+      CREATE TABLE artifact_document_operations (
         actor TEXT NOT NULL, operation_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
         revision_id TEXT NOT NULL REFERENCES artifact_document_revisions(id), changed INTEGER NOT NULL, concurrent_human INTEGER NOT NULL,
         PRIMARY KEY(actor, operation_id)
       ) STRICT;
+      CREATE INDEX artifact_version_history ON artifact_document_revisions(artifact_id, version_id, ordinal);
     `);
-    // Old revisions have no session evidence. Each remains an independent, addressable version.
-    const existing = db.prepare("PRAGMA table_info(artifact_document_revisions)").all();
-    for (const name of ['version_id', 'edit_session_id', 'save_kind', 'restored_from']) {
-      if (!existing.some(column => column.name === name)) {
-        db.exec(`ALTER TABLE artifact_document_revisions ADD COLUMN ${name} TEXT`);
-      }
-    }
-    db.exec('CREATE INDEX IF NOT EXISTS artifact_version_history ON artifact_document_revisions(artifact_id, coalesce(version_id, id), ordinal); COMMIT');
+    db.exec('PRAGMA synchronous = FULL');
   } catch (error) {
     db.close();
     throw error;
   }
 
-  const columns = `d.id, 'document' AS kind, r.title, r.id AS revisionId, coalesce(r.version_id, r.id) AS versionId, r.markdown,
+  const columns = `d.id, 'document' AS kind, r.title, r.id AS revisionId, r.version_id AS versionId, r.markdown,
     d.created_at AS createdAt, r.created_at AS updatedAt, r.created_by AS createdBy`;
-  const summaryColumns = `d.id, 'document' AS kind, r.title, r.id AS revisionId, coalesce(r.version_id, r.id) AS versionId,
+  const summaryColumns = `d.id, 'document' AS kind, r.title, r.id AS revisionId, r.version_id AS versionId,
     d.created_at AS createdAt, r.created_at AS updatedAt, r.created_by AS createdBy,
     length(cast(r.markdown AS BLOB)) AS bytes`;
   const head = db.prepare(`SELECT ${columns} FROM artifact_documents d JOIN artifact_document_revisions r ON r.id=d.head WHERE d.id=?`);
@@ -136,16 +131,16 @@ export function createArtifactStore(path: string, now = Date.now) {
     return revisionId;
   }
   const list = db.prepare(`SELECT ${summaryColumns} FROM artifact_documents d JOIN artifact_document_revisions r ON r.id=d.head ORDER BY d.updated_at DESC, d.id`);
-  const historyFields = `r.id AS revisionId, coalesce(r.version_id, r.id) AS versionId, r.title,
+  const historyFields = `r.id AS revisionId, r.version_id AS versionId, r.title,
     r.created_at AS createdAt, r.created_by AS createdBy, r.restored_from AS restoredFrom`;
   const history = db.prepare(`SELECT ${historyFields}, first.created_at AS startedAt, groups.saves AS saveCount
     FROM (SELECT max(ordinal) AS last, count(*) AS saves FROM artifact_document_revisions
-          WHERE artifact_id=? GROUP BY coalesce(version_id, id)) AS groups
+          WHERE artifact_id=? GROUP BY version_id) AS groups
     JOIN artifact_document_revisions r ON r.ordinal=groups.last
-    JOIN artifact_document_revisions first ON first.id=coalesce(r.version_id, r.id)
+    JOIN artifact_document_revisions first ON first.id=r.version_id
     ORDER BY r.ordinal DESC`);
   const checkpoints = db.prepare(`SELECT ${historyFields}, r.created_at AS startedAt, 1 AS saveCount
-    FROM artifact_document_revisions r WHERE r.artifact_id=? AND coalesce(r.version_id, r.id)=? ORDER BY r.ordinal DESC`);
+    FROM artifact_document_revisions r WHERE r.artifact_id=? AND r.version_id=? ORDER BY r.ordinal DESC`);
   const membership = db.prepare(`SELECT r.edit_session_id AS session, r.save_kind AS kind, first.created_at AS startedAt
     FROM artifact_document_revisions r JOIN artifact_document_revisions first ON first.id=r.version_id WHERE r.id=?`);
   const receipt = db.prepare(`SELECT o.fingerprint, o.changed, o.concurrent_human, r.artifact_id AS id, r.id AS revisionId, r.parent_id AS parent

@@ -112,10 +112,10 @@ export function installDelegations(ctx, path, key) {
                 return reply(response, 400, { error: 'bad_request' });
             }
             const { requestId, source, target, instruction } = body ?? {};
-            const workspaceId = target?.workspaceId ?? target?.workspace;
+            const workspaceId = target?.workspaceId;
             const originId = source?.module === 'chat' ? source.threadId : source?.module === 'ambient' ? source.assistantId : undefined;
             if (typeof requestId !== 'string' || !idPattern.test(requestId) || typeof originId !== 'string' || !idPattern.test(originId) ||
-                target?.module !== 'code' || typeof workspaceId !== 'string' || !idPattern.test(workspaceId) ||
+                target?.module !== 'code' || Object.hasOwn(target, 'workspace') || typeof workspaceId !== 'string' || !idPattern.test(workspaceId) ||
                 (target.sessionId !== undefined && (typeof target.sessionId !== 'string' || !idPattern.test(target.sessionId))) ||
                 typeof instruction !== 'string' || !instruction.trim() || instruction.length > 12000)
                 return reply(response, 400, { error: 'bad_request' });

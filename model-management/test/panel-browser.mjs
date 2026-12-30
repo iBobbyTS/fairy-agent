@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openAssignments, assignmentRevision } from '../src/assignments.mjs';
+import { goProfile } from '../src/providers.mjs';
+import { searchOrder } from '../src/search.mjs';
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const panel = await readFile(process.env.FAIRY_MODEL_SETTINGS_PANEL || new URL('../web/dist/panel.js', import.meta.url));
 const origin = 'http://127.0.0.1';
 const selection = id => ({ models: [id], defaultModel: id });
 const settings = {
-  catalog: [{ id: 'live', model: 'live', provider: 'other' }],
-  providers: [],
+  catalog: [{ id: 'live', model: 'live', provider: 'opencode-go', contextWindow: 128_000, memorySupported: true }],
+  providers: [{ id: 'opencode-go', name: 'OpenCode Go' }],
   assignments: { chat: selection('missing'), ambient: { models: [], defaultModel: null }, memory: selection('missing') },
   assignmentRevision: 'initial',
   searchProviders: {
@@ -17,6 +22,8 @@ const settings = {
   applied: true,
 };
 const writes = [];
+const home = await mkdtemp(join(tmpdir(), 'model-panel-'));
+const store = openAssignments(join(home, 'assignments.json'), { provider: 'opencode-go', piProfiles: { 'opencode-go': goProfile } });
 const browser = await chromium.launch({ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL });
 try {
   const page = await browser.newPage({ viewport: { width: 375, height: 750 } });
@@ -35,8 +42,13 @@ try {
       if (change.assignments && change.assignmentRevision !== settings.assignmentRevision) {
         return route.fulfill({ status: 409, json: { error: 'Model access changed. Reload settings before editing again.' } });
       }
-      if (change.assignments) settings.assignments = change.assignments;
-      if (change.searchProviders) settings.searchProviders.order = change.searchProviders.order;
+      if (change.assignments) {
+        const catalog = settings.catalog;
+        store.update(catalog, change.assignments, change.searchProviders, change.assignmentRevision);
+        settings.assignments = store.current(catalog);
+        settings.assignmentRevision = assignmentRevision(settings.assignments);
+      }
+      if (change.searchProviders) settings.searchProviders.order = searchOrder(change.searchProviders.order);
       if (change.retryPublish) settings.applied = true;
     }
     return route.fulfill({ json: settings });
@@ -49,6 +61,15 @@ try {
     assert.deepEqual(writes.at(-1), { searchProviders: { order } });
     assert.deepEqual(await rows.allTextContents(), order.filter(id => settings.searchProviders.items.some(item => item.id === id)));
   }
+  const valid = structuredClone(settings);
+  for (const incomplete of [{ assignmentRevision: undefined }, { assignments: { ...valid.assignments, memory: undefined } },
+    { searchProviders: undefined }]) {
+    Object.assign(settings, valid, incomplete);
+    await page.goto(origin);
+    await page.getByText('Could not load model settings.').waitFor();
+  }
+  assert.deepEqual(writes, []);
+  Object.assign(settings, valid);
   await page.goto(origin);
   await button('Add deepseek').waitFor();
   assert.deepEqual(await rows.allTextContents(), ['codex']);
@@ -80,8 +101,11 @@ try {
   await save(['codex']);
   const id = 'openai-codex:gpt-6.3-astra';
   settings.catalog.push({ id, name: 'Astra', model: 'gpt-6.3-astra', provider: 'openai-codex',
-    memorySupported: true, memoryDefaultEffort: 'high', efforts: [{ id: 'low' }, { id: 'high' }] });
+    contextWindow: 128_000, memorySupported: true, memoryDefaultEffort: 'high', efforts: [{ id: 'low' }, { id: 'high' }] });
   settings.assignments.memory = { models: [], defaultModel: null };
+  // From here the panel writes against the real catalogue and persisted assignment revision.
+  store.update(settings.catalog, settings.assignments, undefined, assignmentRevision(store.current(settings.catalog)));
+  settings.assignmentRevision = assignmentRevision(store.current(settings.catalog));
   await page.reload();
   const astra = page.getByRole('checkbox', { name: 'Use Astra in Memory' });
   const effort = page.locator('#memory-effort');
@@ -105,4 +129,5 @@ try {
   console.log('Panel passed: search order, conflict, retry, Codex, effort-only save, reload and model switch.');
 } finally {
   await browser.close();
+  await rm(home, { recursive: true, force: true });
 }

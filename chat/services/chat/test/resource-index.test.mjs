@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,7 +10,7 @@ import { load as loadSqliteVec } from 'sqlite-vec';
 import { createResourceIndex } from '../dist/host/resource-index.mjs';
 import { SidecarError } from '../dist/host/sidecar.mjs';
 
-const file = (name, id = randomUUID()) => ({ name, id, bytes: 123, mediaType: 'application/pdf', revisionId: id });
+const file = (name, id = randomUUID()) => ({ name, id, resourceId: randomUUID(), bytes: 123, mediaType: 'application/pdf', revisionId: id });
 const signal = new AbortController().signal;
 
 async function fixture(t, initialize) {
@@ -55,8 +55,9 @@ test('commits searchable PDF pages and coverage before a restart, then resumes t
   await eventually(() => calls.includes(120));
   assert.deepEqual(index.status(contract.id).coverage, { through: 120, total: 300, unit: 'page' });
   assert.equal(index.status(contract.id).indexStatus, 'processing');
-  assert.equal((await index.search([contract], '采购型号 AB-12', 5, signal, true))[0].location, 'Page 1');
-  assert.deepEqual(await index.search([contract], '采购型号 ZZ-56', 5, signal, true), []);
+  await assert.rejects(index.search([contract], '采购型号 AB-12', 5, signal, true), { status: 400 });
+  assert.equal((await index.search([contract], '采购型号 AB-12', 5, signal, 'exact_text'))[0].location, 'Page 1');
+  assert.deepEqual(await index.search([contract], '采购型号 ZZ-56', 5, signal, 'exact_text'), []);
 
   const resumed = await open({
     load: async (_file, cursor) => {
@@ -68,8 +69,8 @@ test('commits searchable PDF pages and coverage before a restart, then resumes t
   await eventually(() => resumed.status(contract.id).indexStatus === 'ready');
   assert.equal(resumed.status(contract.id).indexedChunks, 2);
   assert.deepEqual(resumed.status(contract.id).coverage, { through: 300, total: 300, unit: 'page' });
-  assert.equal((await resumed.search([contract], '提前解除合同', 5, signal, true))[0].location, 'Page 280');
-  assert.equal((await resumed.search([contract], '采购型号 AB-12', 5, signal, true))[0].location, 'Page 1');
+  assert.equal((await resumed.search([contract], '提前解除合同', 5, signal, 'exact_text'))[0].location, 'Page 280');
+  assert.equal((await resumed.search([contract], '采购型号 AB-12', 5, signal, 'exact_text'))[0].location, 'Page 1');
   assert.deepEqual(await resumed.search([], '提前解除合同', 5, signal), []);
 });
 
@@ -111,11 +112,11 @@ test('semantic search ranks synonyms in SQL and limits ranking to authorized rev
   assert.deepEqual(hits.map(hit => hit.id), [shared.id]);
   assert.equal(hits[0].version, shared.revisionId);
   assert.equal(hits[0].score, 1);
-  assert.deepEqual(await index.search([shared, plain], '上门安装', 5, signal, true), []);
+  assert.deepEqual(await index.search([shared, plain], '上门安装', 5, signal, 'exact_text'), []);
   index.queue(shared, { semantic: false });
   assert.equal(index.status(shared.id).semanticStatus, 'disabled');
   await assert.rejects(index.search([shared], '上门安装', 5, signal, 'semantic'), { status: 503 });
-  assert.equal((await index.search([shared], '现场部署', 5, signal, true))[0].id, shared.id);
+  assert.equal((await index.search([shared], '现场部署', 5, signal, 'exact_text'))[0].id, shared.id);
 });
 
 test('failed embedding and failed later pages leave previously committed text searchable', async t => {
@@ -146,7 +147,7 @@ test('failed embedding and failed later pages leave previously committed text se
   resumed.queue(source, { semantic: true, retry: true });
   await eventually(() => resumed.status(source.id).indexStatus === 'ready');
   assert.equal(resumed.status(source.id).indexedChunks, 2);
-  assert.equal((await resumed.search([source], '季度财报', 5, signal, true))[0].location, 'Page 2');
+  assert.equal((await resumed.search([source], '季度财报', 5, signal, 'exact_text'))[0].location, 'Page 2');
   resumed.remove(source.id);
   assert.deepEqual(await resumed.search([source], '资产章程', 5, signal), []);
 });
@@ -169,7 +170,7 @@ test('temporary parser and embedding failures resume after restart without block
   await eventually(() => [parser, provider].every(file => index.status(file.id).indexError) && index.status(provider.id).textStatus === 'ready');
   assert.equal(index.status(parser.id).indexStatus, 'processing');
   assert.equal(index.status(provider.id).indexStatus, 'processing');
-  assert.equal((await index.search([provider], 'relevant table', 1, signal, true))[0].location, 'Page 1');
+  assert.equal((await index.search([provider], 'relevant table', 1, signal, 'exact_text'))[0].location, 'Page 1');
 
   let loaded = 0;
   let embedded = 0;
@@ -187,7 +188,7 @@ test('temporary parser and embedding failures resume after restart without block
   await eventually(() => [parser, provider].every(file => resumed.status(file.id).indexStatus === 'ready'));
   assert.equal(loaded, 1);
   assert.equal(embedded, 1);
-  assert.equal((await resumed.search([parser], 'document recovered', 1, signal, true))[0].location, 'Page 1');
+  assert.equal((await resumed.search([parser], 'document recovered', 1, signal, 'exact_text'))[0].location, 'Page 1');
 });
 
 test('with neither a loaded vector operator nor allowed files, searches never call the provider', async t => {
@@ -225,11 +226,11 @@ test('distinct file search ranks within each file before applying the candidate 
   assert.deepEqual((await index.search([first, second], '保留款项', 2, signal, 'exact_text', { distinctFiles: true })).map(hit => hit.id), ['a', 'b']);
 });
 
-test('legacy body chunks survive title backfill, while changing embedding version invalidates both vectors', async t => {
+test('refuses an incomplete file index without resetting any vectors', async t => {
   const source = file('original.pdf');
-  const title = 'Renewal';
-  const displayed = { ...source, name: title };
-  const open = await fixture(t, path => {
+  let path;
+  const open = await fixture(t, file => {
+    path = file;
     const db = new DatabaseSync(path);
     try {
       db.exec(`CREATE TABLE resource_index_files (
@@ -249,30 +250,47 @@ test('legacy body chunks survive title backfill, while changing embedding versio
         .run(source.id, new Uint8Array(Float32Array.from(embeddingAt(0)).buffer));
     } finally { db.close(); }
   });
+  const before = await readFile(path);
+  await assert.rejects(open({ loadVectorExtension: loadSqliteVec }), /Invalid Chat database schema/);
+  assert.deepEqual(await readFile(path), before);
+});
+
+test('reopening preserves title and body vectors; changing the model invalidates both', async t => {
+  const open = await fixture(t);
+  const source = file('original.pdf');
+  const title = 'Renewal';
+  const displayed = { ...source, name: title };
   const indexed = [];
+  let loads = 0;
   const options = {
     embeddingVersion: 'first', loadVectorExtension: loadSqliteVec,
-    async load() { assert.fail('A completed revision should not be re-extracted.'); },
-    async embed(input, _signal, purpose) {
+    async load() { loads++; return { items: [{ location: 'Page 1', text: 'contract' }], next: null }; },
+    embed: async (input, _signal, purpose) => {
       if (purpose === 'index') indexed.push(...input);
-      return input.map(() => embeddingAt(purpose === 'query' ? 0 : 1));
+      return input.map(text => embeddingAt(purpose === 'query' || text === 'contract' ? 0 : 1));
     },
   };
-  const migrated = await open(options);
-  migrated.queue(source, { title, semantic: true });
-  await eventually(() => migrated.status(source.id).indexStatus === 'ready');
-  assert.deepEqual(indexed, [title]);
+  const initial = await open(options);
+  initial.queue(source, { title, semantic: true });
+  await eventually(() => initial.status(source.id).indexStatus === 'ready');
+  assert.deepEqual(indexed.slice().sort(), [title, 'contract'].sort());
   const search = index => index.search([displayed], 'agreement', 5, signal, 'semantic');
-  assert.equal((await search(migrated))[0].location, 'Page 1');
+  assert.equal((await search(initial))[0].location, 'Page 1');
   const resumed = await open(options);
   resumed.queue(source, { title, semantic: true });
   assert.equal(resumed.status(source.id).semanticStatus, 'ready');
   assert.equal((await search(resumed))[0].location, 'Page 1');
-  assert.deepEqual(indexed, [title]);
-  const changed = await open({ ...options, embeddingVersion: 'second' });
+  assert.equal(indexed.length, 2);
+  const changed = await open({ ...options, embeddingVersion: 'second',
+    async embed(input, _signal, purpose) {
+      if (purpose === 'index') indexed.push(...input);
+      return input.map(() => embeddingAt(purpose === 'query' ? 0 : 1));
+    },
+  });
   assert.equal(changed.status(source.id).semanticStatus, 'processing');
   await eventually(() => changed.status(source.id).indexStatus === 'ready');
-  assert.deepEqual(indexed.slice(1).sort(), [title, 'contract'].sort());
+  assert.deepEqual(indexed.slice(2).sort(), [title, 'contract'].sort());
+  assert.equal(loads, 1);
   assert.deepEqual(await search(changed), []);
   assert.equal((await changed.search([displayed], 'contract', 5, signal))[0].location, 'Page 1');
 });

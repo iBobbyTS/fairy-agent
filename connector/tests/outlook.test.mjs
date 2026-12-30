@@ -99,7 +99,14 @@ test('independent accounts, auth state, no baseline replay and durable events', 
   const work = await f.connect('work');
   const personal = await f.connect('personal');
   assert.equal(f.connector.sources().length, 4);
-  assert.equal(work.allowAutoReply, false);
+  assert.equal(work.provider, 'outlook');
+  assert.equal(Object.hasOwn(work, 'allowAutoReply'), false);
+  assert.equal(work.permissions.mailSend, false);
+  assert.ok(f.connector.sources().every(source => source.provider === 'outlook' && !source.allowAutoReply));
+  assert.throws(() => f.connector.patchAccount(work.id, { allowAutoReply: true }), { status: 400 });
+  assert.throws(() => f.connector.patchAccount(work.id, { permissions: { mailSend: true } }), { status: 400 });
+  assert.throws(() => f.connector.startConnect(work.id, true), { status: 400 });
+  assert.ok(f.connector.sources().every(source => !source.allowAutoReply));
   assert.notEqual(work.id, personal.id);
   assert.doesNotMatch(JSON.stringify(f.connector.listAccounts()), /access-|refresh-|credential/);
   await assert.rejects(f.connect('personal', work.id), /same Outlook account/);
@@ -141,17 +148,24 @@ test('Outlook reply is permissioned, scoped and not replayed', async (t) => {
   f.setTime(start + 2000);
   await f.connector.poll();
   const [received] = f.connector.eventsAfter(0).events;
-  const input = { sourceId: `${id}:mail`, action: 'reply_mail', eventId: received.id,
-    resourceId: received.resourceId, input: { text: 'Test reply' }, requestId: 'run-1:reply' };
-  await assert.rejects(f.connector.runAction(input), /sending is disabled/);
+  const input = { sourceId: `${id}:mail`, action: 'send_mail', eventId: received.id,
+    resourceId: received.resourceId, input: { mode: 'reply', text: 'Test reply' }, requestId: 'run-1:reply' };
+  await assert.rejects(f.connector.runAction(input), { status: 403 });
   await assert.rejects(f.connector.runAction({ ...input, sourceId: `${id}:calendar` }), /Unsupported Outlook calendar action/);
-  const draft = await f.connector.runAction({ ...input, action: 'draft_reply', requestId: 'run-1:draft' });
-  assert.equal(draft.id, 'draft-1');
-  f.connector.patchAccount(id, { allowAutoReply: true });
+  const draft = await f.connector.runAction({ ...input, action: 'create_mail_draft', requestId: 'run-1:draft' });
+  assert.equal(draft.draftId, 'draft-1');
+  assert.equal(Object.hasOwn(draft, 'id'), false);
+  f.connector.patchAccount(id, { consumer: 'ambient', permissions: { mailSend: true } });
+  assert.equal(f.connector.sources().find(source => source.id === input.sourceId).allowAutoReply, true);
+  const calls = f.requests.length;
+  for (const action of ['read_mail', 'draft_reply', 'reply_mail']) {
+    await assert.rejects(f.connector.runAction({ ...input, action, input: { text: 'Reply' } }), { status: 400 });
+  }
+  assert.equal(f.requests.length, calls);
   await assert.rejects(f.connector.runAction({ ...input, resourceId: 'wrong' }), /triggering Outlook message/);
   assert.deepEqual(await f.connector.runAction(input), { status: 'accepted' });
   assert.deepEqual(await f.connector.runAction(input), { status: 'accepted' });
-  await assert.rejects(f.connector.runAction({ ...input, input: { text: 'different content' } }), /already used/);
+  await assert.rejects(f.connector.runAction({ ...input, input: { mode: 'reply', text: 'different content' } }), /already used/);
 
   f.loseSendResponse();
   const unknown = { ...input, requestId: 'run-2:reply' };
@@ -170,7 +184,7 @@ test('an event-run Outlook send replies only to the message its event reported',
   const trigger = events.find(event => event.resourceId === 'trigger');
   const other = events.find(event => event.resourceId === 'other');
   assert.ok(trigger && other);
-  f.connector.patchAccount(id, { allowAutoReply: true });
+  f.connector.patchAccount(id, { consumer: 'ambient', permissions: { mailSend: true } });
   const sourceId = id + ':mail';
   const send = (resourceId, eventId, requestId, input) => f.connector.runAction({
     sourceId, action: 'send_mail', resourceId, eventId, requestId, input,
@@ -216,8 +230,8 @@ test('account permissions gate reads, polling and calendar writes', async (t) =>
   const other = await f.connect('personal');
   const calendarSource = `${id}:calendar`;
   const mailSource = `${id}:mail`;
-  assert.throws(() => f.connector.patchAccount(id, {permissions: {calendarWrite: true}}), /Microsoft/);
-  f.connector.patchAccount(id, {permissions: {mailRead: false, calendarRead: false}});
+  assert.throws(() => f.connector.patchAccount(id, { consumer: 'ambient', permissions: {calendarWrite: true}}), /Microsoft/);
+  f.connector.patchAccount(id, { consumer: 'ambient', permissions: {mailRead: false, calendarRead: false}});
   f.setTime(start + 2000);
   await f.connector.poll();
   assert(f.connector.eventsAfter(0).events.every(event => event.sourceId.startsWith(other.id)));
@@ -229,8 +243,8 @@ test('account permissions gate reads, polling and calendar writes', async (t) =>
   const input = {subject: 'Focus', start: '2026-12-04T10:00:00-07:00', end: '2026-12-04T11:00:00-07:00'};
   const write = {sourceId: calendarSource, action: 'create_calendar_event', requestId: 'create-event', input};
   await assert.rejects(f.connector.runAction(write), /editing is disabled/);
-  await assert.rejects(f.connect('work', id, true), /did not grant calendar editing/);
-  const upgraded = await f.connect('work-write', id, true);
+  await assert.rejects(f.connect('work', id, true, 'ambient'), /did not grant calendar editing/);
+  const upgraded = await f.connect('work-write', id, true, 'ambient');
   assert.equal(upgraded.permissions.calendarWrite, true);
   assert.equal(upgraded.permissions.calendarRead, false);
   assert.equal(upgraded.calendarWriteGranted, true);
@@ -242,7 +256,7 @@ test('account permissions gate reads, polling and calendar writes', async (t) =>
   const update = f.requests.at(-1);
   assert.equal(update.options.method, 'PATCH');
   assert.deepEqual(JSON.parse(update.options.body).start, {dateTime: '2026-12-04T17:00:00.000', timeZone: 'UTC'});
-  f.connector.patchAccount(id, {permissions: {calendarWrite: false}});
+  f.connector.patchAccount(id, { consumer: 'ambient', permissions: {calendarWrite: false}});
   await assert.rejects(f.connector.runAction(write), /editing is disabled/);
   assert.equal(f.connector.listAccounts().find(account => account.id === other.id).permissions.calendarRead, true);
 });
@@ -251,8 +265,8 @@ test('calendar edits validate against the live appointment and PATCH only effect
   const appointment = {...event('appointment', 'current', 0), isOrganizer: true, attendees: []};
   const f = fixture(t, ':memory:', {appointment});
   const {id} = await f.connect('work');
-  await f.connect('work-write', id, true);
-  f.connector.patchAccount(id, {permissions: {calendarRead: false}});
+  await f.connect('work-write', id, true, 'ambient');
+  f.connector.patchAccount(id, { consumer: 'ambient', permissions: {calendarRead: false}});
   const base = {sourceId: `${id}:calendar`, action: 'update_calendar_event', resourceId: appointment.id};
   const update = (requestId, input, client) => f.connector.runAction({...base, requestId, input}, client);
   const patches = () => f.requests.filter(({options}) => options.method === 'PATCH').map(({options}) => JSON.parse(options.body));
@@ -292,11 +306,11 @@ test('Outlook Chat permission changes do not alter Ambient polling or allow Ambi
   const sourceId = id + ':mail';
   const read = {sourceId, action: 'search_mail', input: {query: 'work'}};
   await assert.rejects(f.connector.runAction(read, 'chat'), {status: 403});
-  f.connector.patchAccount(id, {permissions: {mailRead: false, mailDraft: false}});
+  f.connector.patchAccount(id, { consumer: 'ambient', permissions: {mailRead: false, mailDraft: false}});
   f.connector.patchAccount(id, {consumer: 'chat', permissions: {mailRead: true, mailDraft: true, mailSend: true}});
   assert.equal((await f.connector.runAction(read, 'chat')).messages.length, 0);
   await assert.rejects(f.connector.runAction(read), {status: 403});
-  const write = {sourceId, resourceId: 'new-first', requestId: 'explicit-reply', action: 'reply_mail', input: {text: 'Reply'}};
+  const write = { sourceId, resourceId: 'new-first', requestId: 'explicit-reply', action: 'send_mail', input: { mode: 'reply', text: 'Reply' } };
   await assert.rejects(f.connector.runAction(write), {status: 403});
   assert.equal((await f.connector.runAction(write, 'chat')).status, 'accepted');
   await f.connector.runAction(write, 'chat');
@@ -412,6 +426,8 @@ test('Outlook mail reads use Graph continuation links and isolate attachment par
   const account = await f.connect('work');
   const sourceId = account.sources.find(source => source.kind === 'mail').id;
   const run = (action, input = {}, client = 'ambient', resourceId) => f.connector.runAction({ sourceId, action, input, resourceId }, client);
+  await assert.rejects(run('search_mail', { query: 'pizza', provider_query: 'raw' }), { status: 400 });
+  await assert.rejects(run('list_recent_mail', { pageToken: graphNext }), { status: 400 });
   assert.equal((await run('list_recent_mail', { unread: true })).messages[0].id, 'recent');
   assert.equal((await run('search_mail', { query: 'pizza' })).messages[0].id, 'recent');
   const search = await run('search_mail', { from: 'person@example.test', after: new Date(start).toISOString() });
@@ -459,12 +475,12 @@ test('Outlook uses native reply-all, forward, patch and draft send under separat
   ]);
   assert.deepEqual(writes[4].body.toRecipients, [{ emailAddress: { address: 'b@example.test' } }]);
   // Ambient sends with the same permission as Chat: an existing draft, a new message, a reply, or a forward.
-  f.connector.patchAccount(id, { permissions: { mailSend: true } });
+  f.connector.patchAccount(id, { consumer: 'ambient', permissions: { mailSend: true } });
   assert.equal((await run('send_mail_draft', 'draft-1', undefined, 'ambient-send', 'ambient')).status, 'accepted');
   await run('send_mail', undefined, { mode: 'new', to: ['c@example.test'], text: 'From Ambient' }, 'ambient-new', 'ambient');
   await run('send_mail', 'original', { mode: 'forward', to: ['d@example.test'] }, 'ambient-forward', 'ambient');
   assert.deepEqual(writes.slice(-2).map(({ path }) => path), ['me/sendMail', 'me/messages/original/forward']);
-  f.connector.patchAccount(id, { permissions: { mailSend: false } });
+  f.connector.patchAccount(id, { consumer: 'ambient', permissions: { mailSend: false } });
   await assert.rejects(run('send_mail_draft', 'draft-1', undefined, 'ambient-off', 'ambient'), { status: 403 });
   await assert.rejects(run('send_mail', undefined, { mode: 'new', to: ['a@example.test'], text: 'New' }, 'ambient-off-new', 'ambient'), { status: 403 });
 });

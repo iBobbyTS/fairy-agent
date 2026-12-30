@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import subprocess
@@ -5,10 +6,45 @@ import unittest
 from unittest.mock import patch
 
 import check
+import feature_rules
 import nas_status as nas
 
 
 class CheckTests(unittest.TestCase):
+    def test_candidates_share_one_commit_but_only_their_own_build_inputs(self):
+        for repo, dirty, expected in [("web-frontend", "chat", []),
+                                      ("web-frontend", "packages/ui/colors.css", ["web-frontend"]),
+                                      ("ambient", "chat", ["chat"]),
+                                      ("ambient", "tools/shared.mjs", ["chat"]),
+                                      ("connector", "packages/ui/colors.css", [])]:
+            with self.subTest(repo=repo, dirty=dirty):
+                args = argparse.Namespace(repo=[repo], chat_bundle=None)
+                def capture(*cmd):
+                    if cmd[:2] == ("git", "rev-parse"):
+                        return f"{check.ROOT}\ncommit"
+                    if cmd[:3] == ("node", "tools/shared.mjs", "inputs"):
+                        return json.dumps(["packages/ui/colors.css", "tools/shared.mjs"])
+                    if cmd[:2] == ("git", "status"):
+                        return " M dirty" if dirty in cmd[cmd.index("--") + 1:] else ""
+                    return ""
+                with patch.object(check, "capture", side_effect=capture) as run, patch("builtins.print"):
+                    errors = check.check_sources(args)
+                self.assertEqual(errors, ["uncommitted candidate: " + name for name in expected])
+                self.assertEqual(sum(c.args[:2] == ("git", "rev-parse") for c in run.call_args_list), 1)
+                self.assertEqual(args.source_commit, "commit")
+
+    def test_code_delegation_requires_a_dedicated_token_on_both_clients(self):
+        services = {name: {"FAIRY_CODE_URL": "https://code.test", "FAIRY_INTEROP_TOKEN": "shared"}
+                    for name in ("chat", "ambient")}
+        self.assertEqual(feature_rules.code(services), "缺少 FAIRY_CODE_TOKEN")
+        for name in services:
+            services[name]["FAIRY_CODE_TOKEN"] = "dedicated"
+        self.assertEqual(feature_rules.code(services), "")
+        for name in services:
+            for missing in (None, "", "   "):
+                with patch.dict(services[name], FAIRY_CODE_TOKEN=missing):
+                    self.assertEqual(feature_rules.code(services), "缺少 FAIRY_CODE_TOKEN")
+
     def test_latest_deployment_not_list_order_and_no_split_traffic(self):
         old = {"created_on": "2026-12-01", "versions": [{"version_id": "a", "percentage": 100}]}
         new = {"created_on": "2026-12-15", "versions": [{"version_id": "b", "percentage": 100}]}

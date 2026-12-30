@@ -165,8 +165,8 @@ export function startUpload(options: Options) {
       const query = new URLSearchParams({ name: file.name });
       if (confirmed) query.set('confirmLarge', '1');
       if (target?.replace) query.set('replace', target.replace);
-      const legacy = target ? apiBase + '/collections/' + target.projectId + '/sources' : apiBase + '/files';
-      const result = await uploadBlob('POST', legacy + '?' + query, file, signal,
+      const wholeFile = target ? apiBase + '/collections/' + target.projectId + '/sources' : apiBase + '/files';
+      const result = await uploadBlob('POST', wholeFile + '?' + query, file, signal,
         loaded => onProgress('uploading', file.size ? Math.round(loaded / file.size * 100) : 100)) as ChatFile | null;
       if (!result?.id) throw new Error(currentText(chatText.theUploadServerDidNotReturnAFile));
       return result;

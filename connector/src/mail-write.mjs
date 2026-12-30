@@ -11,8 +11,7 @@ export function eventTargetsMessage(db, accountId, eventId, resourceId) {
 // The writes of an event-triggered run that restate the mail its event reported: a reply, a reply to all, or a
 // forward, sent at once or saved as a draft. A new message and an existing draft keep the target they name.
 export function restatesEventMessage(action, mode) {
-  return action === 'reply_mail' || action === 'draft_reply' ||
-    ['send_mail', 'create_mail_draft'].includes(action) && ['reply', 'reply_all', 'forward'].includes(mode);
+  return ['send_mail', 'create_mail_draft'].includes(action) && ['reply', 'reply_all', 'forward'].includes(mode);
 }
 
 export const mailWriteActions = new Set(['create_mail_draft', 'update_mail_draft', 'send_mail', 'send_mail_draft']);

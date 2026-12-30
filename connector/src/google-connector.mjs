@@ -69,7 +69,7 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
   const sibling = (provider, sub) => lookup.get(provider + ':' + sub, provider);
 
   function startConnect(provider, id, write, anchorId, client) {
-    client = consumer(client);
+    client = consumer(client, write !== undefined);
     if (write !== undefined && (!['draft', 'send'].includes(write) || provider !== 'gmail' || !id)) {
       throw new ConnectorError(400, 'Select a Gmail account for mail authorization');
     }
@@ -263,8 +263,9 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
 
   function emit(value, kind, eventType, items) {
     for (const [data, time] of items) {
-      if (!data.id || !Number.isFinite(time) || time < value.connected_at) continue;
-      eventLog.append(hash([value.id, eventType, data.id]), value.id, kind, time, eventType, data);
+      const resourceId = kind === 'chat' ? data.messageId : data.id;
+      if (!resourceId || !Number.isFinite(time) || time < value.connected_at) continue;
+      eventLog.append(hash([value.id, eventType, resourceId]), value.id, kind, time, eventType, resourceId, data);
     }
   }
 
@@ -286,11 +287,6 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
   function gmailId(id) {
     if (typeof id !== 'string' || !/^[\w-]{1,128}$/.test(id)) throw new ConnectorError(400, 'Invalid Gmail message ID');
     return id;
-  }
-
-  function getMail(value, id, full = false, client = 'ambient') {
-    const query = full ? { format: 'full' } : { format: 'metadata' };
-    return api(value, 'messages/' + gmailId(id), query, undefined, 'read', client);
   }
 
   async function pollGmail(value, sync) {
@@ -324,7 +320,7 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
     const items = [];
     for (const id of new Set(messages.map(item => item.id))) {
       if (poller.stopped) return;
-      const item = await getMail(value, id).catch(error => {
+      const item = await api(value, 'messages/' + gmailId(id), { format: 'metadata' }).catch(error => {
         if (error.status !== 404) throw error;
       });
       if (item?.labelIds?.includes('INBOX')) items.push([gmailMessage(item), Number(item.internalDate)]);
@@ -418,7 +414,7 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
     if (googleKind(value.provider) !== kind) throw new ConnectorError(400, 'Invalid Google source');
     if (kind === 'chat') return readGoogleChat(call, value, client, input, parseAttachment);
     if (mailReadActions.has(input.action)) {
-      return createMailReader({ provider: 'gmail', ...gmailMailReader(call, value.email), parseAttachment })(input, client, value);
+      return createMailReader({ ...gmailMailReader(call, value.email), parseAttachment })(input, client, value);
     }
     if (input.action === 'read_mail_draft') {
       const read = (path, query) => call(path, query, undefined, 'draftRead');
@@ -426,37 +422,34 @@ export function createGoogleConnector({ store, google, now, recordAction, parseA
       const flags = permissionsFor(value, client);
       return agentDraft(draft, value.id, { canEdit: flags.mailDraft && draft.bodyEditable, canSend: flags.mailSend }, input.input?.body_offset);
     }
-    if (input.action === 'read_mail') return gmailMessage(await getMail(value, input.resourceId, true, client), true);
     const { action } = input;
-    const legacy = action === 'reply_mail' || action === 'draft_reply';
-    if (!legacy && !mailWriteActions.has(action)) throw new ConnectorError(403, 'Unsupported Gmail action');
-    const send = ['reply_mail', 'send_mail', 'send_mail_draft'].includes(action);
+    if (!mailWriteActions.has(action)) throw new ConnectorError(403, 'Unsupported Gmail action');
+    const send = action === 'send_mail' || action === 'send_mail_draft';
     const flags = permissionsFor(value, client);
     // Sending means the same for every consumer: new mail, replies, forwards, and an existing draft.
     if (send ? !flags.mailSend : !flags.mailDraft) {
       throw new ConnectorError(403, 'This operation is disabled for Gmail');
     }
-    const mode = legacy ? (send ? 'send_mail' : 'create_mail_draft') : action;
-    const fields = readMailWrite(mode, legacy ? { mode: 'reply', text: input.input?.text } : input.input);
+    const fields = readMailWrite(action, input.input);
     const resourceId = fields.mode === 'new' ? undefined : gmailId(input.resourceId);
     // The automatic reply or forward of a saved task can only address the mail that triggered it, sent or saved as a
     // draft. A new message, and a run that no event started, keep their own target.
-    const restates = restatesEventMessage(action, fields.mode);
-    if (restates && (action === 'reply_mail' || input.eventId != null) && !eventTargetsMessage(db, value.id,
-      required(input.eventId, action === 'reply_mail' ? 'event ID' : 'eventId', 256), resourceId)) {
+    const eventId = input.eventId == null ? undefined : required(input.eventId, 'eventId', 256);
+    if (eventId && restatesEventMessage(action, fields.mode) &&
+        !eventTargetsMessage(db, value.id, eventId, resourceId)) {
       throw new ConnectorError(403, 'Automatic replies and forwards must target the triggering email');
     }
     const requestId = required(input.requestId, 'request ID', 256);
-    const fingerprint = legacy ? hash([value.id, action, resourceId, fields.text, ...(client === 'chat' ? [client] : [])])
-      : hash([value.id, action, client, resourceId, fields, ...(input.input?.version === undefined ? [] : [input.input.version])]);
+    const fingerprint = hash([value.id, action, client, resourceId, fields,
+      ...(input.input?.version === undefined ? [] : [input.input.version])]);
     return recordAction(value, requestId, fingerprint, () => {
       const authorizedCall = (path, query, body, method) => call(path, query, body, send ? 'send' : 'draft', method);
-      const write = () => writeGmail({ action: mode, resourceId, fields, ownAddress: value.email, call: authorizedCall });
-      if (mode === 'send_mail_draft') return drafts.send(value.id, resourceId, requestId, undefined, async () => {
+      const write = () => writeGmail({ action, resourceId, fields, ownAddress: value.email, call: authorizedCall });
+      if (action === 'send_mail_draft') return drafts.send(value.id, resourceId, requestId, undefined, async () => {
         const current = await getGmailDraft(authorizedCall, resourceId, value.email);
         return { marker: gmailMessageMarker(current.parsed.messageId), threadId: current.threadId, invoke: write };
       });
-      if (mode === 'update_mail_draft') return drafts.locked(value.id, resourceId, async () => {
+      if (action === 'update_mail_draft') return drafts.locked(value.id, resourceId, async () => {
         drafts.editable(value.id, resourceId);
         if (input.input.version === undefined) return write();
         const existing = await getGmailDraft(authorizedCall, resourceId, value.email);

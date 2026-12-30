@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -10,6 +10,31 @@ import { loadModelSettings } from '../dist/host/model-settings.mjs';
 function model(provider, id) {
   return { id, provider, model: id, name: id, efforts: [{ id: 'low', name: 'Low' }], defaultEffort: 'low' };
 }
+
+test('organizer choices require catalog IDs without mapping provider model names on read or write', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'chat-organizer-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'settings.json');
+  const first = { ...model('provider', 'provider:first'), model: 'first' };
+  const other = { ...model('provider', 'provider:other'), model: 'other' };
+  const catalog = async () => [first, other];
+  for (const shared of [undefined, async () => ({ models: await catalog(), defaultModel: first.id })]) {
+    const original = JSON.stringify({ organizerModel: other.model });
+    await writeFile(path, original);
+    const settings = loadModelSettings(path, catalog, other, shared);
+    assert.equal((await settings.get()).organizerModel, first.id);
+    await assert.rejects(settings.change({ organizerModel: other.model }), { status: 400 });
+    assert.equal(await readFile(path, 'utf8'), original);
+    if (!shared) {
+      const { assignments } = await settings.manage();
+      assert.equal(assignments.chat.defaultModel, other.id);
+      await settings.change({ assignments });
+      assert.equal(JSON.parse(await readFile(path, 'utf8')).organizerModel, other.model);
+    }
+    assert.equal((await settings.change({ organizerModel: other.id })).organizerModel, other.id);
+    assert.equal((await loadModelSettings(path, catalog, other, shared).get()).organizerModel, other.id);
+  }
+});
 
 test('the Chat model policy comes from an atomically replaced local projection', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'chat-model-projection-'));

@@ -19,7 +19,7 @@
   Loopback port the bridge listens on. Defaults to 39391.
 
 .EXAMPLE
-  .\windows\install-tunnel.ps1 -TunnelId 0123...
+  .\integrations\dsh\windows\install-tunnel.ps1 -TunnelId 0123...
 #>
 [CmdletBinding()]
 param(
@@ -148,4 +148,4 @@ Write-Host ''
 Write-Host "Next: create the Workers VPC Service on this tunnel and the Worker secret, then deploy."
 Write-Host "  npx wrangler vpc service create $TunnelName --type http --tunnel-id $TunnelId --ipv4 127.0.0.1 --http-port $BridgePort"
 Write-Host "  Get-Content -Raw `"$DataDir\bridge.key`" | npx wrangler secret put BRIDGE_KEY_PC1"
-Write-Host "Uninstall: .\windows\install-tunnel.ps1 -Uninstall"
+Write-Host "Uninstall: .\integrations\dsh\windows\install-tunnel.ps1 -Uninstall"

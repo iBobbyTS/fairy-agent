@@ -33,6 +33,6 @@ Memory 只打开指定的 Dream 库，不从旧文件回填。异常空库先核
 
 ## 恢复验收
 
-1. 核对 `previous` 快照、镜像 ID 和现有卷。失败后已自动回退时不要再盲目执行一次回滚。手动回退遵循 [Chat 手册](https://github.com/fairy-agent-system/chat/blob/main/services/chat/executor/deploy/README.md)；回退至互联前的旧版会中断新服务依赖，先确认兼容组合和维护窗口。
+1. 核对 `previous` 快照的 `SHA256SUMS`、`images.json` 和现有卷。失败后已自动回退时不要再盲目执行一次回滚。手动回退遵循 [Chat 手册](../../chat/services/chat/executor/deploy/README.md)；拒绝无清单快照或合并网络的版本。独立与互联模式切换前核实上下游依赖和维护窗口。
 2. 复跑全栈 `smoke` 和登录态浏览器检查，核对模型、会话、文档、执行池、Tunnel、Connector 与 Ambient；启用 Dream 时另验私网健康检查及 Portal 记忆设置；工作负载稳定后再复核重启次数。以可用版本和未恢复项更新台账。
 3. 记录本次是否真正在重启后验证过自动恢复。恢复一次服务不证明它能跨重启存活；不得为了补证据自行重启生产。

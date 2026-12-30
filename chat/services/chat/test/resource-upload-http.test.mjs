@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
+import { text } from 'node:stream/consumers';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
@@ -71,7 +72,7 @@ test('persistent upload publication resumes, stays scoped, and preserves replace
   const first = await completed(ordinary, {});
   assert.equal(first.revisionId, ordinary);
   assert.deepEqual(await completed(ordinary, {}), first);
-  assert.equal((await files.read(ordinary)).toString(), 'Ordinary attachment');
+  assert.equal(await text(files.stream(ordinary)), 'Ordinary attachment');
 
   const target = { projectId: project.id };
   const initial = await stage('First version', target, 'test-project');

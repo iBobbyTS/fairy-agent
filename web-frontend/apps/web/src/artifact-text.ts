@@ -83,7 +83,7 @@ async function read(file: ArtifactFileRecord): Promise<ArtifactText> {
   const raw = bom ? decoded.text.slice(1) : decoded.text;
   const ends = lineEnds(raw);
   const text = raw.replace(/\r\n/g, '\n');
-  return {id: file.resourceId ?? file.id, revisionId: file.revisionId ?? file.id, title: file.title, text, bytes: file.bytes,
+  return {id: file.resourceId, revisionId: file.revisionId, title: file.title, text, bytes: file.bytes,
     encoding: decoded.encoding, bom, ends,
     project: file.projectIds?.length === 1 ? file.projectIds[0] : undefined};
 }
@@ -105,25 +105,22 @@ export const fileText = {
     else {
       // The file a link named is where its versions are read from.
       const opened = where.file ?? await revision(where.id);
-      if (!opened.resourceId) return read(opened);
       const {files} = await listFileVersions(opened.resourceId);
-      const head = files[0];
-      const current = head?.revisionId ?? head?.id;
-      file = current && current !== (opened.revisionId ?? opened.id) ? await revision(current) : opened;
+      const current = files[0].revisionId;
+      file = current !== opened.revisionId ? await revision(current) : opened;
     }
     return read(file);
   },
   async save(record: ArtifactText, title: string, text: string): Promise<ArtifactText> {
     const saved = await saveFileVersion(title, record.revisionId, fileBytes(record, text), record.project);
-    return {id: record.id, revisionId: saved.revisionId ?? saved.id, title: saved.name || title, text, bytes: saved.bytes,
+    if (saved.resourceId !== record.id) throw new ArtifactError(502, 'invalid_file_resource');
+    return {id: record.id, revisionId: saved.revisionId, title: saved.name, text, bytes: saved.bytes,
       encoding: record.encoding, bom: record.bom, ends: record.ends,
       project: record.project, savedAt: Date.now()};
   },
-  // The versions of a file are listed newest first. The service records who made each one and when; a version it
-  // recorded before it kept those is still listed, counted from the first, with its name for a title.
   versions: async (where: ArtifactWhere) => {
     const {files} = await listFileVersions(where.id);
-    return files.map((file, at) => ({revisionId: file.revisionId ?? file.id, title: file.title || file.name || '',
+    return files.map((file, at) => ({revisionId: file.revisionId, title: file.name,
       ordinal: files.length - at, ...(file.versionAt && {at: file.versionAt}), ...(file.createdBy && {maker: file.createdBy})}));
   },
   // A version is restored as a new version that carries what it holds.

@@ -15,10 +15,10 @@ def embedding(services):
 def code(services):
     for service in ("chat", "ambient"):
         env = services[service]
-        if not env.get("FAIRY_CODE_URL"):
+        if not (env.get("FAIRY_CODE_URL") or "").strip():
             return "缺少 FAIRY_CODE_URL"
-        if not (env.get("FAIRY_CODE_TOKEN") or env.get("FAIRY_INTEROP_TOKEN")):
-            return "缺少 Code 认证"
+        if not (env.get("FAIRY_CODE_TOKEN") or "").strip():
+            return "缺少 FAIRY_CODE_TOKEN"
     return ""
 
 

@@ -9,7 +9,7 @@ import test from 'node:test';
 
 const provider = 'opencode-go';
 const models = ['deepseek-v4.1-flash', 'deepseek-v4-pro'].map(id => ({
-  id, model: id, provider, defaultEffort: 'medium', efforts: [{ id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
+  id: provider + ':' + id, model: id, provider, defaultEffort: 'medium', efforts: [{ id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
 }));
 const selection = { model: models[1].id, reasoningEffort: 'high' };
 let port; // Chat reads its local HTTP authority once, at import time.
@@ -99,16 +99,19 @@ async function host(t, respond) {
   const snapshot = () => api(branch);
   const post = (action, body = {}) => api(`${branch}/${action}`, body);
   const idle = () => t.waitFor(async () => assert.equal((await snapshot()).canStop, false));
-  return { id, requests, events, api, post, snapshot, idle, restart };
+  return { id, branch, requests, events, api, post, snapshot, idle, restart };
 }
 
 test('a memory-only hint is invisible; filing appends to the final answer prefix and refreshes memory before the next send', async t => {
-  const finishAnswer = Promise.withResolvers(), finishFiling = Promise.withResolvers();
+  const answering = Promise.withResolvers(), finishAnswer = Promise.withResolvers(), finishFiling = Promise.withResolvers();
   const decisions = [], contexts = [], ingested = [];
   const { id, api, post, requests, snapshot, idle, events, restart } = await host(t, {
     async answer(_, n) {
       if (n === 1) return [['calculate', { expression: '1 + 1' }]];
-      if (n === 2) await finishAnswer.promise;
+      if (n === 2) {
+        answering.resolve();
+        await finishAnswer.promise;
+      }
       return n === 2 ? 'Use a polarizer.' : 'Follow up';
     },
     async classify(req) {
@@ -127,7 +130,8 @@ test('a memory-only hint is invisible; filing appends to the final answer prefix
   const travel = await api('collections', { kind: 'project', name: 'Travel', description: 'Destinations' });
   const photo = await api('collections', { kind: 'group', name: 'Photography', description: 'Lenses' });
   await post('messages', { text: 'How do I remove window reflections?', ...selection });
-  await t.waitFor(() => assert.equal(requests.length, 2));
+  await answering.promise;
+  assert.equal(requests.length, 2);
   assert.equal(decisions.length, 1);
   assert.equal(decisions[0].reasoningEffort, 'low');
   assert.equal((await snapshot()).title, 'Reflections');
@@ -170,6 +174,37 @@ test('a memory-only hint is invisible; filing appends to the final answer prefix
   await restart();
   assert.equal((await snapshot()).collectionId, photo.id);
   assert.equal(decisions.length, 2);
+});
+
+test('only catalog IDs, conditional widget writes and replayable forks are accepted', async t => {
+  const { branch, api, snapshot, post, idle, restart } = await host(t, () => '```openui-v1\nroot = Text("Hello")\n```');
+  await assert.rejects(post('messages', { text: 'Hi', model: models[0].model }), /messages: 400/);
+  await post('messages', { text: 'Hi', ...selection });
+  await idle();
+  const rows = (await snapshot()).rows;
+  const messageId = rows.find(row => row.role === 'assistant').id;
+  const path = `${branch}/widgets/${messageId}/0`;
+  const put = state => api(path, state, 'PUT');
+  const values = { tickets: 4 };
+  await assert.rejects(put({ values }), /: 400/);
+  assert.equal(await api(path), null);
+  assert.deepEqual(await put({ values, createOnly: true }), values);
+  const next = { tickets: 5 };
+  await assert.rejects(put({ values: next, createOnly: false }), /: 400/);
+  assert.deepEqual(await put({ values: next, createOnly: true }), values);
+  assert.deepEqual(await put({ values: next, expected: values }), next);
+  assert.deepEqual(await put({ values, expected: values }), next);
+  assert.deepEqual(await api(path), next);
+  const fork = { mode: 'fork', messageId };
+  await assert.rejects(post('fork', fork), /fork: 400/);
+  await assert.rejects(post('fork', { mode: 'regenerate', messageId }), /fork: 400/);
+  await assert.rejects(post('fork', { mode: 'edit', messageId: rows.find(row => row.role === 'user').id, text: 'new' }), /fork: 400/);
+  assert.equal((await api('threads')).length, 1);
+  const command = { ...fork, operationId: randomUUID().replaceAll('-', '') };
+  const saved = await post('fork', command);
+  await restart();
+  assert.equal((await post('fork', command)).branchId, saved.branchId);
+  assert.equal((await api('threads')).length, 2);
 });
 
 for (const stage of ['filing', 'refresh', 'filed']) {
@@ -352,7 +387,7 @@ test('a scheduled turn in a resumed chat keeps the chosen model but cannot ask q
   await restart({
     id: randomUUID(), target: { kind: 'thread', threadId: id }, name: 'Review', prompt: 'Review this topic',
     schedule: { frequency: 'once', date: '2020-01-01', timeZone: 'UTC', time: '00:00' },
-    enabled: true, pending: false, nextRunAt: Date.parse('2020-01-01T00:00Z'), runs: [],
+    enabled: true, nextRunAt: Date.parse('2020-01-01T00:00Z'), runs: [],
   });
   await t.waitFor(async () => assert.equal((await api('tasks'))[0].runs[0]?.status, 'completed'));
   assert.equal((await api('tasks')).length, 1);
@@ -363,7 +398,7 @@ test('a scheduled turn in a resumed chat keeps the chosen model but cannot ask q
     'edit_scheduled_task', 'delete_scheduled_task'];
   for (const [i, request] of requests.entries()) {
     assert.equal(request.sessionId, requests[0].sessionId);
-    assert.deepEqual({ model: request.model, reasoningEffort: request.reasoningEffort }, selection);
+    assert.deepEqual({ model: request.provider + ':' + request.model, reasoningEffort: request.reasoningEffort }, selection);
     const names = request.tools.map(tool => tool.name);
     assert.ok(names.includes('calculate'));
     for (const name of interactive) assert.equal(names.includes(name), i === 0 || i === 3, `${name} on request ${i}`);

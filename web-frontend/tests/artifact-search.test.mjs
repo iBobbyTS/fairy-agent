@@ -36,11 +36,12 @@ test('a semantic list failure keeps its status for the caller', async () => {
     error => error instanceof ArtifactError && error.status === 503 && error.detail === 'semantic_search_unavailable');
 });
 
-test('semantic results must name their mode while exact text accepts an old unlabelled response', async () => {
+test('semantic and exact results must name the requested mode', async () => {
   globalThis.fetch = async () => Response.json({items: [], nextOffset: null, incomplete: false});
   await assert.rejects(() => listArtifacts('ocean', 0, undefined, 'semantic'),
     error => error instanceof ArtifactError && error.status === 502 && error.detail === 'search_type_mismatch');
-  assert.deepEqual(await listArtifacts('ocean'), {items: [], nextOffset: null, incomplete: false});
+  await assert.rejects(() => listArtifacts('ocean'),
+    error => error instanceof ArtifactError && error.status === 502 && error.detail === 'search_type_mismatch');
   globalThis.fetch = async () => Response.json({items: [], nextOffset: null, search_type: 'exact_text', incomplete: false});
   await assert.rejects(() => listArtifacts('ocean', 0, undefined, 'semantic'),
     error => error instanceof ArtifactError && error.status === 502 && error.detail === 'search_type_mismatch');

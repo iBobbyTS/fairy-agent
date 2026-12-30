@@ -27,7 +27,7 @@ export const artifactItems = {
 } as const;
 
 export function reference(file: PublishedFile) {
-  return { resource_id: file.resourceId!, revision_id: file.id, title: file.name, version: file.version, bytes: file.bytes };
+  return { resource_id: file.resourceId, revision_id: file.id, title: file.name, version: file.version, bytes: file.bytes };
 }
 
 // Keep UI delivery order in fileIds; only host-published revisions can identify a resource for compaction.
@@ -35,13 +35,12 @@ export function resourceByRevision(artifacts: readonly ReturnType<typeof referen
   return Object.fromEntries(artifacts.map(item => [item.revision_id, item.resource_id]));
 }
 
-export function outputDeclarations(items: (Output | string)[], { checks = false } = {}) {
+export function outputDeclarations(items: Output[], { checks = false } = {}) {
   const fields = ['name', 'title', 'base_revision_id'];
   if (checks) fields.push('allow_empty', 'min_pages', 'max_pages');
   const names = new Set<string>();
   const bases = new Set<string>();
-  return items.map(item => {
-    const output = typeof item === 'string' ? { name: item } : item;
+  return items.map(output => {
     if (!output || typeof output.name !== 'string' || !output.name || names.has(output.name) ||
         Object.keys(output).some(key => !fields.includes(key))) {
       throw new HttpError(400, 'Declare each output filename once.');
@@ -145,7 +144,7 @@ export function executionPublisher(files: ReturnType<typeof createFiles>, librar
     title,
     publish(ref: Parameters<typeof files.saveOutput>[0], output: Output, actor: 'chat' | 'ambient', producer: Producer, id?: string) {
       const file = files.saveOutput(ref, id, output.base_revision_id, actor, producer, title(output));
-      return { ...file, version: library.revisions(file.resourceId!).files.length };
+      return { ...file, version: library.revisions(file.resourceId).files.length };
     },
   };
 }

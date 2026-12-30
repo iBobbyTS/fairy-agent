@@ -6,8 +6,8 @@ export function createEventLog(store, eventsAfter) {
   let stopped = false;
   let insertedCursor;
 
-  function append(id, accountId, kind, time, type, data) {
-    const result = insert.run(id, accountId, kind, time, type, data.id, JSON.stringify(data));
+  function append(id, accountId, kind, time, type, resourceId, data) {
+    const result = insert.run(id, accountId, kind, time, type, resourceId, JSON.stringify(data));
     if (result.changes) insertedCursor = result.lastInsertRowid;
   }
 

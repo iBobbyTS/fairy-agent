@@ -1,5 +1,5 @@
-export type Route = 'lan' | 'vpn' | 'direct' | 'cloud';
-export interface PrivateOrigins {lanOrigin?: string; vpnOrigin?: string; directOrigin?: string}
+export type Route = 'lan' | 'vpn' | 'cloud';
+export interface PrivateOrigins {lanOrigin?: string; vpnOrigin?: string}
 
 export interface DeviceSummary extends PrivateOrigins {
   id: string;
@@ -37,7 +37,7 @@ export interface ChatMount {
 export type {ChatNavigation} from '@agent/contracts/chat';
 
 export interface PortalProps {
-  nas?: Pick<PrivateOrigins, 'lanOrigin' | 'vpnOrigin'>;
+  nas?: PrivateOrigins;
   devices: DeviceSummary[];
   chat?: ChatMount;
 }

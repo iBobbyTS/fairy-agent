@@ -18,7 +18,6 @@ export function sourceKinds(provider: ConnectorProvider): SourceKind[] {
   return provider === 'outlook' ? ['mail', 'calendar'] : provider === 'gmail' ? ['mail'] : ['chat'];
 }
 export const connectorName = (id: ConnectorProvider) => connectorProviders.find(item => item.id === id)?.name ?? id;
-export const connectorProvider = (account: Account) => account.provider ?? 'outlook';
 export const connectorGroup = (provider: ConnectorProvider): ConnectorGroup => provider === 'outlook' ? 'microsoft' : 'google';
 
 export function groupAccounts(accounts: Account[]) {
@@ -39,10 +38,9 @@ export interface Account {
   identityKey?: string;
   label: string;
   email: string;
-  provider?: ConnectorProvider;
-  allowAutoReply?: boolean;
-  permissions?: Partial<Record<Permission, boolean>>;
-  chatPermissions?: Partial<Record<Permission, boolean>>;
+  provider: ConnectorProvider;
+  permissions: Partial<Record<Permission, boolean>>;
+  chatPermissions: Partial<Record<Permission, boolean>>;
   calendarWriteGranted?: boolean;
   mailWriteGranted?: boolean;
   pollIntervalMinutes: number;
@@ -52,10 +50,23 @@ export interface Account {
 }
 
 export type PollInterval = 'pollIntervalMinutes' | 'calendarPollIntervalMinutes';
-export type AccountPatch = Partial<Pick<Account, 'label' | PollInterval>> & {
-  consumer?: ConnectorConsumer;
-  permissions?: Partial<Record<Permission, boolean>>;
+export type AccountPatch = Partial<Pick<Account, 'label' | PollInterval>> & (
+  | {consumer: ConnectorConsumer; permissions: Partial<Record<Permission, boolean>>}
+  | {consumer?: never; permissions?: never}
+);
+
+export const servicePermissions: Record<ConnectorProvider, Permission[]> = {
+  outlook: ['mailRead', 'mailDraft', 'mailSend', 'calendarRead', 'calendarWrite'],
+  gmail: ['mailRead', 'mailDraft', 'mailSend'],
+  'google-chat': ['chatRead'],
 };
+
+export function checkedAccount(account: Account) {
+  if (!account || !Object.hasOwn(servicePermissions, account.provider) || 'allowAutoReply' in account ||
+      !servicePermissions[account.provider].every(key => typeof account.permissions?.[key] === 'boolean'
+        && typeof account.chatPermissions?.[key] === 'boolean')) throw Error('Invalid connector account');
+  return account;
+}
 
 export async function authorizeConnector(provider: ConnectorProvider | ConnectorGroup, accountId?: string,
   options: {consumer?: ConnectorConsumer; calendarWrite?: boolean; mailWrite?: 'draft' | 'send'; anchorId?: string} = {}) {

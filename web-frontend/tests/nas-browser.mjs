@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {generateKeyPairSync, X509Certificate, createHash} from 'node:crypto';
 import {once} from 'node:events';
-import {chromium} from 'playwright';
+const {chromium} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
 import worker from '../services/gateway/src/index.ts';
 import {listener} from '../services/gateway/direct-server.mjs';
 import {nasServer} from '../services/gateway/nas-server.mjs';

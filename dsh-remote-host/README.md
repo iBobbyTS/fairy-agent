@@ -1,6 +1,6 @@
 # Fairy DSH Remote Host
 
-Fairy's **Code** and **Port Forward** tabs reach DeepSeek Harness Desktop over the existing private Cloudflare Tunnel. Each computer runs a loopback bridge and a Desktop plugin. The plugin publishes the running Host's address to a private local registry and supplies notification events. This repository owns both device-side components. The [Web frontend](https://github.com/fairy-agent-system/web-frontend) owns the Worker routes, Access and notification delivery.
+Fairy's **Code** and **Port Forward** tabs reach DeepSeek Harness Desktop over the existing private Cloudflare Tunnel. Each computer runs a loopback bridge and a Desktop plugin. The plugin publishes the running Host's address to a private local registry and supplies notification events. Both device-side components live in `dsh-remote-host/`. The [Web frontend](../web-frontend/README.md) owns the Worker routes, Access and notification delivery.
 
 ## Build the Desktop plugin
 
@@ -35,16 +35,16 @@ The service returns only this project’s introduction, current goals and direct
 
 For an optional integration check from a Desktop shell after `npm run check:plugin`, run `ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" tests/dreams.dsh.mjs`. It uses the installed DSH services, temporary sessions, workspace storage and a loopback fixture without loading a user profile.
 
-## Migrate an existing Mac or PC
+## Update an existing Mac or PC
 
 1. Keep the old checkout and the current plugin archive or installed version available for rollback. Allow a short interruption to that device's active Code and Port Forward connections.
-2. Install the new Fairy plugin archive through the Desktop Plugin Manager and restart Desktop. From release `0.4.5`, the plugin loads the code bundled in the installed archive. Changing a Bridge version has no effect on the installed plugin.
-3. Install the bridge from a trusted checkout of this repository using the existing dashboard host, loopback port and user account. Pass the existing Windows registry directory and task name if customized. The installer reuses the existing bridge key. The existing Tunnel and Port Forward registry stay in use.
-4. Check the local `/bridge/status` response for `state: ready` and the installed `pluginVersion`. For a managed bridge, also check the active commit in `bridge-updates/active.json`; releases built with the rollback support also report it as `commit` in `/bridge/status`. In Fairy, open an existing Code session, confirm live updates connect and open one configured Port Forward service.
+2. Install the new Fairy plugin archive through the Desktop Plugin Manager and restart Desktop. The plugin loads the code bundled in the installed archive. Changing a Bridge version has no effect on the installed plugin.
+3. Install the bridge from the trusted device release source described below using the existing dashboard host, loopback port and user account. Pass the existing Windows registry directory and task name if customized. The installer reuses the existing bridge key. The existing Tunnel and Port Forward registry stay in use.
+4. Check the local `/bridge/status` response for `state: ready` and the installed `pluginVersion`. For a managed bridge, also check the active commit in `bridge-updates/active.json`; the bridge reports it as `commit` in `/bridge/status`. In Fairy, open an existing Code session, confirm live updates connect and open one configured Port Forward service.
 
 Managed updates require a trusted Git checkout with an `origin` and noninteractive read access to `origin/main` as the logged-in device user. **Only enroll from a monorepo on a device authorized for the entire repository and its history.** The private Git cache clones the repository. Each release checks out only `dsh-remote-host/`; changes elsewhere do not restart the bridge, and status reports the actual running commit. If full repository access is not allowed, keep using a separately authorized standalone release source. Do not grant new access just to enable automatic updates.
 
-The installer keeps legacy `updates/` and release metadata untouched. An existing `bridge-updates/repository` stays bound to its enrolled origin and layout: reinstalling from a different source is refused, not an automatic migration. Keep the existing deployment until a separate migration is authorized. Managed updates retain the last healthy release. An unenrolled bridge stays on the locally installed checkout unless the operator opts in.
+Install from `integrations/dsh/`. Managed updates use only `bridge-updates/`; other update directories and metadata are not read or modified. An existing `bridge-updates/repository` stays bound to its enrolled origin and layout: reinstalling from a different source is refused. Managed updates retain the last healthy release. An unenrolled bridge stays on the locally installed checkout unless the operator opts in.
 
 ### Roll back a managed bridge
 
@@ -67,7 +67,7 @@ $OldSha = '<old-commit-sha>'
 node .\integrations\dsh\device\install.mjs "$env:USERPROFILE\.dsh-cloudflare" (Get-Command git).Source --rollback $OldSha
 ```
 
-This writes `bridge-updates/pin.json` and replaces the installed supervisor, but it does not restart a running bridge. **On the first rollback of a device whose running supervisor predates this rollback support, restarting is mandatory.** That process never reads `pin.json` and keeps following `origin/main`, so waiting for its polling interval cannot apply the lock. A supervisor that already has this support applies the lock on its next cycle, but restarting is the reliable choice and applies it immediately:
+This writes `bridge-updates/pin.json` and replaces the installed supervisor, but it does not restart a running bridge. Restart the supervisor to apply the pin immediately:
 
 ```sh
 launchctl kickstart -k "gui/$(id -u)/dev.dsh.cloudflare-bridge"
@@ -78,9 +78,9 @@ Stop-ScheduledTask -TaskName dsh-cloudflare-bridge
 Start-ScheduledTask -TaskName dsh-cloudflare-bridge
 ```
 
-The installer only accepts a commit that is already in the managed repository. The supervisor health-checks the pinned commit, makes it active, persists it to `active.json`, and stops promoting `origin/main` until the lock is removed. The lock survives restarts and update cycles. Verify the old SHA in `bridge-updates/active.json` and `updates.log`; releases built with the rollback support also report it in `/bridge/status` as `commit`. The existing sessions, key, Tunnel, Desktop profile and Port Forward settings stay in use. If the pinned release fails its health check, the supervisor logs the failure and does not silently fall back to main.
+Pin only a release in the managed repository with `integrations/dsh/mac/bridge.mjs`. The supervisor health-checks the pinned commit, makes it active, persists it to `active.json`, and stops promoting `origin/main` until the lock is removed. The lock survives restarts and update cycles. Verify the old SHA in `bridge-updates/active.json` and `updates.log`; the bridge reports it in `/bridge/status` as `commit`. The existing sessions, key, Tunnel, Desktop profile and Port Forward settings stay in use. If the pinned release fails its health check, the supervisor logs the failure and does not silently fall back to main.
 
-To leave the lock and resume managed promotion, run the same installer with `--resume` (or `--unlock`), then restart the service or wait for the next update cycle. The newest healthy `origin/main` descendant of the active commit is promoted:
+To leave the lock and resume managed promotion, run the same installer with `--resume`, then restart the service or wait for the next update cycle. The newest healthy `origin/main` descendant of the active commit is promoted:
 
 ```sh
 node integrations/dsh/device/install.mjs "$HOME/.dsh-cloudflare" "$(command -v git)" --resume
@@ -97,10 +97,10 @@ An unenrolled bridge has no `bridge-updates/` supervisor or lock; to roll it bac
 Run from the normal logged-in user's session.
 
 ```sh
-DSH_DASHBOARD_HOST=fairy.ibobby.app ./mac/install-launch-agent.sh
+DSH_DASHBOARD_HOST=fairy.ibobby.app ./integrations/dsh/mac/install-launch-agent.sh
 ```
 
-A standalone Mac bridge uses a loopback launchd socket at `127.0.0.1:39391`. Use `DSH_MANAGED_UPDATES=1` to opt in to resident, Bridge-only updates. If the Mac was already enrolled, rerunning the same installer migrates that enrollment. The separate Tunnel continues to run independently of Desktop.
+A standalone Mac bridge uses a loopback launchd socket at `127.0.0.1:39391`. Use `DSH_MANAGED_UPDATES=1` to opt in to resident, Bridge-only updates. A current `bridge-updates/` enrollment remains managed. The separate Tunnel continues to run independently of Desktop.
 
 ```sh
 curl -fsS -H "x-dsh-bridge-key: $(cat "$HOME/.dsh-cloudflare/bridge.key")" \
@@ -112,7 +112,7 @@ curl -fsS -H "x-dsh-bridge-key: $(cat "$HOME/.dsh-cloudflare/bridge.key")" \
 Run in an ordinary PowerShell window as the user running Desktop.
 
 ```powershell
-.\windows\install-bridge.ps1 -DashboardHost fairy.ibobby.app
+.\integrations\dsh\windows\install-bridge.ps1 -DashboardHost fairy.ibobby.app
 ```
 
 The scheduled task stays resident and its retry trigger re-arms it if it stops. Use `-ManagedUpdates` to opt in to Bridge-only updates, or `-DryRun` to inspect the installation. Preserve any nondefault `-BridgePort`, `-RegistryDir`, `-TaskName` and `-WatchdogMinutes` values during an upgrade. Keep the same key by running the upgrade with the default key settings.
@@ -126,7 +126,7 @@ The bridge runs in the same signed-in Windows session as Desktop. Local diagnost
 
 ### Add a new computer
 
-Install the official Desktop app, Node and the packaged plugin. Launch Desktop once and initialize the bridge with the appropriate installer above. In Cloudflare, create the computer's private Tunnel and VPC Service targeting the bridge's loopback address. Configure its Worker binding and matching bridge-key secret in the [Web frontend](https://github.com/fairy-agent-system/web-frontend). Keep device access behind the existing dashboard Access policy. Treat the local Host registry, bridge key and Tunnel credential as private.
+Install the official Desktop app, Node and the packaged plugin. Launch Desktop once and initialize the bridge with the appropriate installer above. In Cloudflare, create the computer's private Tunnel and VPC Service targeting the bridge's loopback address. Configure its Worker binding and matching bridge-key secret in the [Web frontend](../web-frontend/README.md). Keep device access behind the existing dashboard Access policy. Treat the local Host registry, bridge key and Tunnel credential as private.
 
 When enabling authentication for Desktop proxy traffic, release the Worker that sends the existing per-device Bridge Key before updating the bridge on either computer. Verify that the Worker proxies ordinary HTTP and WebSocket requests and that a direct request without the key receives 403. The Windows tunnel installer sets its public ingress to 404. The private VPC service still targets the bridge's loopback port.
 
@@ -140,7 +140,7 @@ The per-device `port-forward.json` file lives beside the local Host registry. Th
 ]
 ```
 
-Each port must be unique, between 1 and 65535, and different from the bridge's own port. The bridge reloads the file on request. It forwards HTTP, trusted HTTPS and WebSocket upgrades to services on `127.0.0.1`. Forwarded applications use a dedicated browser origin and Access application. Applications on that origin share its browser trust boundary. Use the [Web frontend's tests](https://github.com/fairy-agent-system/web-frontend) for end-to-end Worker routing checks.
+Each port must be unique, between 1 and 65535, and different from the bridge's own port. The bridge reloads the file on request. It forwards HTTP, trusted HTTPS and WebSocket upgrades to services on `127.0.0.1`. Forwarded applications use a dedicated browser origin and Access application. Applications on that origin share its browser trust boundary. Use the [Web frontend's tests](../web-frontend/README.md) for end-to-end Worker routing checks.
 
 ## Diagnostics
 

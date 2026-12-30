@@ -40,7 +40,7 @@
 - Mac 的 `app.ibobby.fairy.mac1-certificate-sync` 和 Windows 的 `Fairy Code PC1 Certificate Sync` 登录及每 10 分钟访问 NAS HTTPS 9444（家庭 LAN 优先，VPN 回退），使用独立节点凭据并固定 NAS 公钥。同步客户端核验域名、密钥及有效期后保留上版并原子换链；现有 Code 入口自行热加载。签发器只接受近期家庭网卡来源，变更 A 记录前核对受管记录、目标 TLS 和登记公钥；VPN 地址和 NAS 地址保持固定。轮换设备密钥须重登 CSR，轮换 NAS 密钥还须同步更新两端公钥固定值。
 - 回退时先停止 NAS 签发和安装 timer、两端同步客户端，确认最新证书链后再恢复旧 Mac 的 `app.ibobby.fairy.{nas,mac1,pc1}-maintenance`（原配置保留，已卸载并禁用）。只关闭新增 9444 转发，勿清空原 9443。证书管理中断不影响已安装证书有效期间的直连。
 - 首版 `60cd676` 镜像的程序文件继承构建目录 0600，UID 1000 无法读取，未切换 Worker。`727dc41` 固定程序只读权限，隔离启动和上线验收通过。DSM 内核忽略两个新容器的 `pids_limit`。操作机证据：`nas-release-20261224-2108`。
-- 同一 NAS Tunnel 的四个绑定：`NAS_CHAT` → `127.0.0.1:8781`、`NAS_MODELS` → `model-management:8782`、`NAS_AMBIENT` → `fairy-ambient:8784`、`NAS_CONNECTOR` → `fairy-connector:8789`。绑定 ID 以 Web 仓的 `wrangler.jsonc` 为准。Code 跨服务委派凭据未配置。
+- 同一 NAS Tunnel 的四个绑定：`NAS_CHAT` → `127.0.0.1:8781`、`NAS_MODELS` → `model-management:8782`、`NAS_AMBIENT` → `fairy-ambient:8784`、`NAS_CONNECTOR` → `fairy-connector:8789`。核对绑定 ID 时参照 [Web 部署配置](../../web-frontend/wrangler.jsonc)。Code 跨服务委派凭据未配置。
 - Chat `previous` 指向 `f9d1401`；`agent-chat-backup-18f9cd7-ddd345f84904` 的 COMPLETE、SHA256SUMS 已核对。文档客机前版 `20261201-231ff88-vmm`。需先回退依赖 verify 的 Chat，再回退客机。
 - 前一模型管理 `models-17e267361726`、Ambient `af881abb8989`、Connector `cee64e7c5cad`。配置与服务卷备份位于 NAS 私有归档 `fairy-release-e92a48d-20261224-1738-verified`。回退 Chat 时必须同时核对配套模型投影，旧版 Chat 在新版投影下曾返回 503。不要把代码回退当作数据库回退。
 - Code 双设备发布前，PC 1 单设备版为 `1952fc96-530e-49c1-882e-417bfef9012f`，无私网入口的基线为 `b7c2aeb6-990e-4164-ae33-e9d8adc19550`。回退前核实 Access、绑定与票据兼容性。回退或下线先撤销受影响的签发目录，再停相应设备入口。

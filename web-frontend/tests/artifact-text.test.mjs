@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fileBytes, fileText} from '../apps/web/src/artifact-text.ts';
-import {ArtifactError} from '../apps/web/src/artifact-api.ts';
+import {ArtifactError, loadArtifact, listFileVersions, saveFileVersion, uploadFile} from '../apps/web/src/artifact-api.ts';
 import {encodeText, maxTextBytes} from '../apps/web/src/text-files.ts';
 
 // The address of the page whose files are read, which the artifact calls resolve against.
 globalThis.location ??= new URL('http://localhost');
 
 function record(id, target = {}) {
-  return {kind: 'file', id, revisionId: id, title: 'notes.txt', mediaType: 'text/plain', bytes: 4,
+  return {kind: 'file', id, resourceId: 'resource-' + id, revisionId: id, previewKind: 'text', name: 'notes.txt', title: 'notes.txt', mediaType: 'text/plain', bytes: 4,
     downloadUrl: '/api/chat/artifacts/' + id + '/content', ...target};
 }
 function service(routes) {
@@ -23,11 +23,48 @@ function service(routes) {
   return requests;
 }
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {'content-type': 'application/json'}});
+function singleRevision(content) {
+  return service((url, init) => {
+    const history = /^\/api\/chat\/resources\/resource-([^/]+)\/revisions$/.exec(url);
+    return history ? json({files: [record(history[1])]}) : content(url, init);
+  });
+}
 const bytesResponse = (bytes, status = 200) => new Response(bytes, {status});
+
+test('missing or invalid file identity and preview declarations are not inferred', async () => {
+  const valid = record('r1');
+  for (const field of ['revisionId', 'resourceId', 'previewKind']) {
+    for (const value of [undefined, '', null]) {
+      const file = {...valid, [field]: value};
+      service(() => json(file));
+      await assert.rejects(loadArtifact('r1'), /invalid_file_record/);
+      service(() => json({files: [file]}));
+      await assert.rejects(listFileVersions(valid.resourceId), /invalid_file_record/);
+    }
+  }
+  service(() => json({...valid, previewKind: 'docx'}));
+  await assert.rejects(loadArtifact('r1'), /invalid_file_record/);
+  service(() => json({...valid, previewKind: 'unknown'}));
+  assert.equal((await loadArtifact('r1')).previewKind, 'unknown');
+});
+
+test('upload and replacement reject receipts without a resource and revision', async t => {
+  const original = globalThis.XMLHttpRequest;
+  t.after(() => { if (original) globalThis.XMLHttpRequest = original; else delete globalThis.XMLHttpRequest; });
+  for (const field of ['resourceId', 'revisionId']) {
+    const receipt = {...record('r1'), [field]: undefined};
+    globalThis.XMLHttpRequest = class {
+      upload = {}; status = 201; response = receipt; open() {} send() { this.onload(); }
+    };
+    await assert.rejects(uploadFile(new File(['text'], receipt.name)), /invalid_upload_receipt/);
+    service(() => json(receipt, 201));
+    await assert.rejects(saveFileVersion(receipt.name, 'previous', 'text'), /invalid_upload_receipt/);
+  }
+});
 
 test('a text file keeps its encoding, byte order mark and line ends to write them back', async () => {
   const original = encodeText('a\r\nb\r\n', 'utf-16le', true);
-  service(url => url.endsWith('/content') ? bytesResponse(original) : undefined);
+  singleRevision(url => url.endsWith('/content') ? bytesResponse(original) : undefined);
   const value = await fileText.load({id: 'f1', file: record('f1', {title: 'wide.txt', bytes: original.length})});
   assert.equal(value.text, 'a\nb\n');
   assert.equal(value.encoding, 'utf-16le');
@@ -38,7 +75,7 @@ test('a text file keeps its encoding, byte order mark and line ends to write the
 
 test('Markdown reads without its byte order mark and writes it back after its line ends', async () => {
   const original = Buffer.from('\ufeff# Hi\r\n\r\nBody\r\n', 'utf8');
-  service(url => url.endsWith('/content') ? bytesResponse(original) : undefined);
+  singleRevision(url => url.endsWith('/content') ? bytesResponse(original) : undefined);
   const value = await fileText.load({id: 'm1', file: record('m1', {title: 'notes.md', mediaType: 'text/markdown', bytes: original.length})});
   assert.equal(value.text, '# Hi\n\nBody\n');
   assert.equal(value.bom, true);
@@ -48,19 +85,19 @@ test('Markdown reads without its byte order mark and writes it back after its li
 
 test('a partial read is refused and never saved', async () => {
   const bytes = new Uint8Array(maxTextBytes).fill(65);
-  const requests = service((url, init) => {
+  const requests = singleRevision((url, init) => {
     assert.equal(init.headers?.range, 'bytes=0-' + (maxTextBytes - 1));
     return bytesResponse(bytes, 206);
   });
   await assert.rejects(() => fileText.load({id: 'big', file: record('big', {bytes: maxTextBytes + 1})}),
     error => error instanceof ArtifactError && error.status === 422);
-  assert.equal(requests.length, 1);
+  assert.equal(requests.length, 2);
   assert.ok(requests.every(([url, method]) => method === 'GET'));
 });
 
 test('a file with no stated size is kept to the limit too', async () => {
   const bytes = new Uint8Array(maxTextBytes + 1).fill(65);
-  service(() => bytesResponse(bytes));
+  singleRevision(() => bytesResponse(bytes));
   await assert.rejects(() => fileText.load({id: 'unstated', file: record('unstated', {bytes: undefined})}),
     error => error instanceof ArtifactError && error.status === 422);
 });
@@ -95,7 +132,7 @@ test('a historical version over the limit is refused when restoring it', async (
 });
 
 test('bytes that are not text are refused even when their name says text', async () => {
-  service(() => bytesResponse(new Uint8Array([65, 0, 66, 67])));
+  singleRevision(() => bytesResponse(new Uint8Array([65, 0, 66, 67])));
   await assert.rejects(() => fileText.load({id: 'bin', file: record('bin', {bytes: 4})}),
     error => error instanceof ArtifactError && error.status === 422);
 });

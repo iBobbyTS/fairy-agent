@@ -32,15 +32,17 @@ export interface Thread {
   archived?: boolean;
   pinned?: boolean;
   branches: Branch[];
-  membership?: Membership;
+  membership: Membership;
   // null awaits the first send; a string awaits naming. Filing is tracked separately by membership.
   firstMessage?: string | null;
   // The branches the user opened, most recent first. Automation never writes it.
   visitedBranches?: string[];
 }
 
+const threadFields = new Set(['id', 'title', 'archived', 'pinned', 'branches', 'membership', 'firstMessage', 'visitedBranches', 'forkReceipt']);
+
 export function chatScope(thread: Thread) {
-  return thread.membership?.collectionId ?? 'unfiled';
+  return thread.membership.collectionId ?? 'unfiled';
 }
 
 export interface PublicThread {
@@ -79,13 +81,20 @@ export class ThreadStore {
 
   constructor(private readonly path: string) {
     try {
-      const saved = JSON.parse(readFileSync(path, 'utf8')) as Thread[] | {
-        threads: Thread[]; collections: Collection[]; searchRevision?: number;
-      };
-      this.threads = Array.isArray(saved) ? saved : saved.threads;
-      this.collections = Array.isArray(saved) ? [] : saved.collections.map(({ id, kind, name, description }) =>
-        ({ id, kind, name, description }));
-      this.searchRevision = Array.isArray(saved) ? 0 : saved.searchRevision ?? 0;
+      const saved = JSON.parse(readFileSync(path, 'utf8'));
+      if (!saved || Object.keys(saved).length !== 3 || !Array.isArray(saved.threads) || !Array.isArray(saved.collections) ||
+          !Number.isSafeInteger(saved.searchRevision) || saved.searchRevision < 0 ||
+          saved.threads.some((thread: Thread) => !thread || typeof thread.id !== 'string' || !Array.isArray(thread.branches) ||
+            Object.keys(thread).some(key => !threadFields.has(key)) || !thread.membership ||
+            !['manual', 'auto', 'fork', 'pending'].includes(thread.membership.source) ||
+            (thread.membership.collectionId !== null && (typeof thread.membership.collectionId !== 'string' || !thread.membership.collectionId))) ||
+          saved.collections.some((item: Collection) => !item || Object.keys(item).length !== 4 || typeof item.id !== 'string' ||
+            (item.kind !== 'project' && item.kind !== 'group') || typeof item.name !== 'string' || typeof item.description !== 'string')) {
+        throw new Error('Invalid Chat thread index.');
+      }
+      this.threads = saved.threads;
+      this.collections = saved.collections;
+      this.searchRevision = saved.searchRevision;
     } catch (error) {
       if (!(error instanceof Error) || !('code' in error) || error.code !== 'ENOENT') throw error;
       this.threads = [];
@@ -192,9 +201,9 @@ export class ThreadStore {
     if (name !== collection.name) {
       throw new HttpError(409, `Enter the current ${collection.kind} name to confirm deletion.`);
     }
-    const members = this.threads.filter(thread => thread.membership?.collectionId === id);
+    const members = this.threads.filter(thread => thread.membership.collectionId === id);
     members.forEach(checkThread);
-    this.commit(this.threads.filter(thread => thread.membership?.collectionId !== id),
+    this.commit(this.threads.filter(thread => thread.membership.collectionId !== id),
       this.collections.filter(item => item.id !== id));
     return members;
   }
@@ -210,7 +219,7 @@ export class ThreadStore {
 
   splitGroup(id: string, ids: unknown, name: unknown, description: unknown) {
     const source = this.collection(id);
-    const members = this.threads.filter(thread => thread.membership?.collectionId === id);
+    const members = this.threads.filter(thread => thread.membership.collectionId === id);
     if (source.kind !== 'group' || !Array.isArray(ids) || !ids.length || ids.length >= members.length ||
         new Set(ids).size !== ids.length || !ids.every(id => members.some(thread => thread.id === id))) {
       throw new HttpError(400, 'Select some chats from this group to split off.');
@@ -230,7 +239,7 @@ export class ThreadStore {
 
   file(id: string, group?: Filing) {
     const thread = this.get(id);
-    if (thread?.membership?.source !== 'pending') return;
+    if (thread?.membership.source !== 'pending') return;
     let collections = this.collections;
     let collectionId: string | null = null;
     if (group && 'id' in group) {
@@ -247,7 +256,7 @@ export class ThreadStore {
   }
 
   private replaceCollection(id: string, collectionId: string | null) {
-    this.commit(this.threads.map(thread => thread.membership?.collectionId === id ?
+    this.commit(this.threads.map(thread => thread.membership.collectionId === id ?
       { ...thread, membership: { collectionId, source: 'manual' } } : thread),
     this.collections.filter(item => item.id !== id));
   }
@@ -282,7 +291,7 @@ export class ThreadStore {
       const live = new Map(threads.map(item => [item.id, item]));
       for (const before of previous) {
         const after = live.get(before.id);
-        if (!after || (before.membership?.source !== 'pending' && chatScope(before) !== chatScope(after))) {
+        if (!after || (before.membership.source !== 'pending' && chatScope(before) !== chatScope(after))) {
           this.onFilingChange(before.id, after);
         }
       }

@@ -20,7 +20,7 @@
     catalog: CatalogModel[];
     providers: Provider[];
     assignments: Assignments;
-    assignmentRevision?: string;
+    assignmentRevision: string;
     searchProviders: SearchProviders;
     applied?: boolean;
   };
@@ -61,18 +61,6 @@
   // The service keeps trying to publish a selection it saved but could not publish. The same can be asked for here.
   const notApplied = $derived(settings?.applied === false);
 
-  function copyAssignment(assignment: Assignment | undefined): Assignment {
-    return {...assignment, models: [...(assignment?.models ?? [])], defaultModel: assignment?.defaultModel ?? null};
-  }
-
-  function copyAssignments(value: Partial<Assignments> | undefined): Assignments {
-    return {
-      chat: copyAssignment(value?.chat),
-      ambient: copyAssignment(value?.ambient),
-      memory: copyAssignment(value?.memory),
-    };
-  }
-
   function sameAssignments(left: Assignments, right: Assignments): boolean {
     return surfaces.every(surface => {
       const a = left[surface];
@@ -97,12 +85,18 @@
       const detail = typeof payload?.error === 'string' ? payload.error : '';
       throw Object.assign(new Error(detail), { status: response.status });
     }
-    return response.json();
+    const value: Settings = await response.json();
+    if (typeof value.assignmentRevision !== 'string' || !value.assignmentRevision.trim() ||
+        !surfaces.every(id => Array.isArray(value.assignments?.[id]?.models) &&
+          Object.hasOwn(value.assignments[id], 'defaultModel')) || !Array.isArray(value.searchProviders?.order)) {
+      throw new Error('Invalid model settings.');
+    }
+    return value;
   }
 
   function acceptSettings(value: Settings) {
     settings = value;
-    assignments = copyAssignments(value.assignments);
+    assignments = structuredClone(value.assignments);
     searchOrder = [...value.searchProviders.order];
   }
 

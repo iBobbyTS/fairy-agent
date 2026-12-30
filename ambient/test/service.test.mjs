@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { Readable } from 'node:stream';
-import { HttpError } from '../src/interop.mjs';
+import { createPeers, HttpError } from '../src/interop.mjs';
 import { createHttpHandler } from '../src/http.mjs';
 import { createAmbient, scheduleNote } from '../src/service.mjs';
 import { buildRunInstruction, createAmbientDriver } from '../src/driver.mjs';
@@ -13,7 +13,7 @@ import { createStore, dreamQueue } from '../src/store.mjs';
 
 const timeStart = Date.parse('2026-12-02T09:00Z');
 function fixture(driver, events = [], peers = { code() {}, chat() {} },
-  sources = [{id: 'outlook-main:mail', kind: 'mail', allowAutoReply: false}], logger = { warn() {} }, extra = {}) {
+  sources = [{id: 'outlook-main:mail', kind: 'mail', provider: 'outlook', readEnabled: true, allowAutoReply: false}], logger = { warn() {} }, extra = {}) {
   let current = timeStart;
   const store = createStore(':memory:');
   const calls = [];
@@ -125,7 +125,7 @@ test('Ambient searches the shared catalog and shows the card of a document it ed
     async chat(path, request) {
       if (path === '/internal/v1/personalization') return;
       calls.push([path, request]);
-      return request.action === 'search' ? { items: [{ title: 'project file.pdf', kind: 'file' }] } : receipts.shift();
+      return request.action === 'search' ? { search_type: 'exact_text', items: [{ title: 'project file.pdf', kind: 'file' }] } : receipts.shift();
     },
   });
   t.after(() => fixtureRun.close());
@@ -282,6 +282,31 @@ test('delegation has a stable receipt and only runs once', async t => {
   assert.equal(service.messages(owner.id)[0].text, 'Completed');
 });
 
+test('Code discovery and delegation require the dedicated token before queueing or sending', async t => {
+  const env = { FAIRY_CODE_URL: 'https://code.invalid', FAIRY_INTEROP_TOKEN: 'shared-token' };
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ devices: [] }));
+  for (const token of [undefined, '', '   ']) {
+    const { peers } = createPeers({ ...env, FAIRY_CODE_TOKEN: token });
+    let rejected = false;
+    const f = fixture({ async run(turn) {
+      assert.equal(turn.codeTargets, undefined);
+      await assert.rejects(turn.delegate({ module: 'code', device_id: 'pc', workspace_id: 'ws', instruction: 'Check' }), { status: 503 });
+      rejected = true;
+      return 'Unavailable';
+    } }, [], peers);
+    t.after(() => f.close());
+    const owner = f.service.createAssistant({ name: 'Work' });
+    f.service.enqueueUser(owner.id, { text: 'Check Code' });
+    await setImmediate();
+    assert.ok(rejected);
+    assert.deepEqual(f.store.all('outbox'), []);
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+  const { peers } = createPeers({ ...env, FAIRY_CODE_TOKEN: 'code-token' });
+  await peers.code('/internal/v1/code-targets');
+  assert.equal(fetch.mock.calls[0].arguments[1].headers.authorization, 'Bearer code-token');
+});
+
 test('Ambient sends a Chat notice and retries an unavailable Code device with the same request ID', async t => {
   const submissions = [];
   const receiptReads = [];
@@ -333,11 +358,13 @@ test('Ambient sends a Chat notice and retries an unavailable Code device with th
 
 test('Google messages trigger the matching Assistant with provider-bound actions', async t => {
   const providers = [
-    { id: 'google-mail:mail', provider: 'gmail', kind: 'mail', draftEnabled: false, allowAutoReply: false },
-    { id: 'google-chat:chat', provider: 'google-chat', kind: 'chat' },
+    { id: 'google-mail:mail', provider: 'gmail', readEnabled: true, kind: 'mail', draftEnabled: false, allowAutoReply: false },
+    { id: 'google-chat:chat', provider: 'google-chat', readEnabled: true, kind: 'chat' },
   ];
   const events = providers.map((source, index) => ({
-    id: 'event-' + index, cursor: index + 1, sourceId: source.id, resourceId: 'message-' + index,
+    id: 'event-' + index, cursor: index + 1, sourceId: source.id,
+    ...(source.kind === 'chat' ? { eventType: 'chat.message.created', resourceId: 'spaces/x/messages/1',
+      data: { conversationId: 'spaces/x', messageId: 'spaces/x/messages/1' } } : { resourceId: 'message-0' }),
     occurredAt: '2026-12-02T09:01Z',
   }));
   const seen = [];
@@ -345,12 +372,13 @@ test('Google messages trigger the matching Assistant with provider-bound actions
     async classify() { return { decision: 'must' }; },
     async run(turn) {
       const provider = turn.source.provider;
-      const action = provider === 'gmail' ? 'read_mail' : 'read_chat_message';
+      const action = provider === 'gmail' ? 'read_mails' : 'read_chat_messages';
       assert.throws(() => turn.sourceAction(action, {}, undefined), { status: 403 });
+      const route = provider === 'gmail' ? 'mail' : 'google-chat';
       if (provider === 'gmail') {
-        assert.throws(() => turn.sourceAction('draft_reply', {}, undefined, undefined, undefined, undefined, provider), { status: 403 });
+        assert.throws(() => turn.sourceAction('create_mail_draft', { mode: 'reply' }, null, null, null, null, route), { status: 403 });
       }
-      await turn.sourceAction(action, {}, undefined, undefined, undefined, undefined, provider);
+      await turn.sourceAction(action, {}, undefined, undefined, undefined, undefined, route);
       seen.push([provider, turn.run.event.resourceId]);
       return 'Handled';
     },
@@ -358,14 +386,14 @@ test('Google messages trigger the matching Assistant with provider-bound actions
   t.after(() => run.close());
   for (const source of providers) {
     const assistant = run.service.createAssistant({ name: source.provider });
-    await run.service.createRule(assistant.id, { type: 'connector', sourceId: source.id, mustWhen: 'Any new message', mustTask: 'Read it' });
+    await run.service.createRule(assistant.id, { type: 'connector', sourceId: source.id, ...(source.kind === 'chat' && { chatScope: { mode: 'all' } }), mustWhen: 'Any new message', mustTask: 'Read it' });
   }
   run.advance(120_000);
   await run.service.syncEvents();
   await setImmediate();
-  assert.deepEqual(seen.sort(), [['gmail', 'message-0'], ['google-chat', 'message-1']]);
-  assert.deepEqual(run.calls.filter(item => item.path.endsWith('/actions')).map(item => item.body.action).sort(),
-    ['read_chat_message', 'read_mail']);
+  assert.deepEqual(seen.sort(), [['gmail', 'message-0'], ['google-chat', 'spaces/x/messages/1']]);
+  assert.deepEqual(run.calls.filter(item => item.body?.requestId).map(item => item.body.action).sort(),
+    ['read_chat_messages', 'read_mails']);
 });
 
 test('shared mail tools use the trigger mailbox and respect the Ambient read permission', async t => {
@@ -379,6 +407,7 @@ test('shared mail tools use the trigger mailbox and respect the Ambient read per
         await assert.rejects(async () => turn.sourceAction(action, {}, null, undefined, outlook.id, undefined, 'mail'), { status: 403 });
         await turn.sourceAction(action, { thread_id: 'thread' }, null, undefined, undefined, undefined, 'mail');
       }
+      await turn.sourceAction('read_mails', { message_ids: ['one', 'two'] }, null, undefined, undefined, undefined, 'mail');
     },
   }, [{ cursor: 1, id: 'event', resourceId: 'message', sourceId: gmail.id, occurredAt: '2026-12-02T09:01Z' }], undefined, [gmail, outlook]);
   t.after(() => f.close());
@@ -388,8 +417,10 @@ test('shared mail tools use the trigger mailbox and respect the Ambient read per
   await f.service.syncEvents();
   await setImmediate();
   const calls = f.calls.filter(call => call.path === '/internal/v1/actions');
-  assert.deepEqual(calls.map(call => call.body.action), actions);
-  assert.ok(calls.every(call => call.body.sourceId === gmail.id && call.body.resourceId === 'message'));
+  assert.deepEqual(calls.map(call => call.body.action), [...actions, 'read_mails']);
+  assert.ok(calls.every(call => call.body.sourceId === gmail.id));
+  assert.deepEqual(calls.map(call => call.body.resourceId), [undefined, undefined, 'message', undefined, 'message', undefined]);
+  assert.deepEqual(calls.at(-1).body.input, { message_ids: ['one', 'two'] });
   assert.equal(f.service.runs(assistant.id, rule.id)[0].status, 'completed');
 });
 
@@ -445,7 +476,8 @@ test('Google Chat trigger filters by conversation before classification and forw
     ['spaces/dm1', 'DIRECT_MESSAGE'], ['spaces/dm2', 'DIRECT_MESSAGE'],
   ].map(([conversationId, spaceType], index) => ({ id: 'chat-' + index, cursor: index + 1, sourceId: chat.id,
     eventType: 'chat.message.created', occurredAt: '2026-12-02T09:01Z', resourceId: conversationId + '/messages/msg',
-    data: { conversationId, spaceType } }));
+    data: { messageId: conversationId + '/messages/msg', conversationId, spaceType } }));
+  events.push({ ...events[2], cursor: 5, id: 'missing-current-fields', data: { space: 'spaces/dm1', id: events[2].resourceId } });
   const classified = [];
   const f = fixture({
     async classify({ assistant, run }) { classified.push([assistant.name, run.event.id]); return { decision: 'must' }; },
@@ -464,7 +496,16 @@ test('Google Chat trigger filters by conversation before classification and forw
   const [selected, selection] = await add('selected', { mode: 'selected', conversationIds: ['spaces/dm1', 'spaces/dm1'] });
   assert.deepEqual(selection.chatScope.conversationIds, ['spaces/dm1']);
   await add('direct', { mode: 'direct' });
-  await add('legacy');
+  await add('all', { mode: 'all' });
+  await assert.rejects(add('missing scope'), { status: 400 });
+  const [invalid, persisted] = await add('invalid', { mode: 'all' });
+  delete persisted.chatScope;
+  f.store.put('rule', persisted, invalid.id);
+  const same = await f.service.editRule(selected.id, selection.id, { name: 'Updated' });
+  assert.deepEqual(same.chatScope, selection.chatScope);
+  await assert.rejects(f.service.editRule(selected.id, selection.id, { chatScope: null }), { status: 400 });
+  const mailbox = await f.service.createRule(selected.id, { type: 'connector', sourceId: mail.id });
+  await assert.rejects(f.service.editRule(selected.id, mailbox.id, { sourceId: chat.id }), { status: 400 });
   await assert.rejects(f.service.createRule(selected.id, { type: 'connector', sourceId: mail.id, chatScope: { mode: 'direct' } }), { status: 400 });
   await assert.rejects(f.service.editRule(selected.id, selection.id, { chatScope: { mode: 'selected', conversationIds: [] } }), { status: 400 });
   await f.service.conversations(chat.id, 'next');
@@ -476,7 +517,8 @@ test('Google Chat trigger filters by conversation before classification and forw
   }
   assert.deepEqual(classified.filter(([owner]) => owner === 'selected'), [['selected', 'chat-2']]);
   assert.deepEqual(classified.filter(([owner]) => owner === 'direct'), [['direct', 'chat-2'], ['direct', 'chat-3']]);
-  assert.equal(classified.filter(([owner]) => owner === 'legacy').length, 4);
+  assert.equal(classified.filter(([owner]) => owner === 'all').length, 4);
+  assert.ok(!classified.some(([owner]) => owner === 'invalid'));
   assert.ok(f.calls.some(({ body }) => body?.action === 'read_chat_messages' && body.resourceId === events[2].resourceId));
   assert.ok(f.calls.filter(({ body }) => body?.action === 'search_chat_messages').every(({ body }) => body.resourceId === undefined));
 });
@@ -1016,6 +1058,7 @@ test('the message tool is the reply route of a conversation turn and steering re
 test('the conversation prompt makes the message tool the only visible output', () => {
   const base = { assistant: { name: 'Work' }, instruction: 'Book a meeting', availableSources: [] };
   const conversation = buildRunInstruction({ ...base, run: { kind: 'message' } });
+  assert.doesNotMatch(conversation, /connector_list_chat_spaces|read_gmail_mail|read_outlook_mail|search_gmail_mail|search_outlook_mail/);
   assert.match(conversation, /intermediate text between tool calls and your final answer are not shown to the user/);
   assert.match(conversation, /Answer a question or status request that arrives while you are still working with message \(final=false\), then continue the task/);
   assert.match(conversation, /Send the result with message \(final=true\)/);
@@ -1503,6 +1546,7 @@ test('Dream outages do not hold runs open; retries survive a restart and require
     t.mock.timers.tick(2000);
     await setImmediate();
     assert.equal(f.store.all(dreamQueue).length, 0);
+    await restarted.removeAssistant(owner.id);
     assert.deepEqual(f.store.all('dream'), [legacy]);
     assert.deepEqual(calls, Array(3).fill({ scope: owner.id, eventId: calls[0].threadId, threadId: calls[0].threadId,
       at: timeStart, user: 'What date?', assistant: 'Published fallback.' }));
@@ -1683,7 +1727,31 @@ test('pausing and resuming preserves both kinds of persisted Chat destination', 
   }
 });
 
-test('startup reconciles legacy completed receipts without repeating the delivery', async t => {
+test('only new schedules default the target; invalid stored targets are never run or rewritten', async t => {
+  const f = fixture({});
+  t.after(() => f.close());
+  const { service, store } = f;
+  const { id } = service.createAssistant({ name: 'A' });
+  const input = { type: 'schedule', task: 'Plan',
+    schedule: { unit: 'day', interval: 1, startDate: '2026-12-02', time: '09:00', timeZone: 'UTC' } };
+  const saved = await service.createRule(id, input);
+  assert.deepEqual(saved.target, { module: 'ambient' });
+  assert.deepEqual((await service.editRule(id, saved.id, { name: 'B' })).target, saved.target);
+  for (const target of [null, { assistant_id: id }, { module: 'ambient', assistantId: id }]) {
+    await assert.rejects(service.editRule(id, saved.id, { target }), { status: 400 });
+  }
+  const { target, ...invalid } = store.get('rule', saved.id);
+  store.put('rule', invalid, id);
+  assert.throws(() => service.start(), { status: 409 });
+  assert.throws(() => service.rules(id), { status: 409 });
+  assert.throws(() => service.schedule(saved.id), { status: 409 });
+  assert.throws(() => service.manualRun(id, saved.id), { status: 409 });
+  assert.throws(() => service.editRule(id, saved.id, { enabled: false }), { status: 409 });
+  assert.deepEqual(store.get('rule', saved.id), invalid);
+  assert.deepEqual(store.all('run'), []);
+});
+
+test('startup never synthesizes a run outcome from a separate terminal receipt', async t => {
   const f = fixture({});
   t.after(() => f.close());
   const {service, store} = f;
@@ -1694,9 +1762,10 @@ test('startup reconciles legacy completed receipts without repeating the deliver
   const entry = store.get('outbox', run.requestId);
   store.put('outbox', {...entry, status: 'completed', receipt: {state: 'completed'}}, run.id);
   service.start();
-  assert.equal(service.runs(id, rule.id)[0].status, 'completed');
+  assert.deepEqual(store.get('run', run.id), run);
   assert.equal(store.all('outbox').length, 1);
-  assert.notEqual(service.manualRun(id, rule.id).id, run.id);
+  assert.equal(store.get('outbox', run.requestId).status, 'completed');
+  assert.throws(() => service.manualRun(id, rule.id), { status: 409 });
 });
 
 test('a scheduled task can run in Chat, and its run follows the receipt of each occurrence', async t => {
@@ -1897,8 +1966,11 @@ test('a mail event is answered or forwarded only for the message it reported, se
   const f = fixture({async classify() { return {decision: 'must'}; }, async run(turn) {
     // A refused target throws before any request is made.
     const act = async (action, fields, message) => turn.sourceAction(action, fields, null, message, undefined, action + fields.mode, 'mail');
+    for (const action of ['read_mail', 'reply_mail', 'draft_reply', 'read_chat_message']) {
+      await assert.rejects(act(action, {}, 'trigger'), { status: 403 });
+    }
     for (const [action, mode] of [['send_mail', 'reply'], ['send_mail', 'reply_all'], ['send_mail', 'forward'],
-      ['create_mail_draft', 'reply'], ['create_mail_draft', 'reply_all'], ['create_mail_draft', 'forward'], ['draft_reply', undefined]]) {
+      ['create_mail_draft', 'reply'], ['create_mail_draft', 'reply_all'], ['create_mail_draft', 'forward']]) {
       await assert.rejects(act(action, {mode, to: ['team@example.test'], text: 'Note'}, 'another-message'), {status: 403});
     }
     refused = true;
@@ -2013,6 +2085,30 @@ test('search_ambient_message reaches the Assistant messages for the model and fo
   assert.deepEqual(await call('POST', '/internal/v1/messages/search', { query: '' }), [400, { error: 'Enter a message search of up to 180 characters.' }]);
 });
 
+test('connector_sources exposes the actual provider; single IDs stay outside action input', async t => {
+  testModel(t);
+  const source = { id: 'work:mail', kind: 'mail', provider: 'outlook', readEnabled: true, draftEnabled: true };
+  const calls = [];
+  const harness = artifactDriver(async () => {
+    const call = (name, args) => harness.registered.find(tool => tool.name === name).execute(args, { agent: harness.agent });
+    const [item] = JSON.parse(await call('connector_sources', {}));
+    assert.equal(item.provider, 'outlook');
+    assert.equal(item.read, true);
+    assert.equal(item.draft, true);
+    await call('connector_read_mail', { source_id: source.id, message_id: 'message' });
+    await call('connector_update_email_draft', { source_id: source.id, draft_id: 'draft', text: 'Updated' });
+  });
+  t.after(() => harness.driver.close());
+  await harness.driver.run({ assistant: { id: 'work', name: 'Work' }, run: { id: 'turn', kind: 'message' },
+    instruction: 'Read and update', availableSources: [source], signal: new AbortController().signal,
+    sourceAction(action, input, signal, resourceId, sourceId) {
+      calls.push([action, JSON.parse(JSON.stringify(input)), resourceId, sourceId]);
+      return { result: {} };
+    },
+  });
+  assert.deepEqual(calls, [['read_mails', {}, 'message', source.id], ['update_mail_draft', { text: 'Updated' }, 'draft', source.id]]);
+});
+
 test('search_ambient_message, list_code_computers and artifact_edit pass their arguments to the run', async t => {
   testModel(t);
   const calls = [];
@@ -2068,7 +2164,7 @@ test('search tools expose search_type and forward scopes, incomplete results and
   const branchId = '22222222-2222-4222-8222-222222222222';
   const hit = { id: 'H-a1b2c3d4', chat_id: chatId, branch_id: branchId, message_id: 7, title: 'Release',
     project_id: null, role: 'user', date: '2026-12-01', excerpt: 'release' };
-  const artifactResult = { items: [], nextOffset: null, incomplete: true };
+  const artifactResult = { search_type: 'exact_text', items: [], nextOffset: null, incomplete: true };
   let scriptError;
   let done = false;
   const harness = artifactDriver(async () => {
@@ -2096,7 +2192,7 @@ test('search tools expose search_type and forward scopes, incomplete results and
       assert.match(artifacts.description, /incomplete/i);
       const exec = { agent, signal: new AbortController().signal };
       assert.deepEqual(JSON.parse(await chats.execute({ query: 'release', regex: true, case_sensitive: true,
-        project_id: 'project-1', chat_id: chatId, after: '2026-11-01', before: '2026-12-01', limit: 5 }, exec)), { hits: [] });
+        project_id: 'project-1', chat_id: chatId, after: '2026-11-01', before: '2026-12-01', limit: 5 }, exec)), { hits: [], search_type: 'exact_text' });
       assert.deepEqual(JSON.parse(await chats.execute({ query: 'launch', search_type: 'semantic',
         project_id: 'project-1', chat_id: chatId, after: '2026-11-01', before: '2026-12-01', limit: 3 }, exec)),
         { hits: [hit], incomplete: true, search_type: 'semantic' });
@@ -2132,7 +2228,7 @@ test('search tools expose search_type and forward scopes, incomplete results and
         throw new HttpError(400, 'Use regex and case_sensitive only with exact_text.');
       }
       if (body.query === 'unavailable') throw new HttpError(503, 'Semantic search is not enabled. Use exact_text.');
-      return body.search_type === 'semantic' ? { hits: [hit], incomplete: true, search_type: 'semantic' } : { hits: [] };
+      return body.search_type === 'semantic' ? { hits: [hit], incomplete: true, search_type: 'semantic' } : { hits: [], search_type: 'exact_text' };
     }
     if (path === '/internal/v1/artifacts') {
       if (body.query === 'unavailable') {
@@ -2173,7 +2269,7 @@ test('search tools expose search_type and forward scopes, incomplete results and
   assert.deepEqual(calls[9][1], { query: 'unavailable', search_type: 'semantic', action: 'search' });
 });
 
-test('semantic search rejects legacy or mismatched search_type results while exact_text accepts legacy results', async t => {
+test('both searches require matching search_type even when the request uses the default', async t => {
   let failure;
   let done = false;
   const paths = [];
@@ -2181,17 +2277,19 @@ test('semantic search rejects legacy or mismatched search_type results while exa
     try {
       const rejected = (call, pattern) => assert.rejects(call,
         error => error.status === 502 && pattern.test(error.message));
+      await assert.rejects(turn.searchChats({ exact: true }), { status: 400 });
+      await assert.rejects(turn.artifactAction('search', { search_type: true }), { status: 400 });
       await rejected(() => turn.searchChats({ query: 'legacy', search_type: 'semantic' }, turn.signal), /does not support semantic search/);
       await rejected(() => turn.searchChats({ query: 'mismatch', search_type: 'semantic' }, turn.signal), /does not support semantic search/);
-      assert.deepEqual(await turn.searchChats({ query: 'legacy' }, turn.signal), { hits: [] });
-      assert.deepEqual(await turn.searchChats({ query: 'legacy', search_type: 'exact_text' }, turn.signal), { hits: [] });
+      await rejected(() => turn.searchChats({ query: 'legacy' }, turn.signal), /different search type/);
+      await rejected(() => turn.searchChats({ query: 'legacy', search_type: 'exact_text' }, turn.signal), /different search type/);
       assert.deepEqual(await turn.searchChats({ query: 'confirmed', search_type: 'semantic' }, turn.signal),
         { hits: [], incomplete: true, search_type: 'semantic' });
       await rejected(() => turn.searchChats({ query: 'other', search_type: 'exact_text' }, turn.signal), /different search type/);
       await rejected(() => turn.artifactAction('search', { query: 'legacy', search_type: 'semantic' }, turn.signal), /does not support semantic search/);
       await rejected(() => turn.artifactAction('search', { query: 'mismatch', search_type: 'semantic' }, turn.signal), /does not support semantic search/);
-      assert.deepEqual(await turn.artifactAction('search', { query: 'legacy' }, turn.signal), { items: [] });
-      assert.deepEqual(await turn.artifactAction('search', { query: 'legacy', search_type: 'exact_text' }, turn.signal), { items: [] });
+      await rejected(() => turn.artifactAction('search', { query: 'legacy' }, turn.signal), /different search type/);
+      await rejected(() => turn.artifactAction('search', { query: 'legacy', search_type: 'exact_text' }, turn.signal), /different search type/);
       assert.deepEqual(await turn.artifactAction('search', { query: 'confirmed', search_type: 'semantic' }, turn.signal),
         { items: [], incomplete: true, search_type: 'semantic' });
       await rejected(() => turn.artifactAction('search', { query: 'other', search_type: 'exact_text' }, turn.signal), /different search type/);

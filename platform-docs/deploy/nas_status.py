@@ -169,7 +169,7 @@ def inspect_stack(phase, feature_report=None):
         elif status == "not configured":
             result["warnings"].append(provider + ": OAuth disabled")
     for service in ("chat", "ambient"):
-        if not envs[service].get("FAIRY_CODE_TOKEN"):
+        if not all((envs[service].get(key) or "").strip() for key in ("FAIRY_CODE_URL", "FAIRY_CODE_TOKEN")):
             result["warnings"].append(service + ": Code delegation not configured")
     if envs["chat"].get("CHAT_EXEC_ENABLED") != "1" or envs["ambient"].get("AMBIENT_EXEC_ENABLED") != "1":
         errors.append("VMM disabled on integrated production stack")

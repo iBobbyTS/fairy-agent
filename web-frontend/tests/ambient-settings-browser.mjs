@@ -25,7 +25,8 @@ export async function checkAmbientSettings(browser, origin) {
       return route.fulfill({json: {assistant: assistants[0]}});
     });
     await page.route('**/api/ambient/sources', route => route.fulfill({json: {sources: [
-      {id: 'inbox:mail', accountId: 'inbox', kind: 'mail', label: 'Inbox'},
+      {id: 'inbox:mail', accountId: 'inbox', kind: 'mail', label: 'Inbox', provider: 'outlook', readEnabled: true},
+      {id: 'team:chat', accountId: 'team', kind: 'chat', label: 'Team', provider: 'google-chat', readEnabled: true},
     ]}}));
     await page.route('**/api/ambient/assistants/a1/rules', route => {
       if (route.request().method() === 'GET') return route.fulfill({json: {rules}});
@@ -83,7 +84,18 @@ export async function checkAmbientSettings(browser, origin) {
       await page.goto(origin + '/#ambient/a1/settings/triggers');
       await page.getByRole('button', {name: zh ? '添加触发器' : 'Add trigger'}).click();
       await form.getByRole('combobox', {name: zh ? '触发类型' : 'Trigger type'}).selectOption('connector');
-      await form.getByRole('combobox', {name: zh ? '信息来源' : 'Information source'}).selectOption('inbox:mail');
+      const source = form.getByRole('combobox', {name: zh ? '信息来源' : 'Information source'});
+      await source.selectOption('team:chat');
+      const scope = form.getByRole('combobox', {name: zh ? '会话范围' : 'Conversation scope'});
+      assert.equal(await scope.inputValue(), '');
+      assert.ok(await save.isDisabled());
+      await scope.selectOption('all');
+      assert.ok(await save.isEnabled());
+      await source.selectOption('inbox:mail');
+      await source.selectOption('team:chat');
+      assert.equal(await scope.inputValue(), '');
+      assert.ok(await save.isDisabled());
+      await source.selectOption('inbox:mail');
       const ask = form.locator('details').filter({hasText: zh ? '判断是否询问' : 'Decide whether to ask'});
       await ask.locator('summary').click();
       await ask.getByText(zh ? /不会自动提问/ : /does not automatically send a question/).waitFor();

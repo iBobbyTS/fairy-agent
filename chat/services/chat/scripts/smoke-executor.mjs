@@ -117,7 +117,7 @@ assert.equal(reusedFile.text.trim(), expected);
 assert.equal((await output(await json(path), 'executor-reuse.txt')).file.id, reusedFile.file.id);
 const reply = reused.rows.findLast(row => row.role === 'assistant');
 assert.ok(reply);
-const fork = await json(path + '/fork', { mode: 'fork', messageId: reply.id }, 201);
+const fork = await json(path + '/fork', { operationId: randomBytes(16).toString('hex'), mode: 'fork', messageId: reply.id }, 201);
 const forkPath = '/threads/' + fork.thread.id + '/branches/' + fork.branchId;
 assert.equal((await output(await json(forkPath), 'executor-reuse.txt')).file.id, reusedFile.file.id);
 if (turnWorkspace) {

@@ -7,7 +7,6 @@ import unittest
 from unittest.mock import patch
 
 import credentials
-import install_credentials
 from install_credentials import install
 
 
@@ -84,7 +83,17 @@ class CredentialTests(unittest.TestCase):
             path = credentials.render_local(state, "memory", [], [compose])
         self.assertEqual(credentials.read_env(path), {"DREAM_CHAT_TOKEN": "chat", "DREAM_CODE_TOKEN": "code"})
 
-    def test_sync_preserves_private_settings_and_backup(self):
+    @patch("os.geteuid", return_value=0)
+    def test_sync_preserves_private_settings_and_backup(self, uid):
+        # Exercise writes only in the private fixture, also on non-root CI runners.
+        real_lstat = Path.lstat
+        def root_owned(path):
+            info = list(real_lstat(path))
+            info[4] = 0
+            return os.stat_result(info)
+        owner = patch.object(Path, "lstat", root_owned)
+        owner.start()
+        self.addCleanup(owner.stop)
         original = "# retained\nCONNECTOR_ENCRYPTION_KEY=stable\nexport GOOGLE_CLIENT_SECRET=old"
         self.env.write_text(original)
         update = credentials.project_values(self.source, "connector", "production")
@@ -98,22 +107,21 @@ class CredentialTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             install(self.root, update, True)
 
-    def test_chat_sync_drops_root_only_for_the_original_ssh_owner(self):
-        with patch.dict(os.environ, SUDO_UID="1026", SUDO_GID="100"), \
-                patch("os.geteuid", return_value=0), patch("os.setgroups") as groups, \
-                patch("os.setgid") as gid, patch("os.setuid") as uid, \
-                patch.object(Path, "lstat") as info:
-            info.return_value.st_uid = 0
-            install_credentials.use_chat_owner(Path("/volume1/docker/agent-chat"))
-            info.return_value.st_uid = 1027
-            install_credentials.use_chat_owner(Path("/volume1/docker/agent-chat"))
-            info.return_value.st_uid = 1026
-            install_credentials.use_chat_owner(Path("/volume1/docker/fairy-connector"))
-            uid.assert_not_called()
-            install_credentials.use_chat_owner(Path("/volume1/docker/agent-chat"))
-            groups.assert_called_once_with([])
-            gid.assert_called_once_with(100)
-            uid.assert_called_once_with(1026)
+    def test_sync_refuses_operator_owned_project_or_env_even_with_sudo(self):
+        original = self.env.read_bytes()
+        real_lstat = Path.lstat
+        for operator_owned in (self.root, self.env):
+            def ownership(path):
+                info = list(real_lstat(path))
+                info[4] = 1026 if path == operator_owned else 0
+                return os.stat_result(info)
+            with patch.dict(os.environ, SUDO_UID="1026"), patch("os.geteuid", return_value=0), patch.object(
+                    Path, "lstat", ownership), self.assertRaisesRegex(ValueError, "root-owned"):
+                install(self.root, {"KEY": "value"}, True)
+        with patch("os.geteuid", return_value=1026), self.assertRaisesRegex(ValueError, "Root"):
+            install(self.root, {"KEY": "value"}, False)
+        self.assertEqual(self.env.read_bytes(), original)
+        self.assertFalse((self.root / ".env.before-credentials").exists())
 
     def test_incomplete_or_unsafe_input(self):
         for bad in ("", "bad\nINJECT=x", "$(cmd)"):

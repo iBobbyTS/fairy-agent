@@ -1,18 +1,6 @@
 import { ConnectorError, ProviderError } from './graph.mjs';
 
 export function createDraftLedger(db) {
-  db.exec(`CREATE TABLE IF NOT EXISTS draft_sends (
-    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-    draft_id TEXT NOT NULL,
-    request_id TEXT NOT NULL,
-    version TEXT,
-    state TEXT NOT NULL,
-    marker TEXT,
-    message_id TEXT,
-    thread_id TEXT,
-    PRIMARY KEY (account_id, draft_id),
-    UNIQUE (account_id, request_id)
-  )`);
   const find = db.prepare('SELECT * FROM draft_sends WHERE account_id = ? AND draft_id = ?');
   const findRequest = db.prepare('SELECT * FROM draft_sends WHERE account_id = ? AND request_id = ?');
   const claim = db.prepare(`INSERT INTO draft_sends (account_id, draft_id, request_id, version, state, marker, thread_id)

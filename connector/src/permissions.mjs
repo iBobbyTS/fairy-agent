@@ -7,7 +7,8 @@ const columns = {
   'google-chat': { chatRead: 'allow_mail_read' },
 };
 
-export function consumer(value = 'ambient') {
+export function consumer(value, changingPermissions) {
+  if (value === undefined && !changingPermissions) return 'ambient';
   if (value !== 'chat' && value !== 'ambient') throw new ConnectorError(400, 'Invalid connector consumer');
   return value;
 }
@@ -19,7 +20,10 @@ export function permissionsFor(row, client) {
 }
 
 export function permissionsPatch(row, input) {
-  const client = consumer(input.consumer);
+  const settings = ['label', 'pollIntervalMinutes', 'consumer', 'permissions'];
+  if (row.provider === 'outlook') settings.push('calendarPollIntervalMinutes');
+  if (Object.keys(input).some(key => !settings.includes(key))) throw new ConnectorError(400, 'Invalid connector account settings');
+  const client = consumer(input.consumer, input.permissions !== undefined);
   const patch = input.permissions === undefined ? {} : input.permissions;
   if (!patch || typeof patch !== 'object' || Array.isArray(patch) ||
       Object.entries(patch).some(([key, flag]) => !Object.hasOwn(columns[row.provider], key) || typeof flag !== 'boolean')) {

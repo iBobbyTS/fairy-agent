@@ -174,12 +174,12 @@ export async function directServer({id, route, origin, portal, publicKey, bridge
   const device = DEVICE_BY_ID.get(id);
   const host = new URL(origin).host;
   if (!device || !bridgeKey) throw Error('Invalid direct server configuration');
-  if (route !== undefined && route !== 'lan' && route !== 'vpn') throw Error('Invalid private route');
+  if (route !== 'lan' && route !== 'vpn') throw Error('Invalid private route');
   const env = {[device.binding]:loopbackBridge(port,host), [device.key]:bridgeKey};
   const api = '/api/devices/'+id;
   const {handle,current} = await privateControls({origin,portal,publicKey,tls,lifetime,
     name:(tls ? '__Host-' : '') + 'fairy-direct-'+id, paths:[device.ui,api,'/direct/session'],
-    target:'code:'+id+(route ? ':'+route : ''),
+    target:'code:'+id+':'+route,
   });
   async function control(request,url,req) {
     const path = url.pathname;

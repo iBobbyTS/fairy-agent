@@ -2,17 +2,19 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { createDocumentServer } from '../runtime/documents.mjs';
 import { createDocuments } from '../dist/host/documents.mjs';
 
 test('document index passes a 64 MiB PDF in bounded pieces and reuses the staged bytes', async () => {
-  const directory = await mkdtemp('/tmp/chat-documents-');
+  const directory = await mkdtemp(join(tmpdir(), 'chat-document-stream-'));
   const socket = join(directory, 'service.sock');
   const parser = join(directory, 'parser.mjs');
   const bytes = 64 * 1024 * 1024;
-  const file = { id: '345de8d4-93d9-45e7-b634-1ce4f4643a83', name: 'doc.pdf', bytes };
+  const id = '345de8d4-93d9-45e7-b634-1ce4f4643a83';
+  const file = { id, revisionId: id, resourceId: 'resource', name: 'doc.pdf', bytes, mediaType: 'application/pdf' };
   let server;
   async function start() {
     server = createDocumentServer({ python: process.execPath, parser, tempRoot: directory });
@@ -44,9 +46,8 @@ test('document index passes a 64 MiB PDF in bounded pieces and reuses the staged
         for (let sent = first.length; sent < bytes; sent += padding.length) yield padding;
       })());
     }
-    const documents = createDocuments(socket, {}, async () => undefined);
-    const read = () => assert.fail('A large PDF must use its stream.');
-    const indexAt = cursor => documents.index(file, read, AbortSignal.timeout(15_000), { cursor }, stream);
+    const documents = createDocuments(socket, {});
+    const indexAt = cursor => documents.index(file, stream, AbortSignal.timeout(15_000), { cursor });
     await start();
     assert.deepEqual((await indexAt(0)).items, [{ location: 'Page 1', text: 'test index content' }]);
     assert.deepEqual((await indexAt(279)).items, [{ location: 'Page 280', text: 'test index content' }]);

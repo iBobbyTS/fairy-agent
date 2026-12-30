@@ -13,11 +13,12 @@ export type AmbientAttachmentPayload =
 
 // A file is named by the version that was uploaded. The name the file keeps through versions is only for opening it
 // in the library; the message must carry the revision that was just uploaded, not whichever one is current when it is read.
-export function uploadedArtifact(file: Pick<UploadedFile, 'id' | 'revisionId'>): {kind: 'file'; id: string} {
-  return {kind: 'file', id: file.revisionId ?? file.id};
+export function uploadedArtifact(file: Pick<UploadedFile, 'revisionId'>): {kind: 'file'; id: string} {
+  if (typeof file.revisionId !== 'string' || !file.revisionId.trim()) throw Error('Missing file revision');
+  return {kind: 'file', id: file.revisionId};
 }
 
-export function uploadedTarget(file: Pick<UploadedFile, 'id' | 'revisionId' | 'name' | 'mediaType'>): AssistantArtifact {
+export function uploadedTarget(file: Pick<UploadedFile, 'revisionId' | 'name' | 'mediaType'>): AssistantArtifact {
   return {kind: 'file', id: uploadedArtifact(file).id, ...(file.name ? {title: file.name} : {}),
     ...(file.mediaType ? {mediaType: file.mediaType} : {})};
 }

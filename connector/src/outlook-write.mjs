@@ -16,7 +16,7 @@ function payload(fields) {
 }
 
 function draftResult(value) {
-  return { status: 'drafted', id: value.id, draftId: value.id, threadId: value.conversationId, webLink: value.webLink,
+  return { status: 'drafted', draftId: value.id, threadId: value.conversationId, webLink: value.webLink,
     ...(typeof value.subject === 'string' && { subject: value.subject }) };
 }
 

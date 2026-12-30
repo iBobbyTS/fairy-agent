@@ -1,3 +1,4 @@
+import { initializeSchema } from './sqlite-schema.mjs';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { fileIdPattern, type ChatFile } from './files.mjs';
@@ -14,27 +15,20 @@ export interface ResourceRevision {
   name: string;
   bytes: number;
   mediaType: string;
-  createdBy?: RevisionActor;
-  createdAt?: number;
+  createdBy: RevisionActor;
+  createdAt: number;
 }
 
-// The actor of a file revision, for a ledger that predates the column. Existing versions were all made by the
-// user (uploads and project sources) or by a Chat turn (sandbox and container deliverables); which one is read
-// from the message that carries the file when it is known, and is otherwise left unstated.
-const actorColumn = `ALTER TABLE resource_revisions ADD COLUMN created_by TEXT`;
-const atColumn = `ALTER TABLE resource_revisions ADD COLUMN created_at INTEGER`;
+type RevisionRow = Omit<ResourceRevision, 'producer'> & { producer: Producer | null };
 
 export function createResourceCatalog(path: string) {
   const db = new DatabaseSync(path, { enableForeignKeyConstraints: true, timeout: 5000 });
   try {
-    db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = FULL;
-      BEGIN;
-      CREATE TABLE IF NOT EXISTS resources (
+    initializeSchema(db, `
+      CREATE TABLE resources (
         resource_id TEXT NOT NULL PRIMARY KEY
       ) STRICT;
-      CREATE TABLE IF NOT EXISTS resource_revisions (
+      CREATE TABLE resource_revisions (
         ordinal INTEGER PRIMARY KEY,
         revision_id TEXT NOT NULL UNIQUE,
         resource_id TEXT NOT NULL REFERENCES resources(resource_id),
@@ -42,29 +36,27 @@ export function createResourceCatalog(path: string) {
         name TEXT NOT NULL,
         bytes INTEGER NOT NULL CHECK (bytes >= 0),
         media_type TEXT NOT NULL,
+        created_by TEXT NOT NULL CHECK (created_by IN ('user', 'chat', 'ambient')),
+        created_at INTEGER NOT NULL,
+        producer TEXT CHECK (producer IN ('run_python', 'run_container', 'imagegen')),
         UNIQUE(resource_id, revision_id),
         FOREIGN KEY(resource_id, parent_revision_id) REFERENCES resource_revisions(resource_id, revision_id),
         CHECK (parent_revision_id IS NULL OR parent_revision_id <> revision_id)
       ) STRICT;
-      CREATE UNIQUE INDEX IF NOT EXISTS resource_initial_revision
+      CREATE UNIQUE INDEX resource_initial_revision
         ON resource_revisions(resource_id) WHERE parent_revision_id IS NULL;
-      CREATE INDEX IF NOT EXISTS resource_revision_order ON resource_revisions(resource_id, ordinal);
-      CREATE TABLE IF NOT EXISTS resource_management (
+      CREATE INDEX resource_revision_order ON resource_revisions(resource_id, ordinal);
+      CREATE TABLE resource_management (
         resource_id TEXT PRIMARY KEY REFERENCES resources(resource_id),
         display_name TEXT,
         removed INTEGER NOT NULL DEFAULT 0
       ) STRICT;
-      CREATE TABLE IF NOT EXISTS resource_origin (
+      CREATE TABLE resource_origin (
         revision_id TEXT PRIMARY KEY REFERENCES resource_revisions(revision_id),
         project_id TEXT
       ) STRICT;
-      COMMIT;
     `);
-    // A ledger made before versions recorded their maker gains the columns in place; its rows stay valid.
-    const columns = db.prepare("SELECT name FROM pragma_table_info('resource_revisions')").all() as { name: string }[];
-    if (!columns.some(column => column.name === 'created_by')) db.exec(actorColumn);
-    if (!columns.some(column => column.name === 'created_at')) db.exec(atColumn);
-    if (!columns.some(column => column.name === 'producer')) db.exec('ALTER TABLE resource_revisions ADD COLUMN producer TEXT');
+    db.exec('PRAGMA synchronous = FULL');
   } catch (error) {
     db.close();
     throw error;
@@ -84,26 +76,17 @@ export function createResourceCatalog(path: string) {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
-  // A version that records no maker or no time reads back without them, as one never states them. The value
-  // is read from the ledger each time, so a version reads the same before a reopen as after it.
-  // A version that records no maker or no time reads back without them, as one never states them. Every read
-  // goes through here, so a version reads the same from lookup and from a history list, before a reopen as after.
-  function normalize(row: Omit<ResourceRevision, 'createdBy' | 'createdAt'> &
-    { createdBy?: string | null; createdAt?: number | null }): ResourceRevision {
-    const { createdBy, createdAt, producer, ...rest } = row;
-    return { ...rest, ...(producer && { producer }),
-      ...(createdBy && { createdBy: createdBy as RevisionActor }),
-      ...(createdAt !== null && createdAt !== undefined && { createdAt }) };
+  function normalize({ producer, ...row }: RevisionRow): ResourceRevision {
+    return producer ? { ...row, producer } : row;
   }
   function readRevision(revisionId: string): ResourceRevision | undefined {
-    const row = findRevision.get(revisionId) as unknown as (Omit<ResourceRevision, 'createdBy' | 'createdAt'> &
-      { createdBy?: string | null; createdAt?: number | null }) | undefined;
+    const row = findRevision.get(revisionId) as RevisionRow | undefined;
     return row && normalize(row);
   }
 
-  function register(file: ChatFile, { replaces, createdBy, producer, createdAt = Date.now() }: {
-    replaces?: string; producer?: Producer; createdBy?: RevisionActor; createdAt?: number;
-  } = {}): ResourceRevision {
+  function register(file: Omit<ChatFile, 'resourceId' | 'revisionId'>, { replaces, createdBy, producer, createdAt = Date.now() }: {
+    replaces?: string; producer?: Producer; createdBy: RevisionActor; createdAt?: number;
+  }): ResourceRevision {
     const { id: revisionId, name, bytes, mediaType } = file;
     if (!fileIdPattern.test(revisionId) || !Number.isSafeInteger(bytes) || bytes < 0) {
       throw new Error('Invalid file metadata for a resource revision.');
@@ -126,10 +109,10 @@ export function createResourceCatalog(path: string) {
       const resourceId = parent?.resourceId ?? randomUUID();
       const parentRevisionId = parent?.revisionId ?? null;
       if (!parent) insertResource.run(resourceId);
-      insertRevision.run(revisionId, resourceId, parentRevisionId, name, bytes, mediaType, createdBy ?? null, createdAt, producer ?? null);
+      insertRevision.run(revisionId, resourceId, parentRevisionId, name, bytes, mediaType, createdBy, createdAt, producer ?? null);
       db.exec('COMMIT');
       return { resourceId, revisionId, parentRevisionId, name, bytes, mediaType,
-        ...(createdBy && { createdBy }), ...(producer && { producer }), createdAt };
+        createdBy, ...(producer && { producer }), createdAt };
     } catch (error) {
       if (db.isTransaction) db.exec('ROLLBACK');
       throw error;
@@ -139,6 +122,10 @@ export function createResourceCatalog(path: string) {
   return {
     register,
     lookup: readRevision,
+    available(revisionId: string) {
+      const revision = readRevision(revisionId);
+      return revision && !managed.get(revision.resourceId)?.removed ? revision : undefined;
+    },
     origin(revisionId: string) {
       return origin.get(revisionId) as { projectId: string | null } | undefined;
     },
@@ -161,13 +148,10 @@ export function createResourceCatalog(path: string) {
         ON CONFLICT(resource_id) DO UPDATE SET removed=1`).run(resourceId);
     },
     revisions(resourceId: string): ResourceRevision[] {
-      const rows = listRevisions.all(resourceId) as unknown as (Omit<ResourceRevision, 'createdBy' | 'createdAt'> &
-        { createdBy?: string | null; createdAt?: number | null })[];
-      return rows.map(normalize);
+      return (listRevisions.all(resourceId) as unknown as RevisionRow[]).map(normalize);
     },
     allRevisions(): ResourceRevision[] {
-      return (recentRevisions.all() as unknown as (Omit<ResourceRevision, 'createdBy' | 'createdAt'> &
-        { createdBy?: string | null; createdAt?: number | null })[]).map(normalize);
+      return (recentRevisions.all() as unknown as RevisionRow[]).map(normalize);
     },
     close() { db.close(); },
   };

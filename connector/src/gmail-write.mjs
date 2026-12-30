@@ -50,7 +50,7 @@ function attachmentsOf(parsed) {
 }
 
 function draftResult(value, email, subject) {
-  return { status: 'drafted', id: value.id, draftId: value.id, threadId: value.message?.threadId,
+  return { status: 'drafted', draftId: value.id, threadId: value.message?.threadId,
     ...(typeof subject === 'string' && { subject }),
     webLink: 'https://mail.google.com/mail/?authuser=' + encodeURIComponent(email) + '#drafts' };
 }

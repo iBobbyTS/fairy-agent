@@ -66,11 +66,11 @@ interface ChatRoutes {
   execution?: {
     // A library file as a native workspace reads it. The stream is opened only once the reader asks for it.
     input(id: string): { file: ChatFile; open: () => Promise<AsyncIterable<Buffer>> } | undefined;
-    deliver(name: string, data: AsyncIterable<Buffer>, source: RequestBody, signal: AbortSignal, output: Output): Promise<ChatFile>;
+    deliver(name: string, data: AsyncIterable<Buffer>, producer: 'imagegen' | 'run_container', signal: AbortSignal, output: Output): Promise<ChatFile>;
   };
   // The Python sandbox, for a product that reaches it through Chat instead of its socket. It is unset without one.
   python?: {
-    run(code: unknown, inputs: { id: string; name: string }[], outputs: (Output | string)[], source: RequestBody,
+    run(code: unknown, inputs: { id: string; name: string }[], outputs: Output[],
       signal: AbortSignal): Promise<{ text: string; fileIds: string[] }>;
   };
   memoryAdmin: ReturnType<typeof import('./dream-client.mjs').memoryAdmin>;
@@ -300,27 +300,18 @@ export function startHttp(ctx: FairyRuntime, chat: ChatRoutes) {
           throw new HttpError(403, 'Fairy service authorization is required.');
         }
         if (method !== 'POST') throw new HttpError(405, 'Use POST to deliver a file.');
-        // The body is the file itself; its name and origin travel in headers, as an upload names its file in a query.
+        // The trusted producer identifies the tool separately from the file declaration.
         const name = req.headers['x-fairy-file-name'];
-        const sourceHeader = req.headers['x-fairy-file-source'];
-        let source: RequestBody = {};
-        if (typeof sourceHeader === 'string' && sourceHeader.length <= 2000) {
-          try {
-            const parsed = JSON.parse(sourceHeader);
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) source = parsed;
-          } catch {
-            throw new HttpError(400, 'Use a JSON object for the file origin.');
-          }
-        }
-        if (typeof name !== 'string') throw new HttpError(400, 'Name the file to deliver.');
+        const producer = req.headers['x-fairy-file-producer'];
         const encoded = req.headers['x-fairy-output'];
-        let declaration = { name };
-        if (encoded !== undefined) {
-          try { declaration = JSON.parse(decodeURIComponent(String(encoded))); }
-          catch { throw new HttpError(400, 'Invalid output declaration.'); }
-          if (declaration?.name !== name) throw new HttpError(400, 'Output name mismatch.');
-        }
-        const saved = await chat.execution.deliver(name, req, source, AbortSignal.timeout(10 * 60_000), outputDeclarations([declaration])[0]);
+        if (producer !== 'run_container' && producer !== 'imagegen') throw new HttpError(400, 'Invalid file producer.');
+        if (typeof name !== 'string' || typeof encoded !== 'string') throw new HttpError(400, 'Declare the delivered file.');
+        let output: Output;
+        try { output = JSON.parse(decodeURIComponent(encoded)); }
+        catch { throw new HttpError(400, 'Invalid output declaration.'); }
+        if (output?.name !== name) throw new HttpError(400, 'Output name mismatch.');
+        const [declaration] = outputDeclarations([output]);
+        const saved = await chat.execution.deliver(name, req, producer, AbortSignal.timeout(10 * 60_000), declaration);
         return json(res, 200, saved);
       }
       // The personalization of the user is one setting for Chat and Ambient. Ambient reads the prompt text Chat applies.
@@ -333,11 +324,7 @@ export function startHttp(ctx: FairyRuntime, chat: ChatRoutes) {
         if (!Array.isArray(input.inputs) || input.inputs.length > 6 || !Array.isArray(input.outputs) || input.outputs.length > 6) {
           throw new HttpError(400, 'Select up to six input and six output files.');
         }
-        // The origin of a delivered file is kept as the caller states it, as a JSON object and nothing larger.
-        const source: RequestBody = input.source && typeof input.source === 'object' && !Array.isArray(input.source)
-          ? input.source as RequestBody : {};
-        return json(res, 200, await chat.python.run(input.code, input.inputs, input.outputs, source,
-          AbortSignal.timeout(60_000)));
+        return json(res, 200, await chat.python.run(input.code, input.inputs, input.outputs, AbortSignal.timeout(60_000)));
       }
       if (chat.personalization && req.url === '/internal/v1/personalization') {
         if (req.headers.origin || !internalAuthorized(req.headers.authorization, process.env.FAIRY_INTEROP_TOKEN)) {
@@ -416,6 +403,7 @@ export function startHttp(ctx: FairyRuntime, chat: ChatRoutes) {
       if (artifacts && path === '/api/chat/artifacts') {
         if (method === 'GET') {
           const params = new URL(req.url!, 'http://localhost').searchParams;
+          if (params.has('exact')) throw new HttpError(400, 'Use search_type to select the search mode.');
           const content = params.get('content');
           if (content !== null && !['true', 'false', '1', '0'].includes(content)) {
             throw new HttpError(400, 'Artifact content search requires a boolean.');
@@ -425,7 +413,7 @@ export function startHttp(ctx: FairyRuntime, chat: ChatRoutes) {
           res.once('close', stop);
           try {
             const result = await artifacts.search({ query: params.get('q') ?? '', offset: Number(params.get('offset') ?? 0),
-              kind: params.get('kind') ?? undefined, exact: params.get('exact') === '1',
+              kind: params.get('kind') ?? undefined,
               search_type: params.get('search_type') ?? undefined,
               content: content === null ? undefined : content === '1' || content === 'true',
               projectId: params.get('projectId') ?? undefined, threadId: params.get('threadId') ?? undefined,
@@ -521,20 +509,12 @@ export function startHttp(ctx: FairyRuntime, chat: ChatRoutes) {
         if (method === 'GET') return json(res, 200, chat.scheduledTasks.list());
         if (method === 'POST') return json(res, 201, chat.scheduledTasks.create(await body(req)));
       }
-      const taskPath = path.match(/^\/api\/chat\/tasks\/([0-9a-f-]+)(?:\/(approve|dismiss))?$/);
-      if (taskPath) {
-        const [, id, action] = taskPath;
-        if (action === 'approve' && method === 'POST') {
-          return json(res, 200, chat.scheduledTasks.approve(id, (await body(req)).approvalId));
-        }
-        if (action === 'dismiss' && method === 'POST') {
-          chat.scheduledTasks.dismiss(id, (await body(req)).approvalId);
-          return json(res, 200, {});
-        }
-        if (!action && method === 'GET') return json(res, 200, chat.scheduledTasks.get(id));
-        if (!action && method === 'PATCH') return json(res, 200, chat.scheduledTasks.update(id, await body(req)));
-        if (!action && method === 'DELETE') {
-          chat.scheduledTasks.remove(id);
+      const taskId = path.match(/^\/api\/chat\/tasks\/([0-9a-f-]+)$/)?.[1];
+      if (taskId) {
+        if (method === 'GET') return json(res, 200, chat.scheduledTasks.get(taskId));
+        if (method === 'PATCH') return json(res, 200, chat.scheduledTasks.update(taskId, await body(req)));
+        if (method === 'DELETE') {
+          chat.scheduledTasks.remove(taskId);
           return json(res, 200, {});
         }
       }
@@ -549,8 +529,7 @@ export function startHttp(ctx: FairyRuntime, chat: ChatRoutes) {
         const params = new URL(req.url!, 'http://localhost').searchParams;
         if (method === 'GET' && params.has('meta')) return json(res, 200, chat.files.info(file));
         if (params.has('preview') && chat.documentPreview && previewKind(chat.files.info(file)) === 'office') {
-          return await chat.documentPreview(req, res, chat.files.info(file), () => chat.files.read(file), () => { chat.files.info(file); },
-            () => chat.files.stream(file));
+          return await chat.documentPreview(req, res, chat.files.info(file), () => chat.files.stream(file), () => { chat.files.info(file); });
         }
         return await chat.files.serve(req, res, file, params.has('preview'), () => { chat.files.info(file); });
       }

@@ -31,10 +31,10 @@ export async function localFairy(id, options, portalPort=8780, devicePort=8791) 
   const {createPortalUpstreams} = await import('./src/portal-upstreams.ts');
   const portal = 'http://127.0.0.1:'+portalPort;
   const origin = 'http://127.0.0.1:'+devicePort;
-  const directory = new Map([['code:'+id,origin]]);
+  const directory = new Map([['code:'+id+':lan',origin]]);
   const {key,publicKey} = keys();
   const device = DEVICE_BY_ID.get(id);
-  const direct = await directServer({...options,id,origin,portal,publicKey});
+  const direct = await directServer({...options,id,route:'lan',origin,portal,publicKey});
   let launch = randomBytes(32).toString('base64url');
   const login = randomBytes(32).toString('base64url');
   const deadline = Date.now()+120_000;
@@ -59,7 +59,7 @@ export async function localFairy(id, options, portalPort=8780, devicePort=8791) 
       if (cookie(req,'fairy-local') !== login || Date.now() >= until) return json({},403);
       return issueTicket(request,directory,async()=>({subject:'local-operator',key}));
     }
-    const initial = async () => [{id,label:device.label,ui:null,state:'connecting',directOrigin:origin}];
+    const initial = async () => [{id,label:device.label,ui:null,state:'connecting',lanOrigin:origin}];
     return await portalResponse(request,url,{},createPortalUpstreams({},url,false),HEADERS,initial) ?? json({},404);
   });
   await listen(shell,portal,'127.0.0.1');

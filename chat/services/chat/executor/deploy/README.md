@@ -6,7 +6,7 @@
 
 ## 在 NAS 之外构建和上传 Chat
 
-从已提交且干净的单仓根目录执行本节命令。构建机需要 Git、Node.js 24+、Python 3 和支持 `linux/amd64` 的 Docker Buildx。Apple Silicon 可使用已启用 amd64 模拟的 Colima。`build` 自动从根 `packages/` 同步共享源，Docker 上下文仅为 `chat/`；导出前复核副本和整个单仓的提交及清洁状态。归档记录固定架构、Compose 配置、镜像 ID、单仓提交和 SHA-256 校验表。下列 SSH 命令分别上传镜像、切换 Compose，应用时复用已安装的 VMM 连接与生产配置。
+从单仓根目录执行本节命令，先提交 Chat 及其共享构建输入。构建机需要 Git、Node.js 24+、Python 3 和支持 `linux/amd64` 的 Docker Buildx。Apple Silicon 可使用已启用 amd64 模拟的 Colima。`build` 自动从根 `packages/` 同步共享源，Docker 上下文仅为 `chat/`；导出前复核生成副本、单仓提交以及 `chat/`、`tools/shared.mjs` 和实际共享导出源的清洁状态。归档记录固定架构、Compose 配置、镜像 ID、单仓提交和 SHA-256 校验表。下列 SSH 命令分别上传镜像、切换 Compose，应用时复用已安装的 VMM 连接与生产配置。
 
 ```sh
 node tools/shared.mjs sync chat
@@ -28,13 +28,13 @@ bash "$deploy/release.sh" nas-apply agent-nas "$bundle" /volume1/docker/agent-ch
 
 需要调整 NAS 连接器地址、TLS 或执行池时，用下节的 `assemble.py nas` 生成单独的应用配置包。上传镜像仍使用原构建包，`nas-apply` 使用新生成的配置包。凭据和证书始终通过私有渠道提供。配置包与镜像构建包均保存在操作机的本地私有目录。
 
-## 互联安装与原有独立安装
+## 互联安装与独立安装
 
-构建包及 `assemble.py nas` 均携带 `compose.interop.yaml`，正常构建包的 SHA-256 清单也覆盖该模板。**模板存在本身不启用互联**。在已准备好 `fairy-services` 外部桥接网络的 NAS，使用项目私有 `.env.interop`（普通文件、0600）选择互联模式。只能写互联参数，不放 `CHAT_*`、Docker 设置或其他服务的密钥。`FAIRY_INTEROP_TOKEN` 与 Ambient、Connector、Worker 一致；`FAIRY_CHAT_CONNECTOR_TOKEN` 只与 Connector 一致，两项不同且各至少 32 字符。密钥不进入镜像、快照或发布包。
+构建包及 `assemble.py nas` 均携带 `compose.interop.yaml`，两类包必须有 `SHA256SUMS` 清单，覆盖全部 Compose 模板和配置文件。配置包携带的客户端 TLS 文件也要列入清单。**模板存在本身不启用互联**。在已准备好 `fairy-services` 外部桥接网络的 NAS，使用项目私有 `.env.interop`（普通文件、0600）选择互联模式。只能写互联参数，不放 `CHAT_*`、Docker 设置或其他服务的密钥。`FAIRY_INTEROP_TOKEN` 与 Ambient、Connector、Worker 一致；`FAIRY_CHAT_CONNECTOR_TOKEN` 只与 Connector 一致，两项不同且各至少 32 字符。密钥不进入镜像、快照或发布包。
 
 - 启用时自动按 `compose.yaml` → `compose.nas.yaml` → `compose.executor-vmm.yaml`（已装 VMM）→ `compose.interop.yaml` 应用，按 `.env`、`.env.interop` 顺序传给 Compose。要求支持多 `--env-file`，DSM 2.20.1 已验证参数可用。`.env.tunnel` 只给 Tunnel。不要打印完整 `compose config`。
-- 从旧合并版升级时沿用 `.env.interop`，**不要手动删掉旧版网络再上线**。候选缺独立互联模板、已安装互联却缺凭据、网络或别名不对、误发布主机端口时，在备份切换前拒绝。独立安装没有该文件，不会因调用端环境变量意外启用。旧三模板包仍能校验；不能直接当作互联升级包。
-- 回退按快照里实际存在的覆盖文件恢复，不把新模板强加到旧快照。若原版本未接入服务，先评估 Ambient、Connector 与 Worker 的联动回退。该操作不会回退密钥或数据库。
+- 仅使用独立互联模板。三模板发布包、合并式网络配置或缺清单的包均拒绝使用，不自动转换已安装配置。已安装互联却缺凭据、网络或别名不对、误发布主机端口时，在备份切换前拒绝。独立安装未配置 `.env.interop`，不会因调用端环境变量意外启用。
+- 独立与互联快照都要求 Compose 的 `SHA256SUMS` 及三项镜像 ID 的 `images.json`。按已核实的快照恢复对应模式，不补文件。若原版本未接入服务，先评估 Ambient、Connector 与 Worker 的联动回退。该操作不会回退密钥或数据库。
 - DSM `nproc` 针对宿主同一 UID 的线程总数；新增同 UID 容器前核算 Node、探针并发和沙箱余量。当前 NAS 的 sandbox/documents 为 112/128，本机沿用独立覆盖。
 
 ### 检查与计时
@@ -82,7 +82,7 @@ python3 -B "$deploy/assemble.py" nas /private/path/nas-bundle nas.json \
 
 `chatPeerIp` 用客机实际看到的 NAS 源 IP。常见 Docker bridge 会使用 NAS 出口地址。工作盘按槽预分配固定大小，默认一槽 4 GiB，输入预算另计。首次准备还需为镜像和系统预留空间。已有工作槽的尺寸和数量由持久配置校验。
 
-文档服务独立于任务工作区、任务公网配置和 `CHAT_EXEC_ENABLED`。客机运行按镜像 ID 固定的断网解析容器，只挂载专用通信卷并使用临时文件系统。NAS Chat 继续通过原 Unix socket 调用索引、读取和 Office 预览，转发器复用 VMM 双向 TLS 连接访问 `POST /v1/document`。现有附件、资源 ID 和索引可以继续使用。客机解析器不可用时请求报告不可用。先应用客机发布，再从 NAS 使用候选转发镜像检查 `GET /v1/documents/readyz`。回滚到旧架构时先恢复 NAS，再恢复客机。
+文档服务独立于任务工作区、任务公网配置和 `CHAT_EXEC_ENABLED`。客机运行按镜像 ID 固定的断网解析容器，只挂载专用通信卷并使用临时文件系统。NAS Chat 继续通过原 Unix socket 调用索引、读取和 Office 预览，转发器复用 VMM 双向 TLS 连接访问 `POST /v1/document`。现有附件、资源 ID 和索引可以继续使用。客机解析器不可用时请求报告不可用。先应用客机发布，再从 NAS 使用候选转发镜像检查 `GET /v1/documents/readyz`。联动回滚时先核对 NAS 与客机版本，再恢复对应组件。
 
 打开任务公网访问时，在 VMM 的 `release.json` 增加
 

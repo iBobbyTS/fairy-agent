@@ -1,6 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
 
-// Do not replay pending pre-notebook 'dream' records into the new store.
 export const dreamQueue = 'dream-notebook';
 
 export function createStore(path) {

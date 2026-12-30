@@ -29,7 +29,7 @@
   let loaded = $state(false);
   let pending = $state(false);
   let error = $state('');
-  let confirming = $state<{ id: string; approvalId?: string } | null>(null);
+  let confirming = $state<string | null>(null);
   let form = $state<{ id?: string; name: string; prompt: string; schedule: TaskSchedule } | null>(null);
   let version = 0;
 
@@ -58,7 +58,7 @@
     if (!target) return;
     const version = ++placeRequest;
     const settle = (value: TaskPlaces) => { if (version === placeRequest) places = value; };
-    if (target.kind === 'new_chat' && target.organization !== 'none' && target.collectionId) {
+    if (target.kind === 'new_chat' && target.organization !== 'none') {
       const id = target.collectionId;
       void collectionNames(api).then(names => settle({ collectionName: names[id] ?? null }), () => settle({ collectionName: null }));
     } else if (target.kind === 'thread') {
@@ -67,7 +67,7 @@
   });
 
   $effect(() => {
-    if (selected?.target?.kind === 'ambient') void loadAssistantNames();
+    if (selected?.target.kind === 'ambient') void loadAssistantNames();
   });
 
   function newSchedule(): TaskSchedule {
@@ -110,9 +110,8 @@
   function edit(task?: ScheduledTask) {
     error = '';
     confirming = null;
-    const revision = task?.pendingEdit ?? task;
-    form = revision ? { id: task?.id, name: revision.name, prompt: revision.prompt,
-      schedule: { ...revision.schedule, weekdays: [...revision.schedule.weekdays ?? []] } } :
+    form = task ? { id: task.id, name: task.name, prompt: task.prompt,
+      schedule: { ...task.schedule, weekdays: [...task.schedule.weekdays ?? []] } } :
       { name: '', prompt: '', schedule: newSchedule() };
   }
 
@@ -137,7 +136,8 @@
     event.preventDefault();
     const item = form;
     if (!item) return;
-    const input = { name: item.name, prompt: item.prompt, schedule: item.schedule };
+    const input = { name: item.name, prompt: item.prompt, schedule: item.schedule,
+      ...(!item.id && { target: { kind: 'new_chat', title: 'Scheduled · ' + item.name.trim(), organization: 'none' } }) };
     let id = item.id;
     void mutate(async () => {
       const task = await request<ScheduledTask>(id ? path + '/' + id : path, input, id ? 'PATCH' : 'POST');
@@ -158,15 +158,10 @@
   }
 
   function status(task: ScheduledTask) {
-    if (task.pending) return $t(chatText.awaitingApproval);
     if (task.runs[0]?.status === 'running') return $t(chatText.running);
     if (task.nextRunAt !== null) return $t(chatText.scheduled);
     if (task.runs[0] && task.schedule.frequency === 'once' && task.enabled) return runLabels[task.runs[0].status];
     return $t(chatText.paused);
-  }
-
-  function approval(task: ScheduledTask) {
-    return task.pending ? task.approvalId : task.pendingEdit?.approvalId;
   }
 
   const runLabels = $derived({ running: $t(chatText.running), completed: $t(chatText.completed), failed: $t(chatText.failed), interrupted: $t(chatText.interrupted) });
@@ -228,51 +223,38 @@
       </footer>
     </form>
   {:else if selected}
-    {@const revision = selected.pendingEdit ?? selected}
-    {@const approvalId = approval(selected)}
     {@const running = selected.runs[0]?.status === 'running'}
     {@const destination = describeTaskTarget(selected.target, $t,
-      selected.target?.kind === 'ambient' ? assistantNames[selected.target.assistantId] : undefined, places)}
+      selected.target.kind === 'ambient' ? assistantNames[selected.target.assistantId] : undefined, places)}
     <article>
-      <h3>{revision.name}</h3>
-      <p class="small">{approvalId ? $t(chatText.awaitingApproval) : status(selected)} · {scheduleLabel(revision.schedule)}</p>
-      {#if selected.pendingEdit}
-        <p class="small">{$t(chatText.pendingEditSchedule, { status: status(selected).toLowerCase(), schedule: scheduleLabel(selected.schedule) })}</p>
-      {/if}
+      <h3>{selected.name}</h3>
+      <p class="small">{status(selected)} · {scheduleLabel(selected.schedule)}</p>
       {#if selected.nextRunAt !== null}
         <p class="small">{$t(chatText.nextRun)} <TimeText value={selected.nextRunAt} timeZone={selected.schedule.timeZone} locale={$language} /></p>
       {/if}
       <p class="small">{destination.text}{#if destination.assistantHref} · <a href={destination.assistantHref}
         title={destination.assistantId}>{destination.assistantName}</a>{/if}{#if destination.threadId} · {@render chatLink(destination.threadId, $t(chatText.openTargetChat))}{/if}</p>
-      <p class="instruction">{revision.prompt}</p>
-      {#if revision.sourceThreadId}{@render chatLink(revision.sourceThreadId, $t(chatText.openProposingChat))}{/if}
-      {#if confirming?.id === selected.id}
-        <p>{confirming.approvalId ? $t(chatText.dismissThisProposal) : $t(chatText.confirmDeleteTask)}</p>
+      <p class="instruction">{selected.prompt}</p>
+      {#if selected.sourceThreadId}{@render chatLink(selected.sourceThreadId, $t(chatText.openSourceChat))}{/if}
+      {#if confirming === selected.id}
+        <p>{$t(chatText.confirmDeleteTask)}</p>
         <footer>
           <button type="button" disabled={pending} onclick={() => { confirming = null; }}>{$t(chatText.cancel)}</button>
           <button type="button" class="danger" disabled={pending} onclick={() => {
-            const action = confirming!;
-            const target = path + '/' + action.id;
-            void mutate(() => action.approvalId ? request(target + '/dismiss', { approvalId: action.approvalId }) :
-              request(target, undefined, 'DELETE'), () => show(selected?.pending || !action.approvalId ? null : action.id));
-          }}>{confirming.approvalId ? $t(chatText.dismissProposal) : $t(chatText.deleteTask)}</button>
+            void mutate(() => request(path + '/' + confirming, undefined, 'DELETE'), () => show(null));
+          }}>{$t(chatText.deleteTask)}</button>
         </footer>
       {:else}
         <footer>
-          {#if approvalId}
-            <button type="button" class="primary" disabled={pending || running} onclick={() => {
-              void mutate(() => request(path + '/' + selected!.id + '/approve', { approvalId }));
-            }}>{selected.pendingEdit ? $t(chatText.approveChanges) : $t(chatText.approveAndCreate)}</button>
-          {/if}
-          {#if !selected.pending && (selected.schedule.frequency !== 'once' || selected.nextRunAt !== null || !selected.enabled)}
+          {#if selected.schedule.frequency !== 'once' || selected.nextRunAt !== null || !selected.enabled}
             <button type="button" disabled={pending || running} onclick={() => {
               const { id, enabled } = selected!;
               void mutate(() => request(path + '/' + id, { enabled: !enabled }, 'PATCH'));
-            }}>{$t(selected.enabled ? (selected.pendingEdit ? chatText.pauseCurrentTask : chatText.pause) : (selected.pendingEdit ? chatText.resumeCurrentTask : chatText.resume))}</button>
+            }}>{$t(selected.enabled ? chatText.pause : chatText.resume)}</button>
           {/if}
-          <button type="button" disabled={pending || (running && !approvalId)} onclick={() => edit(selected)}>{$t(chatText.edit)}</button>
-          <button type="button" disabled={pending || (running && !approvalId)} class="danger"
-            onclick={() => { confirming = { id: selected!.id, approvalId }; }}>{approvalId ? $t(chatText.dismiss) : $t(chatText.delete)}</button>
+          <button type="button" disabled={pending || running} onclick={() => edit(selected)}>{$t(chatText.edit)}</button>
+          <button type="button" disabled={pending || running} class="danger"
+            onclick={() => { confirming = selected!.id; }}>{$t(chatText.delete)}</button>
         </footer>
       {/if}
     </article>
@@ -295,11 +277,11 @@
     <p class="small">{$t(chatText.noScheduledTasks)}</p>
   {:else}
     <ul class="tasks">
-      {#each [...entries].sort((left, right) => Number(Boolean(approval(right))) - Number(Boolean(approval(left)))) as task (task.id)}
+      {#each entries as task (task.id)}
         <li>
           <button type="button" class="task-row" onclick={() => show(task.id)}>
             <span><strong>{task.name}</strong><small>{scheduleLabel(task.schedule)}</small></span>
-            <span class="small">{task.pendingEdit ? $t(chatText.changesAwaitingApproval) : status(task)}</span>
+            <span class="small">{status(task)}</span>
           </button>
         </li>
       {/each}

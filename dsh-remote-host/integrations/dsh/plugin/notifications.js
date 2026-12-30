@@ -52,8 +52,13 @@ export function installNotifications(ctx, file, viewsFile) {
         if (data && typeof data === 'object' && !Array.isArray(data))
             lastViewsText = JSON.stringify(data);
     }).catch(() => { }) : Promise.resolve();
-    const ready = readFile(file, 'utf8').then(raw => { const data = JSON.parse(raw); if (Array.isArray(data))
-        events = data; }).catch(() => { });
+    const ready = readFile(file, 'utf8').then(raw => {
+        const data = JSON.parse(raw);
+        if (!Array.isArray(data) || data.some(e => typeof e?.project !== 'string' || typeof e.name !== 'string'))
+            return false;
+        events = data;
+        return true;
+    }).catch(error => error.code === 'ENOENT');
     // One clean line of text: the title service already strips control characters,
     // and our own whitespace fold and length cap bound whatever else slips through.
     const cleanText = (value, cap) => String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, cap);
@@ -71,7 +76,8 @@ export function installNotifications(ctx, file, viewsFile) {
         if (closed || !isMain(session))
             return;
         chain = chain.then(async () => {
-            await ready;
+            if (!await ready)
+                throw Error('invalid notification spool');
             const now = Date.now();
             if (events.some(e => e.id === id))
                 return;

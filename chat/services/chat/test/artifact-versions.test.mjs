@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createArtifactStore } from '../dist/host/artifact-store.mjs';
 
@@ -92,25 +91,16 @@ test('conflict detection uses the exact intermediate base and restore is a separ
   assert.deepEqual(history().map(v => v.saveCount), [1, 1, 1, 3]);
 });
 
-test('old databases keep every save separate; new receipts and active groups survive a process restart', async t => {
+test('receipts, exact revisions and active groups survive a process restart', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'artifact-history-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, 'documents.sqlite');
-  const legacy = new DatabaseSync(path);
-  const id = randomUUID(), v1 = randomUUID(), v2 = randomUUID();
-  const at = '2026-05-01T00:00:00Z';
-  legacy.exec(`CREATE TABLE artifact_documents (id TEXT PRIMARY KEY, head TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
-    CREATE TABLE artifact_document_revisions (ordinal INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, artifact_id TEXT NOT NULL REFERENCES artifact_documents(id),
-      parent_id TEXT, title TEXT NOT NULL, markdown TEXT NOT NULL, created_at TEXT NOT NULL, created_by TEXT NOT NULL) STRICT;`);
-  legacy.prepare('INSERT INTO artifact_documents VALUES (?,?,?,?)').run(id, v2, at, at);
-  const put = legacy.prepare(`INSERT INTO artifact_document_revisions VALUES (NULL,?,?,?,'Title',?,?,'user')`);
-  put.run(v1, id, null, 'old', at);
-  put.run(v2, id, v1, 'new', at);
-  legacy.close();
   let store = createArtifactStore(path);
   t.after(() => store.close());
+  const { id, revisionId: v1 } = store.create({ title: 'Title', markdown: 'original' }, 'user');
+  const v2 = store.edit(id, { baseRevisionId: v1, markdown: 'new' }, 'user').document.revisionId;
   assert.deepEqual(store.revisions(id).items.map(row => row.versionId), [v2, v1]);
-  assert.equal(store.read(id, v1).markdown, 'old');
+  assert.equal(store.read(id, v1).markdown, 'original');
   const input = { editSessionId: randomUUID(), operationId: randomUUID(), title: 'Once', markdown: '1' };
   const created = store.create(input, 'user');
   const save = { editSessionId: input.editSessionId, operationId: randomUUID(), baseRevisionId: created.revisionId, markdown: '2' };

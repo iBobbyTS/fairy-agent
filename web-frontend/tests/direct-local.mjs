@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {homedir} from 'node:os';
-import {chromium} from 'playwright';
+const {chromium} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
 import {localFairy} from '../services/gateway/direct.mjs';
 
 const id = process.platform === 'darwin' ? 'mac1' : 'pc1';
@@ -50,12 +50,12 @@ try {
   await page.goto(app.link, {waitUntil:'commit'});
   await page.waitForURL(app.portal+'/#code');
   const row = page.locator(`[data-device="${id}"][data-state="ready"]`);
-  await row.locator('[data-route=direct]').waitFor();
-  await page.locator('#connection-mode').selectOption('direct');
-  await row.locator('[data-route=direct]').waitFor();
+  await row.locator('[data-route=lan]').waitFor();
+  await page.locator('#connection-mode').selectOption('lan');
+  await row.locator('[data-route=lan]').waitFor();
   if (!counts.list) await page.waitForResponse(r=>r.url()===app.origin+'/api/devices/'+id+'/activity/list' && r.ok());
   await row.click();
-  await page.locator('#detail [data-route=direct]').waitFor();
+  await page.locator('#detail [data-route=lan]').waitFor();
   await Promise.race([connected,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('No bidirectional Code WebSocket')),20000);})]);
   assert.equal(await page.locator('#frame').getAttribute('src'),app.origin+'/devices/'+id+'/');
   assert.ok(counts.list && counts.status && counts.code && counts.sent && counts.received);

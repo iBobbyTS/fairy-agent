@@ -5,18 +5,19 @@ export type Directory = Map<string, string>;
 const algorithm = {name: 'ECDSA', namedCurve: 'P-256'};
 const signature = {name: 'ECDSA', hash: 'SHA-256'};
 const encoder = new TextEncoder();
+const privateTarget = /^(?:nas|code:[a-z0-9-]+):(?:lan|vpn)$/;
 
 // Private destinations are operator-configured, never supplied by the browser.
 export function directDirectory(env: WorkerEnv, devices: DeviceConfig[], portal: URL): Directory {
   const directory: Directory = new Map();
   if (!env.FAIRY_DIRECT_ORIGINS || portal.origin !== 'https://' + env.APP_HOST || env.PORTAL_LOCAL_PREVIEW) return directory;
   const config = JSON.parse(env.FAIRY_DIRECT_ORIGINS);
+  if (!config || typeof config !== 'object' || Array.isArray(config) ||
+      Object.keys(config).some(target => !privateTarget.test(target))) {
+    throw Error('Invalid private route configuration');
+  }
   for (const base of ['nas', ...devices.map(device => 'code:' + device.id)]) {
     const targets = [base + ':lan', base + ':vpn'].filter(key => Object.hasOwn(config, key));
-    if (base !== 'nas' && Object.hasOwn(config, base)) {
-      if (targets.length) throw Error('Ambiguous private device routes');
-      targets.push(base);
-    }
     for (const target of targets) {
       const origin = config[target];
       const url = new URL(origin);
@@ -49,6 +50,7 @@ export async function issueTicket(request: Request, directory: Directory,
     const body = await request.text();
     if (body.length > 1024) return deny();
     const {target, nonce} = JSON.parse(body);
+    if (typeof target !== 'string' || !privateTarget.test(target)) return deny();
     const destination = directory.get(target);
     if (!destination || typeof nonce !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(nonce)) return deny();
     const identity = await signer(target);
@@ -67,6 +69,7 @@ export async function issueTicket(request: Request, directory: Directory,
 // synchronously after signature verification, including for concurrent redemptions.
 export async function ticketVerifier(publicKey: JsonWebKey, issuer: string, destination: string, target: string,
     open?: (sealed: string) => Promise<string>) {
+  if (!privateTarget.test(target)) throw Error('Invalid private target');
   const key = await crypto.subtle.importKey('jwk', publicKey, algorithm, false, ['verify']);
   const challenges = new Map<string, number>();
   return {

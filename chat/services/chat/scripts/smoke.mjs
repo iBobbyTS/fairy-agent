@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { get } from 'node:http';
+import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const origin = 'http://127.0.0.1:18781';
@@ -107,14 +108,14 @@ const full = await turn(original, 'Reply exactly with END_ANSWER_Q14A. SUFFIX_J6
 assert.equal(full.rows.length, 6);
 assert.equal(old.rows.length, 4);
 const edited = await request(original + '/fork', {
-  mode: 'edit', messageId: old.rows[2].id, text: 'Reply exactly with EDITED_ANSWER_U10Q. EDIT_Q54V. Do not use tools.',
+  operationId: randomBytes(16).toString('hex'), mode: 'edit', messageId: old.rows[2].id, text: 'Reply exactly with EDITED_ANSWER_U10Q. EDIT_Q54V. Do not use tools.',
 }, 201);
 const editHistory = await wait(pathFor(edited.branchId), state => !state.busy);
 assert.equal(editHistory.outcome, 'completed');
 assert.deepEqual(editHistory.rows.slice(0, 2), first.rows);
 assert.equal(editHistory.rows.length, 4);
 assert.ok(!JSON.stringify(editHistory).includes('OLD_Z46X') && !JSON.stringify(editHistory).includes('SUFFIX_J62S'));
-const regenerated = await request(original + '/fork', { mode: 'regenerate', messageId: old.rows[3].id }, 201);
+const regenerated = await request(original + '/fork', { operationId: randomBytes(16).toString('hex'), mode: 'regenerate', messageId: old.rows[3].id }, 201);
 const regenHistory = await wait(pathFor(regenerated.branchId), state => !state.busy);
 assert.equal(regenHistory.outcome, 'completed');
 assert.deepEqual(regenHistory.rows.slice(0, 2), first.rows);
@@ -150,21 +151,21 @@ assert.equal(questionReply.canRegenerate, true);
 assert.ok(answered.rows.some(row => row.role === 'work' && row.items.some(item => item.role === 'tool' && item.status === 'completed')));
 assert.equal(answered.rows.find(row => row.id === old.rows[3].id).canRegenerate, true);
 const afterQuestion = await turn(original, 'Reply with AFTER_QUESTION only. Do not use tools.');
-const forkedQuestion = await request(original + '/fork', { mode: 'fork', messageId: questionReply.id }, 201);
+const forkedQuestion = await request(original + '/fork', { operationId: randomBytes(16).toString('hex'), mode: 'fork', messageId: questionReply.id }, 201);
 const forkedPath = base + '/' + forkedQuestion.thread.id + '/branches/' + forkedQuestion.branchId;
 const inherited = await request(forkedPath);
 assert.equal(inherited.busy, false);
 assert.deepEqual(inherited.interactions, []);
 assert.deepEqual(inherited.rows, answered.rows);
 
-const retryQuestion = await request(original + '/fork', { mode: 'regenerate', messageId: questionReply.id }, 201);
+const retryQuestion = await request(original + '/fork', { operationId: randomBytes(16).toString('hex'), mode: 'regenerate', messageId: questionReply.id }, 201);
 const retried = await answerQuestion(pathFor(retryQuestion.branchId));
 assert.deepEqual(retried.rows.slice(0, full.rows.length), full.rows);
 assert.equal(retried.rows[full.rows.length].text, questionPrompt);
 assert.ok(!retried.rows.some(row => row.text?.includes('AFTER_QUESTION')));
 
 const editedQuestion = await request(original + '/fork', {
-  mode: 'edit', messageId: questionInput.id, text: 'Reply with EDITED_QUESTION only. Do not use tools.',
+  operationId: randomBytes(16).toString('hex'), mode: 'edit', messageId: questionInput.id, text: 'Reply with EDITED_QUESTION only. Do not use tools.',
 }, 201);
 const questionEdit = await wait(pathFor(editedQuestion.branchId), state => !state.busy);
 assert.equal(questionEdit.outcome, 'completed');
@@ -193,7 +194,7 @@ if (process.env.CHAT_PROBE === '1') {
   console.log('Model-driven main page write, recall and deletion verified.');
 }
 const initialFork = await request(pathFor(edited.branchId) + '/fork', {
-  mode: 'edit', messageId: editHistory.rows[0].id, text: 'Respond with the word reset. Do not use tools.',
+  operationId: randomBytes(16).toString('hex'), mode: 'edit', messageId: editHistory.rows[0].id, text: 'Respond with the word reset. Do not use tools.',
 }, 201);
 const initialHistory = await wait(pathFor(initialFork.branchId), state => !state.busy);
 assert.equal(initialHistory.outcome, 'completed');
@@ -232,7 +233,7 @@ if (process.env.CHAT_SANDBOX_PROBE === '1') {
   assert.deepEqual(result.interactions, []);
   const completed = result.rows.filter(row => row.role === 'assistant').at(-1);
   assert.equal(completed.canRegenerate, true);
-  const forked = await request(pythonPath + '/fork', { mode: 'fork', messageId: completed.id }, 201);
+  const forked = await request(pythonPath + '/fork', { operationId: randomBytes(16).toString('hex'), mode: 'fork', messageId: completed.id }, 201);
   const inherited = await request(base + '/' + forked.thread.id + '/branches/' + forked.branchId);
   assert.deepEqual(inherited.rows, result.rows);
   assert.deepEqual(inherited.interactions, []);

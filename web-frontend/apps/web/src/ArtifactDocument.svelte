@@ -171,7 +171,7 @@
   }
 
   onMount(() => {
-    targetId = file?.resourceId ?? id;
+    targetId = file ? file.resourceId : id;
     void load();
     const leave = () => leaving();
     const press = () => { pressed = true; };
@@ -607,10 +607,8 @@
       if (historical || !await persist() || dirty) return;
     }
     // A file is linked by the version that is current, as a conversation reads the version that a link names.
-    return targetId
-      ? file ? {kind: 'file', id: original?.revisionId ?? targetId, title: original?.title}
-        : {kind: 'document', id: targetId, title: original?.title}
-      : undefined;
+    if (file) return original && {kind: 'file', id: original.revisionId, title: original.title};
+    return targetId ? {kind: 'document', id: targetId, title: original?.title} : undefined;
   }
 
   // The time of the last save, as the tools column shows it.

@@ -61,7 +61,7 @@ assert.ok(ordinary.reply.text.includes('本地调试模式') && ordinary.reply.t
 const demo = await turn(path, '/demo');
 assert.ok(demo.reply.text.includes('```openui-v1') && demo.reply.text.includes('Slider('), 'Missing OpenUI demo.');
 const widget = `${path}/widgets/${demo.reply.id}/1`;
-await json(widget, { values: { tickets: 4 } }, 200, 'PUT');
+await json(widget, { createOnly: true, values: { tickets: 4 } }, 200, 'PUT');
 assert.equal((await json(widget)).tickets, 4);
 console.log('模拟模型：普通回复、OpenUI 示例与组件状态读写通过。');
 
@@ -88,7 +88,7 @@ async function retained(branch) {
   assert.equal(await download(rows, 'executor-reuse.txt', expected), reusedId);
 }
 await retained(path);
-const fork = await json(path + '/fork', { mode: 'fork', messageId: reused.reply.id }, 201);
+const fork = await json(path + '/fork', { operationId: randomBytes(16).toString('hex'), mode: 'fork', messageId: reused.reply.id }, 201);
 assert.notEqual(fork.thread.id, thread.id);
 await retained(`/threads/${fork.thread.id}/branches/${fork.branchId}`);
 console.log('刷新与 fork：两份交付文件的版本及内容一致。');

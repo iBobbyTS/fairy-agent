@@ -244,7 +244,7 @@ Chat Host 应在指定历史位置创建独立会话分支，保留可见的消�
 
 ### 7.1 明确需求与现有基础
 
-Fairy 在 [fairy-agent-system](https://github.com/fairy-agent-system) 下按组件维护。保留现有服务身份和数据，单套生产允许在空闲时短暂重启。生产入口见[发布手册](release.md)。
+Fairy 的各组件在[同一仓库](../../README.md)维护，分别构建和发布。保留现有服务身份和数据，单套生产允许在空闲时短暂重启。生产入口见[发布手册](release.md)。
 
 - WebApp 基础入口仅管理统一导航、路由、远程访问及跨模块界面，不直接实现 Chat 的业务 UI。
 - 保留 Chat / Code / Ambient / Port Forward 入口。Code 继续接入各电脑现有的 DSH Desktop；Port Forward 继续访问各电脑选定的 Web 服务。
@@ -259,7 +259,7 @@ Fairy 在 [fairy-agent-system](https://github.com/fairy-agent-system) 下按组�
 - Code 继续采用 iframe 嵌入原生 DSH Desktop UI；Port Forward 保留代理和直接页面打开方式。
 - Worker 发布 Portal 壳，经 NAS Tunnel/VPC 访问生产 Chat 的浏览器模块、API 和实时连接。
 - NAS 上 Chat 与 Ambient 分别构建镜像、运行 Node 服务并使用独立数据卷。两者通过内部网络协作。
-- NAS 镜像由操作机按目标架构构建，通过 SSH 或私有传输上传，生产应用由操作者触发。Worker 由 Web 仓 `main` 自动发布。设备端 DSH 插件手动更新。
+- NAS 镜像由操作机按目标架构构建，通过 SSH 或私有传输上传，生产应用由操作者触发。Worker 的构建和发布以核实过的 Cloudflare 源码绑定为准，不从单仓分支名推断是否上线。设备端 DSH 插件手动更新。
 - 后端服务间使用独立服务身份和访问权限；与浏览器登录认证分开。
 - Code、Port Forward 与含有记忆/Chat 数据的 WebApp 需要明确 Origin 和信任边界；iframe 本身不能充当安全隔离的保证。
 
@@ -281,7 +281,7 @@ Fairy 在 [fairy-agent-system](https://github.com/fairy-agent-system) 下按组�
 
 仓库、工作目录和发布归属见[架构文档](agent-platform-architecture.md#21-仓库)。
 
-各运行组件应保留独立构建、配置、发布和回退路径。现有 Cloudflare 和设备更新入口需与已安装版本兼容。当前 iOS 版本通过系统 Safari 视图完成需要 passkey 的 Access 登录，在该视图内使用登录会话。接入原生桥接前，受信 Portal 必须与设备内容和被转发页面分属不同浏览器 Origin。
+各运行组件应保留独立构建、配置、发布和回退路径。Cloudflare 和设备更新入口只支持现行契约。切换前核对设备和客户端版本，未满足要求时明确提示更新。当前 iOS 版本通过系统 Safari 视图完成需要 passkey 的 Access 登录，在该视图内使用登录会话。接入原生桥接前，受信 Portal 必须与设备内容和被转发页面分属不同浏览器 Origin。
 
 ## 9. 验收重点与未定范围
 

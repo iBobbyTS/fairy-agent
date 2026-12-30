@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +16,7 @@ const signal = new AbortController().signal;
 const semantic = { query: '上门安装', search_type: 'semantic' };
 const row = (n, text) => ({ id: n, time: Date.UTC(2026, 0, n), role: n % 2 ? 'user' : 'assistant', text });
 const branch = n => ({ id: id(1000 + n), sessionId: 'session-' + n, title: 'Branch ' + n });
-const thread = n => ({ id: id(n), title: 'Chat ' + n, branches: [branch(n)] });
+const thread = n => ({ id: id(n), title: 'Chat ' + n, branches: [branch(n)], membership: { source: 'manual', collectionId: null } });
 function vector(text) {
   const xy = text.includes('现场部署') || text === '上门安装' ? [1, 0] : text.includes('本地部署') ? [3, 4] : [0, 1];
   return [...xy, ...Array(254).fill(0)];
@@ -84,7 +84,7 @@ test('branch reuse, date and reference bounds, current chat exclusion and title 
   const project = id(50);
   const shared = row(1, '现场部署');
   const { store, sent, search } = fixture(t, [
-    { ...thread(1), membership: { collectionId: project }, branches: [branch(1), branch(2)], visitedBranches: [branch(2).id] },
+    { ...thread(1), membership: { source: 'manual', collectionId: project }, branches: [branch(1), branch(2)], visitedBranches: [branch(2).id] },
     { ...thread(3), title: '现场部署计划' },
   ], {
     'session-1': [shared, row(2, '新增现场部署')], 'session-2': [shared],
@@ -218,16 +218,12 @@ test('late paraphrases index by safe answer, survive model changes and never rep
   assert.equal(db.prepare('SELECT count(*) AS n FROM vectors').get().n, 2);
 });
 
-test('confirmed fallback embeds visible safe prose across restarts; legacy gaps never opt in', async t => {
+test('confirmed fallback embeds visible safe prose across restarts; missing summaries never opt in', async t => {
   const answer = '先确认。' + '条件。'.repeat(180) + '再现场部署。';
   const old = '仅供检查旧数据。'.repeat(80);
   const sessions = { 'session-1': [row(2, answer + '\n```js\nprivateCode()\n```'), row(4, old)] };
   const { search, open, sent, path } = fixture(t, [thread(1)], sessions);
   search.close();
-  const legacy = new DatabaseSync(path);
-  legacy.exec('ALTER TABLE summaries DROP COLUMN original');
-  legacy.prepare('INSERT INTO summaries VALUES (?, ?)').run(createHash('sha256').update(old).digest('hex'), '');
-  legacy.close();
   const live = open();
   const indexed = () => sent.filter(call => call.purpose === 'index').flatMap(call => call.input);
   live.recordSummary('session-1', answer, answer + '不匹配');
@@ -323,6 +319,26 @@ test('a shared answer uses the same summary only after the originating session c
   assert.equal(sent.filter(call => call.purpose === 'index' && call.input.includes('现场部署。')).length, 1);
 });
 
+for (const extraTable of [false, true]) {
+  test(`rejects a semantic cache with ${extraTable ? 'obsolete selections' : 'no original consent field'} before model invalidation`, async t => {
+    const { path, sent, search, open } = fixture(t, [thread(1)], { 'session-1': [row(2, '现场部署')] });
+    await ready(search);
+    search.close();
+    sent.length = 0;
+    const db = new DatabaseSync(path);
+    try {
+      if (extraTable) db.exec("CREATE TABLE selections(value TEXT); INSERT INTO selections VALUES ('retained');");
+      else db.exec(`DROP TABLE summaries;
+        CREATE TABLE summaries(answer TEXT PRIMARY KEY, summary TEXT NOT NULL);`);
+    } finally { db.close(); }
+    const before = readFileSync(path);
+    const refused = open({ embeddingVersion: 'next-model' });
+    await assert.rejects(refused.search(semantic, signal), { status: 503 });
+    assert.deepEqual(sent, []);
+    assert.deepEqual(readFileSync(path), before);
+  });
+}
+
 test('legacy full-answer vectors cannot be reused even if a hash and model match', async t => {
   const { search, open, path, sent } = fixture(t, [thread(1)], { 'session-1': [row(2, '现场部署')] });
   await ready(search);
@@ -332,11 +348,13 @@ test('legacy full-answer vectors cannot be reused even if a hash and model match
   const digest = createHash('sha256').update('旧长答'.repeat(300)).digest('hex');
   db.prepare('INSERT INTO vectors VALUES (?, ?)').run(digest, Buffer.alloc(1024));
   sent.length = 0;
-  const migrated = open();
-  assert.deepEqual(db.prepare('SELECT * FROM vectors').all(), []);
+  const before = db.prepare('SELECT * FROM vectors').all();
+  const refused = open();
+  await assert.rejects(refused.search(semantic, signal), { status: 503 });
+  assert.deepEqual(db.prepare('SELECT * FROM vectors').all(), before);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 0);
+  assert.deepEqual(sent, []);
   db.close();
-  await ready(migrated);
-  assert.deepEqual(sent.filter(call => call.purpose === 'index').flatMap(call => call.input).sort(), ['Chat 1', '现场部署']);
 });
 
 test('late embedding completion cannot resurrect changed or deleted chats', { timeout: 5000 }, async t => {

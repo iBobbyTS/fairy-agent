@@ -39,13 +39,12 @@ test('retain the latest confirmed revision per resource across execution tools, 
   ])), [{ revisionId: image }, { revisionId: next }, { revisionId: other }]);
 });
 
-test('older confirmed deliveries retain their revisions even if stdout claims they share a resource', () => {
+test('execution results without a resource mapping are ignored even if stdout claims one', () => {
   const fileIds = [randomUUID(), randomUUID()];
   const resource_id = randomUUID();
   const stdout = JSON.stringify({ artifacts: fileIds.map(revision_id => ({ resource_id, revision_id })) });
   const native = call('run_container', { kind: 'chat-native-deliveries', fileIds }, stdout);
-  assert.deepEqual(compactedFiles(slice([event('turn/start'), ...native, event('turn/end')])),
-    fileIds.map(revisionId => ({ revisionId })));
+  assert.deepEqual(compactedFiles(slice([event('turn/start'), ...native, event('turn/end')])), []);
 });
 
 test('ignore read-only, unconfirmed, failed, unpaired and mismatched results', () => {

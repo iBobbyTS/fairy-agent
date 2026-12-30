@@ -14,7 +14,7 @@
   import './artifact.css';
   import {createActivityReader} from './activity.ts';
   import {createCodeClient} from './direct-client.ts';
-  import {readConnectionMode, routes, saveConnectionMode, type ConnectionMode} from './connection.ts';
+  import {routes, saveConnectionMode, type ConnectionMode} from './connection.ts';
   import {nasStatus, setNasMode} from './nas-connection.ts';
   import AppShell from './AppShell.svelte';
   import OverviewLayout from './OverviewLayout.svelte';
@@ -61,10 +61,11 @@
     url: string;
   }
 
-  let {devices: initialDevices, chat, nas}: PortalProps = $props();
-  // Removing the last private destination must not silently undo a saved Direct-only policy.
-  const savedMode = readConnectionMode();
-  const hasDirect = untrack(() => !!nas || initialDevices.some(d => d.lanOrigin || d.vpnOrigin || d.directOrigin)
+  let {devices: initialDevices, chat, nas, initialMode}: PortalProps & {initialMode: ConnectionMode} = $props();
+  // Removing the last private destination must not silently undo a saved private-only policy.
+  const savedMode = untrack(() => initialMode);
+  let modeSaveFailed = $state(false);
+  const hasDirect = untrack(() => !!nas || initialDevices.some(d => d.lanOrigin || d.vpnOrigin)
     || (initialDevices.length > 0 && !['auto', 'cloud'].includes(savedMode)));
   let connectionMode = $state<ConnectionMode>(hasDirect ? savedMode : 'auto');
   let client: ReturnType<typeof createCodeClient> | undefined;
@@ -321,7 +322,7 @@
           if (!confirm(at('confirmLargeUpload', {name: file.name}))) break;
           record = await send(true);
         }
-        if (!uploaded) openArtifactTarget({kind: 'file', id: record.revisionId ?? record.id, resourceId: record.resourceId, title: record.name}, false);
+        if (!uploaded) openArtifactTarget({kind: 'file', id: record.revisionId, resourceId: record.resourceId, title: record.name}, false);
         uploaded = true;
       } catch (reason) {
         uploadError = at('uploadFailed', {name: file.name}) +
@@ -451,9 +452,14 @@
     }));
   }
 
-  function changeMode(mode: ConnectionMode) {
+  function changeMode(input: HTMLSelectElement) {
+    const mode = input.value as ConnectionMode;
+    modeSaveFailed = !saveConnectionMode(mode);
+    if (modeSaveFailed) {
+      input.value = connectionMode;
+      return;
+    }
     connectionMode = mode;
-    saveConnectionMode(mode);
     setNasMode(mode);
     generation++;
     initDevices();
@@ -568,7 +574,10 @@
     try {
       const response = await fetch('/api/port-forward', {signal: AbortSignal.timeout(8000)});
       if (!response.ok) throw Error('Forwarded ports request failed');
-      const result: {services: ForwardedService[]; unavailable: boolean; unavailableDevices?: string[]} = await response.json();
+      const result: {services: ForwardedService[]; unavailable: boolean; unavailableDevices: string[]} = await response.json();
+      if (!Array.isArray(result.services) || !Array.isArray(result.unavailableDevices) ||
+          !result.unavailableDevices.every(id => typeof id === 'string' && id.length > 0) ||
+          result.unavailable !== (result.unavailableDevices.length > 0)) throw Error('Invalid forwarded ports response');
       const parts = location.hash.slice(1).split('/');
       const requested = parts[0] === 'port-forward' && parts.length > 1;
       if (requested && parts.length === 3) {
@@ -580,7 +589,7 @@
         }
       }
       services = result.services;
-      forwardUnavailableIds = result.unavailable ? result.unavailableDevices ?? [] : [];
+      forwardUnavailableIds = result.unavailableDevices;
       forwardStatus = requested ? 'forwardMissing'
         : result.unavailable ? 'forwardPartial'
         : services.length ? undefined : 'forwardEmpty';
@@ -615,9 +624,6 @@
       }
     }
     if (replace) history.replaceState(null, '', replace);
-    if (location.hash === '#settings/connectors') {
-      history.replaceState(history.state, '', '#connectors/microsoft');
-    }
     const parts = location.hash.slice(1).split('/');
     const next = parts[0] === 'code' && devices.some(device => device.id === parts[1]) ? parts[1] : '';
     if (next !== current) {
@@ -717,15 +723,13 @@
   {#if hasDirect}
     <label class="connection-settings">
       {t('connection')}
-      <select {id} value={connectionMode} onchange={event => changeMode(event.currentTarget.value as ConnectionMode)}>
+      <select {id} value={connectionMode} onchange={event => changeMode(event.currentTarget)}>
         <option value="auto">{t('auto')}</option>
         <option value="lan">{t('lanOnly')}</option>
         <option value="vpn">{t('vpnOnly')}</option>
-        {#if connectionMode === 'direct' || initialDevices.some(d => d.directOrigin)}
-          <option value="direct">{t('directOnly')}</option>
-        {/if}
         <option value="cloud">{t('cloudOnly')}</option>
       </select>
+      {#if modeSaveFailed}<span role="alert">{t('storageUnavailable')}</span>{/if}
       {#if nas && $nasStatus}<span data-nas-route={$nasStatus}>NAS · {t($nasStatus)}</span>{/if}
     </label>
   {/if}

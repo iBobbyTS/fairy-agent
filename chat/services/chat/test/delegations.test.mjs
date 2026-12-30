@@ -86,6 +86,20 @@ test('Ambient notice is model-free, persists its receipt, and dedupes the same I
   assert.equal(result.rows[0].canRegenerate, false);
 });
 
+test('Code delegation never sends the shared interop token when dedicated credentials are absent', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'fairy-chat-code-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  const outbound = t.mock.fn();
+  for (const codeToken of [undefined, '', '   ']) {
+    const adapter = createDelegations(path, {}, { FAIRY_INTEROP_TOKEN: 'shared',
+      FAIRY_CODE_URL: 'https://portal', FAIRY_CODE_TOKEN: codeToken }, outbound);
+    assert.equal(adapter.code, false);
+    await assert.rejects(adapter.remote('code', '/internal/v1/code-targets'), { status: 503 });
+    assert.throws(() => adapter.enqueue(source, { module: 'code', deviceId: 'mac1', workspaceId: 'repo' }, 'read'), { status: 503 });
+  }
+  assert.equal(outbound.mock.callCount(), 0);
+});
+
 test('Chat queues both destinations, acknowledges completion in the origin, and retains offline Code task', async t => {
   const path = await mkdtemp(join(tmpdir(), 'fairy-chat-outbound-'));
   t.after(() => rm(path, { recursive: true, force: true }));

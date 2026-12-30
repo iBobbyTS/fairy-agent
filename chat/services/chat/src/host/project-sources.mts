@@ -11,7 +11,7 @@ import type { ThreadStore } from './store.mjs';
 import type { createResourceCatalog } from './resource-catalog.mjs';
 
 export function createProjectSources(directory: string, attachments: AttachmentStore, store: ThreadStore,
-  catalog?: ReturnType<typeof createResourceCatalog>) {
+  catalog: ReturnType<typeof createResourceCatalog>) {
   const index = chatData<ChatFile[]>(join(directory, 'projects'), true);
   // A separate handle namespace keeps source uploads out of ordinary Chat file APIs.
   const files = createFiles(join(directory, 'files'), attachments, catalog);
@@ -19,17 +19,13 @@ export function createProjectSources(directory: string, attachments: AttachmentS
   let documents: ReturnType<typeof createDocuments> | undefined;
 
   function queueIndex(file: ChatFile) {
-    const title = file.resourceId ? catalog?.management(file.resourceId)?.name : undefined;
+    const title = catalog.management(file.resourceId)?.name;
     indexer?.queue(file, { semantic: true, title: title ?? file.name });
   }
 
   function release(id: string) {
     if (store.collections.some(project => project.kind === 'project' && index.read(project.id)?.some(file => file.id === id))) return;
-    if (catalog) indexer?.recheckPolicy(id);
-    else {
-      indexer?.remove(id);
-      files.discard(id);
-    }
+    indexer?.recheckPolicy(id);
   }
 
   function requireProject(id: string) {
@@ -41,7 +37,7 @@ export function createProjectSources(directory: string, attachments: AttachmentS
   function list(id: string) {
     requireProject(id);
     const sources = index.read(id) ?? [];
-    return catalog ? sources.filter(file => files.available(file.id)).map(file => files.info(file.id)) : sources;
+    return sources.filter(file => files.available(file.id)).map(file => files.info(file.id));
   }
 
   function requireSource(projectId: string, fileId: string) {
@@ -54,7 +50,7 @@ export function createProjectSources(directory: string, attachments: AttachmentS
 
   function currentProject(sessionId: string) {
     const collectionId = store.threads.find(thread => thread.branches.some(branch => branch.sessionId === sessionId))
-      ?.membership?.collectionId;
+      ?.membership.collectionId;
     return store.collections.find(item => item.id === collectionId && item.kind === 'project');
   }
 
@@ -62,7 +58,7 @@ export function createProjectSources(directory: string, attachments: AttachmentS
     if (!fileIdPattern.test(id)) return;
     const project = currentProject(sessionId);
     const file = project && index.read(project.id)?.find(file => file.id === id);
-    return file && catalog ? (files.available(id) ? files.info(id) : undefined) : file;
+    return file && files.available(id) ? files.info(id) : undefined;
   }
 
   async function add(projectId: string, replace: string | undefined, save: () => Promise<ChatFile>, existingId?: string) {
@@ -96,24 +92,19 @@ export function createProjectSources(directory: string, attachments: AttachmentS
     workspaceFile,
     indexedRevision(id: string) {
       if (!store.collections.some(project => project.kind === 'project' && index.read(project.id)?.some(file => file.id === id))) return;
-      return files.available(id) ? { file: files.info(id), read: () => files.read(id),
-        readText: (offset: number) => files.readText(id, offset), stream: () => files.stream(id) } : undefined;
+      return files.available(id) ? { readText: (offset: number) => files.readText(id, offset), stream: () => files.stream(id) } : undefined;
     },
     activeProjects(id: string) {
       return store.collections.filter(project => project.kind === 'project' &&
         index.read(project.id)?.some(file => file.id === id)).map(project => project.id);
     },
     retained: files,
-    workspaceFiles(sessionId: string) {
-      const project = currentProject(sessionId);
-      return project ? list(project.id).map(file => ({ ...file, ...indexer?.status(file.id) })) : [];
-    },
     prompt: {
       name: 'chat-project-sources', order: 88, interpolate: false, required: true,
       text: ({ agent }) => {
         const project = agent && currentProject(agent.id);
         if (!project) return '';
-        const available = index.read(project.id)?.some(file => !catalog || files.available(file.id));
+        const available = index.read(project.id)?.some(file => files.available(file.id));
         return available ? 'This chat has shared project sources.' : '';
       },
     } satisfies PromptContext,
@@ -132,7 +123,7 @@ export function createProjectSources(directory: string, attachments: AttachmentS
     serve(req: IncomingMessage, res: ServerResponse, projectId: string, id: string, preview: boolean) {
       const source = requireSource(projectId, id);
       return preview && documents && previewKind(source) === 'office'
-        ? documents.preview(req, res, source, () => files.read(id), () => { requireSource(projectId, id); }, () => files.stream(id))
+        ? documents.preview(req, res, source, () => files.stream(id), () => { requireSource(projectId, id); })
         : files.serve(req, res, id, preview, () => { requireSource(projectId, id); });
     },
     remove(projectId: string, id: string) {
@@ -144,18 +135,6 @@ export function createProjectSources(directory: string, attachments: AttachmentS
       const sources = index.read(projectId) ?? [];
       index.remove(projectId);
       for (const { id } of sources) release(id);
-    },
-    readText(sessionId: string, id: string, offset: number) {
-      if (!workspaceFile(sessionId, id)) throw new HttpError(404, 'Project source not found.');
-      return files.readText(id, offset);
-    },
-    readBytes(sessionId: string, id: string) {
-      if (!workspaceFile(sessionId, id)) throw new HttpError(404, 'Project source not found.');
-      return files.read(id);
-    },
-    stream(sessionId: string, id: string) {
-      if (!workspaceFile(sessionId, id)) throw new HttpError(404, 'Project source not found.');
-      return files.stream(id);
     },
   };
 }

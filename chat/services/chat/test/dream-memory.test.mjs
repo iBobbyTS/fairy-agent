@@ -307,16 +307,24 @@ const event = (threadId, messageId, user, at = messageId) => ({ threadId, branch
   eventId: threadId + '/' + messageId, messageId, at, user, assistant: 'not recent' });
 const parseRecent = text => JSON.parse(text.split('\n')[1]);
 
-test('recent answer excerpts migrate locally, keep both ends of long requests and never resurrect withdrawn data', async t => {
+test('an incompatible journal is rejected before it can be altered or replayed', async t => {
+  const { store, path } = fixture(t);
+  const db = new DatabaseSync(path);
+  t.after(() => db.close());
+  db.exec("CREATE TABLE recent (thread TEXT, text TEXT); INSERT INTO recent VALUES ('chat', 'private')");
+  const before = db.prepare("SELECT sql FROM sqlite_schema").all();
+  assert.throws(() => dreamJournal(path, store), /schema/i);
+  assert.deepEqual(db.prepare("SELECT sql FROM sqlite_schema").all(), before);
+  assert.equal(db.prepare('SELECT text FROM recent').get().text, 'private');
+});
+
+test('recent answer excerpts keep both ends of long requests and never resurrect withdrawn data', async t => {
   const { create, store, path } = fixture(t);
   create('current'); create('chat');
-  const legacy = new DatabaseSync(path);
-  legacy.exec(`CREATE TABLE recent (thread TEXT, branch TEXT, message INTEGER, at INTEGER, text TEXT,
-    PRIMARY KEY(thread, branch, message)); INSERT INTO recent VALUES ('chat','chat-main',1,1,'before migration')`);
-  legacy.close();
   const sent = [];
   const journal = dreamJournal(path, store, { async deliver(item) { sent.push(item); } }, () => 500);
   t.after(() => journal.close());
+  journal.user(event('chat', 1, 'first request'));
   const current = store.get('current');
   const messages = () => parseRecent(journal.recent(current)).chat.messages;
   const question = '开头' + 'x'.repeat(14000) + '改为只看末尾';
@@ -338,7 +346,7 @@ test('recent answer excerpts migrate locally, keep both ends of long requests an
   assert.equal(Object.hasOwn(sent[0].data, 'answerSummary'), false);
   assert.equal(journal.recent(store.get('chat')), '');
   const [old, latest] = messages();
-  assert.equal(old.text, 'before migration');
+  assert.equal(old.text, 'first request');
   assert.match(old.at, /^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$/);
   assert.match(latest.at, /^[0-9]{2}:[0-9]{2}$/);
   assert.equal(Object.hasOwn(old, 'answerSummary'), false);
@@ -348,9 +356,9 @@ test('recent answer excerpts migrate locally, keep both ends of long requests an
   journal.retract([input]);
   assert.equal(journal.canSummarize(input), false);
   journal.summary(input, 'late result');
-  assert.deepEqual(messages().map(m => m.text), ['before migration']);
+  assert.deepEqual(messages().map(m => m.text), ['first request']);
   journal.changed('chat');
-  journal.summary(event('chat', 1, 'before migration'), 'late result');
+  journal.summary(event('chat', 1, 'first request'), 'late result');
   assert.equal(journal.recent(current), '');
 });
 
@@ -549,35 +557,19 @@ test('confirmed changes retract only the live tool message, preserving other cha
   assert.doesNotMatch(journal.recent(current), /first save/);
 });
 
-test('notebook cutover keeps recent messages without delivering legacy backlog, then retries only new events after restart', async t => {
+test('journal restart preserves excerpts and retries an interrupted delivery', async t => {
   const { create, store, path } = fixture(t);
   create('current'); create('chat');
-  const db = new DatabaseSync(path);
-  db.exec(`CREATE TABLE origins (thread TEXT PRIMARY KEY, scope TEXT);
-    INSERT INTO origins VALUES ('chat','former-group'), ('gone','unfiled');
-    CREATE TABLE deliveries (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT, body TEXT, attempts INTEGER DEFAULT 0, due INTEGER DEFAULT 0);
-    CREATE INDEX thread_order ON deliveries(thread, seq);
-    CREATE TABLE topic_deliveries (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT, body TEXT, attempts INTEGER DEFAULT 0, due INTEGER DEFAULT 0);
-    CREATE TABLE recent (thread TEXT, branch TEXT, message INTEGER, at INTEGER, text TEXT, summary TEXT,
-      PRIMARY KEY(thread, branch, message));
-    INSERT INTO recent VALUES ('chat','chat-main',1,1,'recent question','recent answer'), ('gone','branch',1,2,'removed',NULL)`);
-  db.prepare('INSERT INTO deliveries(thread, body) VALUES (?, ?)').run('chat', JSON.stringify({
-    operation: 'ingest', data: { ...event('chat', 1, 'legacy pending'), scope: 'former-group' },
-  }));
-  db.prepare('INSERT INTO topic_deliveries(thread, body) VALUES (?, ?)').run('chat', JSON.stringify({
-    operation: 'ingest', data: { ...event('chat', 2, 'old question'), assistant: 'raw'.repeat(1000), scope: 'unfiled' },
-  }));
-  db.close();
   const calls = [];
   let now = 10;
   const open = () => dreamJournal(path, store, { async deliver(item) { calls.push(item); if (calls.length === 1) throw Error(); } }, () => now);
   let journal = open();
+  const prior = event('chat', 1, 'recent question');
+  journal.user(prior);
+  journal.summary(prior, 'recent answer');
   await journal.flush();
   assert.deepEqual(calls, []);
   assert.match(journal.recent(store.get('current')), /recent question.*recent answer/);
-  const untouched = new DatabaseSync(path);
-  assert.equal(untouched.prepare('SELECT count(*) AS n FROM topic_deliveries').get().n, 1);
-  untouched.close();
   const fresh = event('chat', 2, 'new');
   journal.ingest(fresh);
   await journal.flush();

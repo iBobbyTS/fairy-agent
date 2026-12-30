@@ -21,7 +21,7 @@ for (let index = 0; index < arguments_.length; index += 1) {
     rollbackTarget = arguments_[index + 1];
     if (!rollbackTarget || rollbackTarget.startsWith('--')) throw Error('--rollback requires a commit');
     index += 1;
-  } else if (argument === '--resume' || argument === '--unlock' || argument === '--resume-updates') {
+  } else if (argument === '--resume') {
     if (action !== 'install') throw Error('Only one rollback or resume action may be requested');
     action = 'resume';
   } else if (argument.startsWith('--')) {
@@ -52,7 +52,6 @@ const config = JSON.parse(readFileSync(configPath, 'utf8'));
 if (!config.sharedKey || !config.dashboardHost) throw Error('Existing bridge configuration is required');
 const supervisorSource = run(repo, 'show', seed + ':./device/supervisor.mjs');
 if (supervisorSource.length === 0) throw Error('Install from a committed deployment release');
-// Keep the old monorepo updater and its Git worktrees available for rollback.
 const updates = join(directory, 'bridge-updates');
 const cache = join(updates, 'repository');
 const pinPath = join(updates, 'pin.json');

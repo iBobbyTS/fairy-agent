@@ -4,16 +4,22 @@ export type ConnectionMode = 'auto' | Route;
 
 const modeKey = 'fairy.code.connection';
 
+export class InvalidConnectionMode extends Error {}
+
 export function readConnectionMode(): ConnectionMode {
-  try {
-    const value = localStorage.getItem(modeKey);
-    if (value === 'direct' || value === 'lan' || value === 'vpn' || value === 'cloud') return value;
-  } catch {}
-  return 'auto';
+  const value = localStorage.getItem(modeKey);
+  if (value === null) return 'auto';
+  if (value === 'auto' || value === 'lan' || value === 'vpn' || value === 'cloud') return value;
+  throw new InvalidConnectionMode('Select a connection mode');
 }
 
 export function saveConnectionMode(mode: ConnectionMode) {
-  try { localStorage.setItem(modeKey, mode); } catch {}
+  try {
+    localStorage.setItem(modeKey, mode);
+    return localStorage.getItem(modeKey) === mode;
+  } catch {
+    return false;
+  }
 }
 
 class ChallengeUnreachable extends Error {}
@@ -99,13 +105,13 @@ function directSession(target: string, origin: string, signal: AbortSignal) {
 }
 
 export function routes(device: PrivateOrigins, mode: ConnectionMode, cloud = true): Route[] {
-  if (mode !== 'auto' && mode !== 'direct') return [mode];
+  if (mode === 'lan' || mode === 'vpn' || mode === 'cloud') return [mode];
+  if (mode !== 'auto') throw new InvalidConnectionMode();
   const result: Route[] = [];
   if (device.lanOrigin) result.push('lan');
   if (device.vpnOrigin) result.push('vpn');
-  if (device.directOrigin) result.push('direct');
-  if (mode === 'auto' && cloud) result.push('cloud');
-  return result.length ? result : [mode === 'auto' ? 'cloud' : 'direct'];
+  if (cloud) result.push('cloud');
+  return result;
 }
 
 // The directory is trusted bootstrap data. Never learn an endpoint from a response.
@@ -122,7 +128,7 @@ export function connection(target: string, origins: PrivateOrigins, mode: Connec
       let session = sessions.get(route);
       try {
         if (!session) {
-          session = directSession(route === 'direct' ? target : target + ':' + route, origin, signal);
+          session = directSession(target + ':' + route, origin, signal);
           sessions.set(route, session);
         }
         await session.connect();

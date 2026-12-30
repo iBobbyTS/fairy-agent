@@ -207,7 +207,8 @@ export function modelServer({ providers, assignments, searchState, publish, chec
         const input = await readBody(req);
         return mutate(async () => {
           const snapshot = await providers.current();
-          if (Object.hasOwn(input, 'assignments') && !Object.hasOwn(input, 'retryPublish')) {
+          if (Object.hasOwn(input, 'assignments') &&
+              Object.keys(input).every(key => ['assignments', 'assignmentRevision', 'searchProviders'].includes(key))) {
             assignments.update(snapshot.entries, input.assignments, input.searchProviders, input.assignmentRevision);
           } else if (Object.keys(input).length === 1 && record(input.searchProviders) &&
                      Object.keys(input.searchProviders).length === 1) {

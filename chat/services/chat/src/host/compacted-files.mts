@@ -33,10 +33,10 @@ export function compactedFiles(events: readonly SessionEvent[]): { revisionId: s
     if (name !== NATIVE_TOOL && name !== PYTHON_TOOL && name !== 'imagegen') continue;
     if (meta.kind !== (name === PYTHON_TOOL ? PYTHON_DELIVERY : NATIVE_DELIVERY) ||
         !Array.isArray(meta.fileIds) || !meta.fileIds.length) continue;
-    // Images and older deliveries only have confirmed revision IDs. Never infer resource identity from stdout.
-    const resources = name !== 'imagegen' && isJsonSchemaRecord(meta.resourceByRevision) ? meta.resourceByRevision : undefined;
+    // Image generation publishes only revision IDs. Execution tools must also identify each resource.
+    const resources = isJsonSchemaRecord(meta.resourceByRevision) ? meta.resourceByRevision : undefined;
     for (const revisionId of meta.fileIds.toReversed()) {
-      if (typeof revisionId === 'string') remember(resources ? resources[revisionId] : revisionId, revisionId);
+      if (typeof revisionId === 'string') remember(name === 'imagegen' ? revisionId : resources?.[revisionId], revisionId);
     }
   }
   return [...latest.values()].reverse();

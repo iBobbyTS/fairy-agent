@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {randomBytes} from "node:crypto";
+import {randomBytes, randomUUID} from "node:crypto";
 import {once} from "node:events";
 import {createConnector} from "../connector/src/connector.mjs";
 import {createConnectorServer} from "../connector/src/server.mjs";
@@ -16,10 +16,59 @@ import * as chat from "../chat/services/chat/dist/host/search-providers.mjs";
 import * as ambient from "../ambient/src/search-providers.mjs";
 
 import {projectionWriter} from "../model-management/src/projections.mjs";
-import {openAssignments} from "../model-management/src/assignments.mjs";
+import {assignmentRevision, openAssignments} from "../model-management/src/assignments.mjs";
 import {createRuntime} from "../chat/packages/runtime/index.mjs";
 import {readModelProjection} from "../chat/services/chat/dist/host/model-projection.mjs";
 import {createModelSelector} from "../ambient/src/model.mjs";
+import {goProfile} from "../model-management/src/providers.mjs";
+import {createArtifactStore} from "../chat/services/chat/dist/host/artifact-store.mjs";
+import {documentHistory} from "../web-frontend/tests/fixtures/document-history.mjs";
+import {modelCatalog, searchProviders} from "../web-frontend/tests/fixtures/settings-panels.mjs";
+
+test("Portal settings fixtures can be applied by the model service", t => {
+  const dir = mkdtempSync(join(tmpdir(), "fairy-model-access-"));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const assignments = openAssignments(join(dir, "assignments.json"), {
+    provider: "opencode-go", piProfiles: {"opencode-go": goProfile},
+  });
+  for (const entry of modelCatalog) assert.equal(assignments.supportsMemory(entry), entry.memorySupported, entry.id);
+  assert.deepEqual(searchProviders.order, defaultOrder);
+  assert.deepEqual(searchProviders.items.map(item => item.id), defaultOrder);
+  const access = {
+    chat: {models: ["pro"], defaultModel: "pro"},
+    ambient: {models: ["flash", "other:vision"], defaultModel: "other:vision"},
+    memory: {models: ["flash", "pro"], defaultModel: "pro"},
+  };
+  assignments.update(modelCatalog, access, {order: searchProviders.order}, assignmentRevision(assignments.current(modelCatalog)));
+  assert.deepEqual(assignments.current(modelCatalog), access);
+});
+
+test("Portal groups saves and lists exact checkpoints like Chat", t => {
+  let now = Date.parse("2026-12-10T02:00:00Z");
+  const store = createArtifactStore(":memory:", () => now);
+  t.after(() => store.close());
+  const first = store.create({title: "Plan", markdown: "Initial"}, "user");
+  const history = documentHistory(first);
+  let editSessionId = randomUUID();
+  for (const [i, saveKind] of ["auto", "auto", "auto", "explicit", "auto"].entries()) {
+    if (i === 4) editSessionId = randomUUID();
+    now += 5000;
+    const change = {editSessionId, saveKind, baseRevisionId: history.read().revisionId,
+      title: "Plan v2", markdown: "Note " + i, operationId: randomUUID()};
+    const {document} = store.edit(first.id, change, "user");
+    const saved = history.save(change, document.revisionId, document.updatedAt);
+    assert.equal(saved.versionId, document.versionId);
+  }
+  const groups = history.revisions();
+  assert.deepEqual(groups.map(group => group.saveCount), [1, 4, 1]);
+  for (const versionId of [undefined, ...groups.map(group => group.versionId)]) {
+    const rows = store.revisions(first.id, versionId).items;
+    assert.deepEqual(history.revisions(versionId), rows.map(row => ({...row})));
+    for (const row of rows) {
+      assert.equal(history.read(row.revisionId).markdown, store.read(first.id, row.revisionId).markdown);
+    }
+  }
+});
 
 test("published search order, exclusions and cooldowns agree on both surfaces", async t => {
   const dir = mkdtempSync(join(tmpdir(), "fairy-search-"));
@@ -33,7 +82,8 @@ test("published search order, exclusions and cooldowns agree on both surfaces", 
   const assignments = openAssignments(join(dir, "assignments.json"), {});
   const model = {id: "example", provider: "deepseek-official", model: "example", efforts: [], defaultEffort: null};
   const selection = {models: [model.id], defaultModel: model.id};
-  assignments.update([model], {chat: selection, ambient: selection, memory: {models: [], defaultModel: null}});
+  assignments.update([model], {chat: selection, ambient: selection, memory: {models: [], defaultModel: null}},
+    undefined, assignmentRevision(assignments.current([model])));
   const providers = {project: async () => ({[model.provider]: {}})};
   const publish = projectionWriter({directories, assignments, providers});
   const chatRuntime = createRuntime(), ambientRuntime = createRuntime();
@@ -101,8 +151,16 @@ test("a committed Outlook event wakes Ambient with the configured thread and mai
     store.close();
     database.db.close();
   });
-  await upstream.finishConnect({state: upstream.startConnect(), code: "read"});
-  const sourceId = upstream.sources().find(item => item.kind === "mail").id;
+  const account = await upstream.finishConnect({state: upstream.startConnect(), code: "read"});
+  assert.equal(account.provider, "outlook");
+  assert.equal("allowAutoReply" in account, false);
+  assert.equal(account.permissions.mailSend, false);
+  assert.equal(account.chatPermissions.mailSend, false);
+  const source = upstream.sources().find(item => item.kind === "mail");
+  assert.equal(source.provider, "outlook");
+  assert.equal(source.readEnabled, true);
+  assert.equal(source.allowAutoReply, false);
+  const sourceId = source.id;
   const assistant = service.createAssistant({name: "Work", emailThreadCount: 2});
   store.put("message", {id: "last", role: "user", text: "Focus until noon"}, assistant.id);
   await service.createRule(assistant.id, {type: "connector", sourceId, askWhen: "Review"});

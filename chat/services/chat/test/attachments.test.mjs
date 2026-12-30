@@ -1,3 +1,4 @@
+import { createResourceCatalog } from '../dist/host/resource-catalog.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -63,6 +64,8 @@ test('paged reads reconstruct UTF-8 and BOM-marked UTF-16 without splitting char
 });
 
 test('file size is checked for both announced and streamed bytes', async t => {
+  const catalog = createResourceCatalog(':memory:');
+  t.after(() => catalog.close());
   const files = createFiles(await temp(t), {
     async saveFileStream({ name, data }) {
       let size = 0;
@@ -73,7 +76,7 @@ test('file size is checked for both announced and streamed bytes', async t => {
       }
       return { name, bytes: size };
     },
-  });
+  }, catalog);
   const chunk = Buffer.alloc(1024 ** 2);
   function request(bytes, announced) {
     return Object.assign(new EventEmitter(), {

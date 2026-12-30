@@ -50,7 +50,7 @@ function forIndex(doc: Pick<ArtifactDocument, 'id' | 'revisionId' | 'title'> & {
 type LibraryFile = ReturnType<ReturnType<typeof createResourceLibrary>['meta']>;
 function fileShape(file: LibraryFile) {
   // The resource is what a file stays the same as through its versions, and the ID is the version that is current.
-  return { id: file.id, kind: 'file' as const, title: file.name, revisionId: file.revisionId ?? file.id,
+  return { id: file.id, kind: 'file' as const, title: file.name, revisionId: file.revisionId,
     filename: file.filename, previewKind: file.previewKind,
     resourceId: file.resourceId, mediaType: file.mediaType, bytes: file.bytes, at: file.at, projectId: file.projectId,
     projectIds: file.projectIds, threadId: file.threadId, branchId: file.branchId, messageId: file.messageId,
@@ -109,7 +109,7 @@ function locationOf(input: RequestBody): DocumentLocation {
 export function createArtifacts(store: ReturnType<typeof createArtifactStore>, library: ReturnType<typeof createResourceLibrary>,
   index: ReturnType<typeof createResourceIndex>, semantic: boolean, chatsUsing: ChatsUsing) {
   function draftForIndex(draft: { id: string; title: string }): ChatFile {
-    return { id: draft.id, name: draft.title, bytes: 0, mediaType: 'application/x-email-draft' };
+    return { id: draft.id, resourceId: draft.id, revisionId: draft.id, name: draft.title, bytes: 0, mediaType: 'application/x-email-draft' };
   }
 
   function recordEmailDraft(input: RequestBody) {
@@ -181,7 +181,7 @@ export function createArtifacts(store: ReturnType<typeof createArtifactStore>, l
     }
     if (input.list_revisions === true) {
       if (target.kind === 'email_draft') throw new HttpError(400, 'Email drafts have no version history.');
-      const resourceId = target.kind === 'file' ? target.resourceId! : target.id;
+      const resourceId = target.kind === 'file' ? target.resourceId : target.id;
       const history = target.kind === 'file'
         ? library.revisions(resourceId).files.map(file => ({ id: file.id, title: file.filename, bytes: file.bytes,
           createdBy: file.createdBy, createdAt: file.versionAt, producer: file.producer }))
@@ -205,7 +205,7 @@ export function createArtifacts(store: ReturnType<typeof createArtifactStore>, l
 
   async function search(input: RequestBody, signal: AbortSignal) {
     const mode = searchType(input.search_type);
-    if (input.exact === true && mode === 'semantic') throw new HttpError(400, 'Use exact or semantic search, not both.');
+    if (Object.hasOwn(input, 'exact')) throw new HttpError(400, 'Use search_type exact_text or semantic.');
     const query = input.query ?? '';
     const offset = offsetOf(input.offset, 5000);
     if (typeof query !== 'string' || query.length > 180) throw new HttpError(400, 'Enter an artifact search of up to 180 characters.');
@@ -256,7 +256,7 @@ export function createArtifacts(store: ReturnType<typeof createArtifactStore>, l
           const current = library.meta(item.id);
           if (current.name !== item.title) return [];
           if (projectId && item.projectIds.includes(projectId) && !current.projectIds.includes(projectId)) return [];
-          if (!threadId && item.resourceId && library.resolveVersion(item.resourceId) !== item.id) return [];
+          if (!threadId && library.resolveVersion(item.resourceId) !== item.id) return [];
         } catch (error) {
           if (error instanceof HttpError && error.status === 404) return [];
           throw error;

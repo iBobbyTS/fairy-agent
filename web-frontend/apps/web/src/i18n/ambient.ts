@@ -70,6 +70,7 @@ export const ambientText = {
   task: {en: 'Task', 'zh-CN': '任务'},
   source: {en: 'Information source', 'zh-CN': '信息来源'},
   chatScope: {en: 'Conversation scope', 'zh-CN': '会话范围'},
+  selectChatScope: {en: 'Select a conversation scope', 'zh-CN': '请选择会话范围'},
   chatScopeAll: {en: 'All conversations', 'zh-CN': '全部会话'},
   chatScopeDirect: {en: 'Direct messages', 'zh-CN': '单聊'},
   chatScopeGroup: {en: 'Group chats', 'zh-CN': '群聊'},

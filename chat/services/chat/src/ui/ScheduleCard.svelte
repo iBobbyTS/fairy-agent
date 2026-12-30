@@ -1,16 +1,16 @@
 <script lang="ts">
   import TimeText from '@agent/ui/TimeText.svelte';
-  import { language } from './i18n';
+  import { language, t } from './i18n';
   import Icon from './Icon.svelte';
   import type { ScheduleCard } from './api';
   import { chatTitle, collectionNames } from './chat-places';
+  import { describeTaskTarget, type TaskPlaces } from './scheduled-target';
 
   let { task, apiBase }: { task: ScheduleCard; apiBase: string } = $props();
 
   // The names of the project, group or chat the target stores as an ID. Two cards that differ only there read
   // apart once they are read; a lookup that fails leaves the ID in place of the name.
-  type Place = { name?: string | null; title?: string | null };
-  let place = $state.raw<Place>({});
+  let place = $state.raw<TaskPlaces>({});
   const targetKey = $derived(JSON.stringify(task.target));
   let lookedUp = '';
   $effect(() => {
@@ -19,45 +19,22 @@
     lookedUp = key;
     place = {};
     const target = task.target;
-    if (target?.kind === 'new_chat' && target.organization !== 'none' && target.collectionId) {
+    if (target.kind === 'new_chat' && target.organization !== 'none') {
       const id = target.collectionId;
-      void collectionNames(apiBase).then(names => { place = { name: names[id] ?? null }; }, () => { place = { name: null }; });
-    } else if (target?.kind === 'thread') {
-      void chatTitle(apiBase, target.threadId).then(title => { place = { title }; }, () => { place = { title: null }; });
+      void collectionNames(apiBase).then(names => { place = { collectionName: names[id] ?? null }; }, () => { place = { collectionName: null }; });
+    } else if (target.kind === 'thread') {
+      void chatTitle(apiBase, target.threadId).then(title => { place = { chatTitle: title }; }, () => { place = { chatTitle: null }; });
     }
   });
-
-  // A name that was read is shown. One that was not found leaves its ID, and until the lookup ends the kind alone.
-  function named(value: string | null | undefined, id: string, kind: string, withName: (name: string) => string, byId: (id: string) => string) {
-    if (value) return withName(value);
-    if (value === null) return byId(id.length > 12 ? id.slice(0, 8) : id);
-    return kind;
-  }
 
   const locale = $derived($language === 'zh-CN' ? 'zh-CN' : 'en');
   const zh = $derived($language === 'zh-CN');
   const heading = $derived(task.action === 'created' ? (zh ? '已创建定时任务' : 'Scheduled task created')
     : task.action === 'edited' ? (zh ? '已更新定时任务' : 'Scheduled task updated')
     : (zh ? '已删除定时任务' : 'Scheduled task deleted'));
-  const target = $derived.by(() => {
-    if (!task.target) return zh ? '每次新建对话' : 'A new chat for every run';
-    if (task.target.kind === 'thread') return named(place.title, task.target.threadId,
-      zh ? '在已有对话中运行' : 'Runs in an existing chat',
-      title => zh ? `在已有对话「${title}」中运行` : `Runs in the existing chat “${title}”`,
-      id => zh ? `在已有对话 · ${id} 中运行` : `Runs in an existing chat · ${id}`);
-    if (task.target.kind === 'ambient') return zh ? '在 Ambient 助手中运行' : 'Runs in an Ambient assistant';
-    const { collectionId } = task.target;
-    const filed = task.target.organization === 'none' || !collectionId ? (zh ? '不分组' : 'not filed')
-      : task.target.organization === 'group'
-        ? named(place.name, collectionId, zh ? '归入群组' : 'filed in a group',
-          name => zh ? `归入群组「${name}」` : `filed in the group “${name}”`, id => zh ? `归入群组 · ${id}` : `filed in a group · ${id}`)
-        : named(place.name, collectionId, zh ? '归入项目' : 'filed in a project',
-          name => zh ? `归入项目「${name}」` : `filed in the project “${name}」`, id => zh ? `归入项目 · ${id}` : `filed in a project · ${id}`);
-    return zh ? `每次新建对话「${task.target.title}」，${filed}` : `A new chat “${task.target.title}” every run, ${filed}`;
-  });
+  const target = $derived(describeTaskTarget(task.target, $t, undefined, place).text);
   const cadence = $derived.by(() => {
     const schedule = task.schedule;
-    if (!schedule) return '';
     if (schedule.frequency === 'once') {
       return zh ? `${schedule.date ?? ''} ${schedule.time} 运行一次` : `Once on ${schedule.date ?? ''} at ${schedule.time}`;
     }
@@ -82,8 +59,8 @@
   <span class="ac-file-info">
     <strong>{heading}：{task.name}</strong>
     <small>{target}</small>
-    {#if cadence}<small>{cadence}</small>{/if}
-    <small>{#if next}{next}{:else}{zh ? '下次运行：' : 'Next run: '}<TimeText value={task.nextRunAt} timeZone={task.schedule?.timeZone} locale={$language} />{#if task.schedule?.timeZone} ({task.schedule.timeZone}){/if}{/if}</small>
+    <small>{cadence}</small>
+    <small>{#if next}{next}{:else}{zh ? '下次运行：' : 'Next run: '}<TimeText value={task.nextRunAt} timeZone={task.schedule.timeZone} locale={$language} /> ({task.schedule.timeZone}){/if}</small>
     <span class="ac-schedule-prompt">{task.prompt}</span>
   </span>
 </div>

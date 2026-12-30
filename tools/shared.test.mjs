@@ -21,9 +21,16 @@ test("clean component checkout, drift detection, idempotence and no symlink writ
   const run = (mode, status, ...args) => {
     const child = spawnSync(process.execPath, ["tools/shared.mjs", mode, ...args], {cwd: dir});
     assert.equal(child.status, status, child.stderr.toString());
+    return child.stdout.toString();
   };
   const output = join(dir, "chat/packages/ui/colors.css");
   const source = join(dir, "packages/ui/colors.css");
+  const inputs = JSON.parse(run("inputs", 0, "chat"));
+  assert(inputs.includes("tools/shared.mjs"));
+  assert(inputs.includes("packages/ui/colors.css"));
+  assert(inputs.includes("packages/contracts/chat.ts"));
+  assert(!inputs.includes("packages/ui/README.md"));
+  assert.throws(() => statSync(output), {code: "ENOENT"});
   run("check", 1);
   run("sync", 0, "chat");
   run("check", 0, "chat");

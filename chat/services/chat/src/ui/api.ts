@@ -44,18 +44,7 @@ export interface Thread {
   branches: Branch[];
 }
 
-// The card of a scheduled task that the conversation created, edited, or deleted.
-export interface ScheduleCard {
-  id: string;
-  action: 'created' | 'edited' | 'deleted';
-  name: string;
-  prompt: string;
-  target: { kind: 'new_chat'; title: string; organization: 'none' | 'group' | 'project'; collectionId?: string }
-    | { kind: 'thread'; threadId: string } | { kind: 'ambient'; assistantId: string } | null;
-  schedule: { frequency: 'once' | 'daily' | 'weekly'; timeZone: string; time: string; date?: string; weekdays?: number[] } | null;
-  nextRunAt: string | null;
-  enabled: boolean;
-}
+export type { ScheduleCard } from '../host/projection.mjs';
 
 export interface Collection {
   id: string;
@@ -161,7 +150,7 @@ export interface Snapshot {
     { id: number; role: 'tables' } | { id: number; role: 'artifact'; artifact: ArtifactCard; settledFor?: number }
     | { id: number; role: 'save-error'; title: string; settledFor?: number }
     | { id: number; role: 'memory-forgotten' }
-    | { id: number; role: 'scheduled'; task: ScheduleCard })[];
+    | { id: number; role: 'scheduled'; task: import('../host/projection.mjs').ScheduleCard })[];
   before: number | null;
   replaceFrom?: number;
   queued: { id: string; text: string; files: ChatFile[]; artifacts?: RowArtifact[] }[];

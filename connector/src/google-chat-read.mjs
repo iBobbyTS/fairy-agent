@@ -1,6 +1,6 @@
 import { ConnectorError, ProviderError } from './graph.mjs';
 import { chatMessage } from './google-content.mjs';
-import { maxAttachment, nextCursor, readAttachment, readCursor } from './mail-read.mjs';
+import { maxAttachment, nextCursor, queryPage, readAttachment } from './mail-read.mjs';
 
 export const chatSpacePattern = /^spaces\/[\w-]+$/;
 export const chatMessagePattern = /^spaces\/[\w-]+\/messages\/(?!(?:\.{1,2})$)[\w.-]+$/;
@@ -86,21 +86,9 @@ async function driveAttachment(call, file, args, parseAttachment) {
 export async function readGoogleChat(call, account, client, input, parseAttachment) {
   const args = input.input ?? {};
   const { action, resourceId } = input;
-  if (action === 'list_chat_spaces') {
-    const page = await call('spaces', { pageSize: 25, pageToken: args.pageToken });
-    return { spaces: (page.spaces ?? []).map(({ name, displayName, spaceType }) => ({ name, displayName, spaceType })),
-      nextPageToken: page.nextPageToken };
-  }
-  if (action === 'read_chat_message') {
-    const id = resource(resourceId, chatMessagePattern, 'message ID');
-    return chatMessage(await call(id), { name: spaceOf(id) });
-  }
-
-  const scope = JSON.stringify([client, account.id, account.generation, action, resourceId,
-    Object.entries(args).filter(([key]) => key !== 'cursor').sort(([a], [b]) => a.localeCompare(b))]);
-  const cursor = readCursor(args.cursor, scope, 'chat query');
-  const pageSize = number(args.limit ?? 15, 1, 25, 'page size');
   if (action === 'list_conversations') {
+    const { cursor, scope } = queryPage(input, client, account, ['limit', 'type', 'participant'], 'chat query');
+    const pageSize = number(args.limit ?? 15, 1, 25, 'page size');
     const type = args.type === undefined ? undefined : Object.hasOwn(types, args.type) && types[args.type];
     if (type === false) throw new ConnectorError(400, 'Invalid conversation type');
     if (args.participant !== undefined) {
@@ -120,8 +108,12 @@ export async function readGoogleChat(call, account, client, input, parseAttachme
   }
 
   if (action === 'list_chat_messages' || action === 'search_chat_messages' || action === 'read_chat_thread') {
+    const fields = ['after', 'before', 'limit', action === 'read_chat_thread' ? 'thread_id' : 'conversation_id'];
+    if (action === 'search_chat_messages') fields.push('query', 'sender');
+    const { cursor, scope } = queryPage(input, client, account, fields, 'chat query');
+    const pageSize = number(args.limit ?? 15, 1, 25, 'page size');
     const thread = action === 'read_chat_thread' ? resource(args.thread_id, threadPattern, 'thread ID') : undefined;
-    const conversation = thread ? spaceOf(thread) : args.conversation_id ?? (action === 'list_chat_messages' ? resourceId : undefined);
+    const conversation = thread ? spaceOf(thread) : args.conversation_id;
     if (conversation !== undefined) resource(conversation, chatSpacePattern, 'conversation ID');
     const after = args.after === undefined ? undefined : date(args.after);
     const before = args.before === undefined ? undefined : date(args.before);
@@ -149,15 +141,14 @@ export async function readGoogleChat(call, account, client, input, parseAttachme
         coverage: 'Google Chat search excludes muted spaces and some app, private, and blocked-user messages. List the conversation directly for additional coverage.' };
     }
     resource(conversation, chatSpacePattern, 'conversation ID');
-    const page = await call(conversation + '/messages', { pageSize, pageToken: cursor ?? args.pageToken,
+    const page = await call(conversation + '/messages', { pageSize, pageToken: cursor,
       orderBy: thread ? 'createTime ASC' : 'createTime DESC', filter: filters.filter(Boolean).join(' AND ') });
     return { messages: messages(page.messages, { size: thread ? 2400 : 600 }), next_cursor: nextCursor(page.nextPageToken, scope),
-      ...(thread ? { threadId: thread } : { nextPageToken: page.nextPageToken }) };
+      ...(thread && { threadId: thread }) };
   }
 
   if (action === 'read_chat_messages') {
-    const anchorId = resourceId ?? args.message_id;
-    const ids = args.message_ids ?? (anchorId ? [anchorId] : []);
+    const ids = args.message_ids ?? (resourceId ? [resourceId] : []);
     const offset = number(args.body_offset ?? 0, 0, Number.MAX_SAFE_INTEGER, 'body offset');
     const attachmentOffset = number(args.attachment_offset ?? 0, 0, Number.MAX_SAFE_INTEGER, 'attachment offset');
     const context = number(args.context ?? 0, 0, 5, 'context size');
@@ -172,7 +163,7 @@ export async function readGoogleChat(call, account, client, input, parseAttachme
         throw error;
       }
     }));
-    const result = { messages: found.map(item => item.missing ? { id: item.missing, error: 'message_not_found' } : message(item, { offset, attachmentOffset })) };
+    const result = { messages: found.map(item => item.missing ? { messageId: item.missing, error: 'message_not_found' } : message(item, { offset, attachmentOffset })) };
     if (context && !found[0].missing) {
       const anchor = found[0];
       const time = date(anchor.createTime);
@@ -187,7 +178,7 @@ export async function readGoogleChat(call, account, client, input, parseAttachme
   }
 
   if (action === 'read_chat_attachment') {
-    const id = resource(resourceId ?? args.message_id, chatMessagePattern, 'message ID');
+    const id = resource(resourceId, chatMessagePattern, 'message ID');
     const prefix = id + '/attachments/';
     const ref = args.attachment_id;
     if (typeof ref !== 'string' || !ref.startsWith(prefix)) throw new ConnectorError(400, 'The attachment must belong to the requested message');

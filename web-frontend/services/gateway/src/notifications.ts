@@ -25,8 +25,8 @@ interface Notice {
   kind: NotificationKind;
   sessionId: string;
   time: number;
-  project?: string;
-  name?: string;
+  project: string;
+  name: string;
 }
 
 interface Subscriber {
@@ -187,18 +187,20 @@ export class Notifications {
         try{
           const result=await bridge.fetch('http://127.0.0.1:39391/bridge/notifications',{headers:{'x-dsh-bridge-key':key},signal:AbortSignal.timeout(4000)});
           if(!result.ok)continue;
-          const data=await result.json<{ok?: boolean; events?: Notice[]; openSessions?: unknown[]}>();
-          if(!data.ok||!Array.isArray(data.events))continue;
-          const open=new Set(Array.isArray(data.openSessions)?data.openSessions.filter((id): id is string=>typeof id==='string'&&id.length>0&&id.length<=200).slice(0,32):[]);
+          const data=await result.json<{ok: boolean; events: Notice[]; openSessions: string[]}>();
+          if(data.ok!==true||!Array.isArray(data.events)||!Array.isArray(data.openSessions)||
+              !data.openSessions.every(id=>typeof id==='string'&&id.length>0&&id.length<=200))continue;
+          const open=new Set(data.openSessions.slice(0,32));
           onScreen.set(deviceId,open);
           for(const event of data.events.slice(-1000)){
+            if(!event||typeof event.project!=='string'||typeof event.name!=='string')continue;
             if(!Object.hasOwn(MESSAGES.en.kinds,event.kind)||typeof event.id!=='string'||event.id.length>200||typeof event.sessionId!=='string'||event.sessionId.length>200||!Number.isFinite(event.time)||event.time<Date.now()-DAY||event.time>Date.now()+60000)continue;
             const eventKey='seen:'+deviceId+':'+event.id;
             if(seen.has(eventKey))continue;
             active=true;
             const watched=event.kind==='completed'&&open.has(event.sessionId);
-            const project=typeof event.project==='string'?event.project.trim().slice(0,100):'';
-            const name=typeof event.name==='string'?event.name.trim().slice(0,200):'';
+            const project=event.project.trim().slice(0,100);
+            const name=event.name.trim().slice(0,200);
             await store.transaction(async tx=>{
               if(await tx.get(eventKey))return;
               if(!watched)for(const [subKey,sub] of subs){
@@ -213,12 +215,12 @@ export class Notifications {
       }
       const jobs=await store.list<DeliveryJob>({prefix:'job:',limit:32});
       for(const [key,job] of jobs){
+        if(typeof job.project!=='string'||typeof job.name!=='string')continue;
         const sub=await store.get<Subscriber>(job.subKey);
         if(!sub||job.event.time<Date.now()-3600000){await store.delete(key);continue;}
         if(job.event.kind==='completed'&&onScreen.get(job.deviceId)?.has(job.event.sessionId)){await store.delete(key);continue;}
         try{
-          // Phone layout: 「Mac 1 · repo」 over 「会话名 · 需要权限审批」. A plugin
-          // too old to send context falls back to the kind label and fixed bodies.
+          // Empty folder and session names use fixed, localized text.
           const messages=MESSAGES[sub.language??'zh-CN'];
           const kind=messages.kinds[job.event.kind];
           const title=job.project?job.label+' · '+job.project:job.label+' · '+kind;

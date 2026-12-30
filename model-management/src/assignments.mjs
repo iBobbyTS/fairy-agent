@@ -28,8 +28,9 @@ export function record(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function assignment(input) {
-  if (!record(input)) return;
+function assignment(input, allowEffort = false) {
+  if (!record(input) || Object.keys(input).some(key => key !== 'models' && key !== 'defaultModel' &&
+      !(allowEffort && key === 'reasoningEffort'))) return;
   const { models, defaultModel } = input;
   if (!Array.isArray(models) || !models.every(id => typeof id === 'string' && id) ||
       new Set(models).size !== models.length ||
@@ -37,13 +38,13 @@ function assignment(input) {
   return { models, defaultModel };
 }
 
-function parseAssignments(input, fallbackMemory) {
-  if (!record(input)) return;
+function parseAssignments(input) {
+  if (!record(input) || Object.keys(input).some(key => !surfaces.includes(key))) return;
   const chat = assignment(input.chat);
   const ambient = assignment(input.ambient);
-  const memory = input.memory === undefined ? fallbackMemory : assignment(input.memory);
-  if (input.memory !== undefined && !memory) throw new HttpError(400, 'Choose an available model for Memory.');
-  const effort = input.memory?.reasoningEffort;
+  const memory = assignment(input.memory, true);
+  if (!memory) throw new HttpError(400, 'Choose an available model for Memory.');
+  const effort = input.memory.reasoningEffort;
   if (effort !== undefined) {
     if (!memory.defaultModel || typeof effort !== 'string' || !effort) {
       throw new HttpError(400, 'Choose a supported reasoning effort for Memory.');
@@ -51,6 +52,13 @@ function parseAssignments(input, fallbackMemory) {
     memory.reasoningEffort = effort;
   }
   if (chat && ambient) return { chat, ambient, memory };
+}
+
+function parseOrder(search) {
+  if (!record(search) || Object.keys(search).length !== 1) {
+    throw new HttpError(400, 'Use a search order.');
+  }
+  return searchOrder(search.order);
 }
 
 // Both parsed and automatic assignments have a stable field order. Never hash provider credentials.
@@ -66,8 +74,10 @@ export function openAssignments(path, initial) {
   let order = defaultOrder;
   try {
     const document = JSON.parse(readFileSync(path, 'utf8'));
-    stored = parseAssignments(document);
-    order = searchOrder(document.search?.order ?? defaultOrder);
+    if (!record(document)) throw new Error('Invalid model assignments.');
+    const { search, ...assignments } = document;
+    stored = parseAssignments(assignments);
+    order = parseOrder(search);
     if (!stored) throw new Error('Invalid model assignments.');
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
@@ -80,22 +90,17 @@ export function openAssignments(path, initial) {
     const id = initial.memoryModel ?? defaultMemoryModel;
     if (!id) return;
     const exact = catalog.find(entry => entry.id === id);
-    if (exact) return supportsMemory(exact) ? exact : undefined;
-    // Legacy DREAM_MODEL values named a completions model, never a subscription.
-    if (id.includes(':')) return;
-    const matches = catalog.filter(entry => entry.model === id && memoryUrl(entry));
-    if (matches.length === 1 && supportsMemory(matches[0])) return matches[0];
+    return exact && supportsMemory(exact) ? exact : undefined;
   }
 
   function current(catalog) {
-    if (stored?.memory) return stored;
-    const chat = stored ? [] : catalog.filter(entry => entry.provider === initial.provider);
+    if (stored) return stored;
+    const chat = catalog.filter(entry => entry.provider === initial.provider);
     const preferred = chat.find(entry => entry.model === initial.model) ?? chat[0];
     const match = initialMemory(catalog, preferred);
     const memory = { models: match ? [match.id] : [], defaultModel: match?.id ?? null };
     const effort = match && memoryDefaultEffort(match);
     if (effort) memory.reasoningEffort = effort;
-    if (stored) return { ...stored, memory };
     return {
       chat: {
         models: chat.map(entry => entry.id),
@@ -116,12 +121,20 @@ export function openAssignments(path, initial) {
 
   function update(catalog, input, searchProviders, expectedRevision) {
     const previous = current(catalog);
-    if (expectedRevision !== undefined && expectedRevision !== assignmentRevision(previous)) {
+    if (typeof expectedRevision !== 'string' || !expectedRevision.trim()) {
+      throw new HttpError(400, 'Include the current assignmentRevision.');
+    }
+    if (expectedRevision !== assignmentRevision(previous)) {
       throw new HttpError(409, 'Model access changed. Reload settings before editing again.');
     }
-    const next = parseAssignments(input, previous.memory);
+    const next = parseAssignments(input);
     if (!next) throw new HttpError(400, 'Choose a default for each app that has models.');
-    const nextOrder = searchProviders === undefined ? order : searchOrder(searchProviders?.order);
+    const nextOrder = searchProviders === undefined ? order : parseOrder(searchProviders);
+    validate(catalog, next, previous);
+    persist(next, nextOrder);
+  }
+
+  function validate(catalog, next, previous) {
     const available = new Map(catalog.map(entry => [entry.id, entry]));
     const { defaultModel, reasoningEffort } = next.memory;
     const sameDefault = defaultModel === previous.memory.defaultModel && reasoningEffort === previous.memory.reasoningEffort;
@@ -142,7 +155,6 @@ export function openAssignments(path, initial) {
     if (available.size && !next.chat.models.some(id => available.has(id))) {
       throw new HttpError(400, 'Keep at least one available model assigned to Chat.');
     }
-    persist(next, nextOrder);
   }
 
   return {
@@ -153,11 +165,13 @@ export function openAssignments(path, initial) {
     order: () => order,
     updateOrder({ entries, unavailable }, value) {
       if (stored) return persist(stored, searchOrder(value));
-      // Older readers require Chat and Ambient in the file. Freeze defaults only from a complete snapshot.
+      // Freeze defaults only from a complete snapshot.
       if (unavailable.size) {
         throw new HttpError(400, 'Wait for the model catalogue to recover before the first save.');
       }
-      update(entries, current(entries), { order: value });
+      const defaults = current(entries);
+      validate(entries, defaults, defaults);
+      persist(defaults, searchOrder(value));
     },
     select(catalog, surface) {
       const selection = current(catalog)[surface];

@@ -8,7 +8,7 @@ import { ThreadStore } from '../dist/host/store.mjs';
 
 const event = (seq, type, data) => ({ seq, time: seq, type, data });
 const id = 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5';
-const task = { id, action: 'created', name: 'Briefing', prompt: 'Give me an update.', target: null,
+const task = { id, action: 'created', name: 'Briefing', prompt: 'Give me an update.', target: { kind: 'new_chat', title: 'Morning brief', organization: 'none', collectionId: null },
   schedule: { frequency: 'daily', timeZone: 'UTC', time: '10:01' }, nextRunAt: '2026-11-26T10:01:00.000Z', enabled: true };
 const call = event(2, 'tool/call', { callId: 'card', name: 'create_scheduled_task', arguments: '{}' });
 const result = (meta, isError = false, callId = 'card') =>
@@ -19,10 +19,10 @@ const view = events => project([event(0, 'turn/start', { turn: 'turn' }),
   { busy: false, canStop: false, draft: null, interactions: [] }).rows;
 
 test('a scheduled task tool result becomes a card that keeps only its display fields', () => {
-  const meta = { kind: 'chat-scheduled-task', task: { ...task, target: { kind: 'new_chat', title: 'Morning brief', organization: 'none', secret: 'PRIVATE' },
+  const meta = { kind: 'chat-scheduled-task', task: { ...task, target: { ...task.target, secret: 'PRIVATE' },
     schedule: { ...task.schedule, internal: 'PRIVATE' } } };
   const expected = { id, action: 'created', name: 'Briefing', prompt: 'Give me an update.',
-    target: { kind: 'new_chat', title: 'Morning brief', organization: 'none' }, schedule: task.schedule,
+    target: task.target, schedule: task.schedule,
     nextRunAt: '2026-11-26T10:01:00.000Z', enabled: true };
   const rows = view([call, result(meta)]);
   assert.deepEqual(rows.filter(row => row.role === 'scheduled'), [{ id: 3, role: 'scheduled', task: expected }]);
@@ -38,11 +38,12 @@ test('a scheduled task tool result becomes a card that keeps only its display fi
   const targetOf = value => view([call, result({ kind: 'chat-scheduled-task', task: { ...task, target: value } })])
     .find(row => row.role === 'scheduled').task.target;
   assert.deepEqual(targetOf({ ...filed, secret: 'PRIVATE' }), filed);
-  const { collectionId: _dropped, ...withoutId } = filed;
-  assert.deepEqual(targetOf({ ...filed, collectionId: 'not an id!' }), withoutId);
   // A failed call, another tool, and a malformed card show none.
   for (const events of [[call, result(meta, true)], [call, result(meta, false, 'other')],
     [call, result({ kind: 'chat-scheduled-task', task: { ...task, id: 'not an id' } })],
+    [call, result({ kind: 'chat-scheduled-task', task: { ...task, target: null } })],
+    [call, result({ kind: 'chat-scheduled-task', task: { ...task, schedule: null } })],
+    [call, result({ kind: 'chat-scheduled-task', task: { ...task, target: { ...filed, collectionId: 'not an id!' } } })],
     [call, result({ kind: 'chat-scheduled-task', task: { ...task, target: { kind: 'new_chat', title: 'Brief', organization: 'team' } } })],
     [event(2, 'tool/call', { callId: 'card', name: 'web_search', arguments: '{}' }), result(meta)]]) {
     assert.equal(view(events).some(row => row.role === 'scheduled'), false);
@@ -57,7 +58,7 @@ test('the default branch is the one the user opened last, else the original', t 
   const original = { id: 'original', sessionId: 's1', title: 'Original' };
   const edited = { id: 'edited', sessionId: 's2', title: 'Edited' };
   const regenerated = { id: 'regenerated', sessionId: 's3', title: 'Regenerate' };
-  store.save({ id: 'thread-1', title: 'One', branches: [original, edited, regenerated] });
+  store.save({ id: 'thread-1', title: 'One', branches: [original, edited, regenerated], membership: { source: 'manual', collectionId: null } });
   assert.equal(store.defaultBranch(store.get('thread-1')).id, 'original', 'a chat without a recorded preference opens its original branch');
   store.updateThread('thread-1', { branchId: 'regenerated' });
   assert.equal(store.defaultBranch(store.get('thread-1')).id, 'regenerated');

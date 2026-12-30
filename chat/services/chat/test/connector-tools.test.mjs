@@ -16,7 +16,8 @@ test('Chat connector tools use a scoped endpoint and expose only enabled source 
     async (url, options) => {
       assert.equal(options.headers.authorization, 'Bearer ' + 'x'.repeat(32));
       assert.equal(options.redirect, 'error');
-      if (url.pathname === '/internal/chat/v1/sources') return Response.json({sources: [gmail, calendar, {...gmail, id: 'disabled:mail', readEnabled: false, draftEnabled: false, allowAutoReply: false}]});
+      if (url.pathname === '/internal/chat/v1/sources') return Response.json({sources: [gmail, calendar, {...gmail, id: 'missing-provider', provider: undefined},
+        {...gmail, id: 'disabled:mail', readEnabled: false, draftEnabled: false, allowAutoReply: false}]});
       assert.equal(url.pathname, '/internal/chat/v1/actions');
       calls.push(JSON.parse(options.body));
       return Response.json({result: {messages: [], next_cursor: 'next'}});
@@ -121,7 +122,7 @@ test('Google Chat exposes the six read tools only for a permitted source and for
   const targets = plugin.tools.find(tool => tool.definition.name === 'connector_read_chat_messages').definition;
   await targets.execute({ source_id: source.id, message_id: 'spaces/example/messages/msg', context: 2 }, exec);
   assert.equal(calls[0].resourceId, 'spaces/example/messages/msg');
-  assert.equal(calls[0].input.context, 2);
+  assert.deepEqual(calls[0].input, { context: 2 });
   source.readEnabled = false;
   await assert.rejects(targets.execute({ source_id: source.id, message_id: 'spaces/example/messages/msg' }, exec), /enabled source/);
   assert.equal(calls.length, 1);
@@ -135,13 +136,13 @@ test('a draft-only agent can open and register a mailbox draft without a send to
   const refs = [];
   const plugin = createConnectorTools('http://connector.example.test', 'x'.repeat(32), () => run, async (_url, options) => {
     calls.push(JSON.parse(options.body));
-    return Response.json({ result: { draft: { draftId: 'native-id', subject: 'Editable draft', version: 'version-1' } } });
+    return Response.json({ result: { draftId: 'native-id', subject: 'Editable draft', version: 'version-1' } });
   }, ref => refs.push(ref));
   const tool = name => plugin.tools.find(item => item.definition.name === name);
   assert.equal(tool('connector_send_email_draft').when(run), false);
   assert.equal(tool('connector_read_email_draft').when(run), true);
   const result = await tool('connector_read_email_draft').definition.execute({ source_id: source.id, draft_id: 'native-id' }, exec);
-  assert.equal(JSON.parse(result).draft.version, 'version-1');
+  assert.equal(JSON.parse(result).version, 'version-1');
   assert.equal(calls[0].action, 'read_mail_draft');
   assert.equal(calls[0].resourceId, 'native-id');
   assert.deepEqual(refs, [{ accountId, draftId: 'native-id', title: 'Editable draft' }]);

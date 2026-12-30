@@ -31,15 +31,15 @@ export function outlookMailReader(call, summary) {
   }
 
   return {
-    async list({ query, from, subject, after, before, folder, unread, hasAttachment, size, cursor, legacyQuery }) {
+    async list({ query, from, subject, after, before, folder, unread, hasAttachment, size, cursor }) {
       const target = folder ? 'me/mailFolders/' + folder[1] + '/messages' : 'me/messages';
       const params = new URLSearchParams({ $top: String(size), $select: summaryFields });
-      if (folder?.[1] === 'drafts' && !legacyQuery && !query && !from && !subject && !after && !before &&
+      if (folder?.[1] === 'drafts' && !query && !from && !subject && !after && !before &&
           unread === undefined && hasAttachment === undefined) {
         params.set('$orderby', 'lastModifiedDateTime desc');
-      } else if (legacyQuery || query || from || subject) {
+      } else if (query || from || subject) {
         const received = (time, operator, shift = 0) => 'received' + operator + new Date(Date.parse(time) + shift).toISOString().slice(0, 10);
-        const search = legacyQuery || [
+        const search = [
           query && literal(query), from && 'from:' + literal(from), subject && 'subject:' + literal(subject),
           after && received(after, '>=', -86400000), before && received(before, '<=', 86400000),
           hasAttachment !== undefined && 'hasAttachment:' + hasAttachment,

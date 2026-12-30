@@ -1,3 +1,4 @@
+import { initializeSchema } from './sqlite-schema.mjs';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as yieldToIo } from 'node:timers/promises';
@@ -48,13 +49,13 @@ function start(db: DatabaseSync, embed: Embed, version: string, store: ThreadSto
   summaryFor?: SummaryFor) {
   // Keep generated summaries keyed by the entire safe answer, independently of the model and
   // recent window. Re-establish visibility through messagesFor before using any cache hit.
+  initializeSchema(db, `
+    CREATE TABLE model(version TEXT NOT NULL);
+    CREATE TABLE vectors(hash TEXT PRIMARY KEY, vector BLOB NOT NULL CHECK(length(vector) = ${vectorBytes}));
+    CREATE TABLE summaries(answer TEXT PRIMARY KEY, summary TEXT NOT NULL, original INTEGER NOT NULL CHECK(original IN (0,1)));
+  `, 1);
   db.exec(`
-    PRAGMA journal_mode = WAL;
     PRAGMA secure_delete = ON;
-    CREATE TABLE IF NOT EXISTS model(version TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS vectors(hash TEXT PRIMARY KEY, vector BLOB NOT NULL CHECK(length(vector) = ${vectorBytes}));
-    DROP TABLE IF EXISTS selections;
-    CREATE TABLE IF NOT EXISTS summaries(answer TEXT PRIMARY KEY, summary TEXT NOT NULL);
     CREATE TEMP TABLE chunks(
       generation INTEGER NOT NULL, hash TEXT, id INTEGER, time INTEGER, role TEXT, body TEXT, excerpt TEXT, answer TEXT
     );
@@ -68,15 +69,8 @@ function start(db: DatabaseSync, embed: Embed, version: string, store: ThreadSto
       INSERT OR IGNORE INTO discarded SELECT OLD.answer WHERE OLD.answer IS NOT NULL;
     END;
   `);
-  // Persist a positive fallback decision, not another copy of the long answer. A
-  // missing or old invalid summary must never authorize embedding historical prose.
-  if (!db.prepare('PRAGMA table_info(summaries)').all().some(column => column.name === 'original')) {
-    db.exec('ALTER TABLE summaries ADD COLUMN original INTEGER NOT NULL DEFAULT 0');
-  }
-  // Legacy caches include assistant full-text vectors, even under the same embedding model.
-  if (db.prepare('PRAGMA user_version').get()?.user_version !== 1 ||
-      db.prepare('SELECT version FROM model').get()?.version !== version) {
-    db.exec('BEGIN; DELETE FROM vectors; DELETE FROM model; PRAGMA user_version = 1;');
+  if (db.prepare('SELECT version FROM model').get()?.version !== version) {
+    db.exec('BEGIN; DELETE FROM vectors; DELETE FROM model;');
     db.prepare('INSERT INTO model VALUES (?)').run(version);
     db.exec('COMMIT');
   }

@@ -5,7 +5,7 @@ import { createModelSelector } from './model.mjs';
 import { searchProviders } from './search-providers.mjs';
 import { registerProviderTools } from './provider-tools.mjs';
 import { attachmentBlocks, attachmentContext, fileAttachmentContext } from './attachments.mjs';
-import { createAmbientExecution, NATIVE_TOOL } from './execution.mjs';
+import { createAmbientExecution, deliveredFile, NATIVE_TOOL } from './execution.mjs';
 import { dreamSection, dreamSnapshot, retireDreams } from './dream.mjs';
 
 const nonempty = { type: 'string', required: true };
@@ -30,7 +30,6 @@ function expected(message) {
   return Object.assign(new Error(message), { expected: true });
 }
 
-const sourceProvider = source => source?.provider ?? 'outlook';
 
 const childTools = new Set([
   'artifact_search', 'artifact_read', 'chat_list_project', 'search_chats', 'read_chat_excerpt',
@@ -68,9 +67,9 @@ function eventPayload(event, mailContext) {
     data = metadata;
   }
   const refs = event?.eventType === 'chat.message.created' ? {
-    conversationId: event.data?.conversationId ?? event.data?.space,
-    messageId: event.resourceId,
-    threadId: event.data?.threadId ?? event.data?.thread,
+    conversationId: data?.conversationId,
+    messageId: data?.messageId,
+    threadId: data?.threadId,
   } : {};
   return { type: event?.eventType, date: event?.occurredAt, resourceId: event?.resourceId, ...refs, serializedData: JSON.stringify(data) };
 }
@@ -115,8 +114,6 @@ export function buildRunInstruction({ assistant, run, instruction, source, avail
     'Display order and product do not resolve conflicts. Match the project, branch and environment; distinguish requirements and plans from verified tests and deployments. Use applicable corrections and observation dates. If unresolved, ask or verify.',
     'Before any automatic action, verify the current target state and require independent authorization from the user-authored task and tool permissions.',
     'Use calendar write tools only for explicitly requested personal appointments.',
-    'For saved tasks using connector_list_chat_spaces or connector_read_chat_message, use connector_list_conversations or connector_read_chat_messages.',
-    'If a saved task asks for read_gmail_mail or read_outlook_mail, use connector_read_mail. For search_gmail_mail or search_outlook_mail, use connector_search_mail.',
     ...(run.kind === 'message' ? [
       'The user sees only the messages you send with the message tool. Your other output text is private: intermediate text between tool calls and your final answer are not shown to the user.',
       'Before your first tool call, send a short first message with message (final=false) saying that you have started and what you are about to do.',
@@ -135,21 +132,21 @@ export function buildRunInstruction({ assistant, run, instruction, source, avail
     source?.kind === 'chat' ? 'Google Chat is read-only. Use the event conversationId, messageId and threadId when available. Read the triggering message with context or read its thread for more background.' : '',
     !source ? 'When the task asks to use a connector, select a source by its exact ID. If there is no unambiguous account choice, ask the user. Mail can be sent only from a source that lists sendEmail, and only when the trusted task asks for it.' : '',
     'Assistant name: ' + JSON.stringify(assistant.name),
-    source ? 'Connector account: ' + JSON.stringify({ id: source.accountId, label: source.accountLabel ?? source.label,
-      email: source.email, sourceId: source.id, sourceKind: source.kind, provider: sourceProvider(source) }) :
+    source ? 'Connector account: ' + JSON.stringify({ id: source.accountId, label: source.accountLabel,
+      email: source.email, sourceId: source.id, sourceKind: source.kind, provider: source.provider }) :
       'Available connector sources: ' + JSON.stringify(availableSources.map((item) =>
-        ({id: item.id, label: item.label, kind: item.kind, provider: sourceProvider(item), read: item.readEnabled !== false,
+        ({id: item.id, label: item.label, kind: item.kind, provider: item.provider, read: item.readEnabled === true,
           draft: item.kind === 'mail' && item.draftEnabled === true, editCalendar: item.calendarWrite === true && calendarAuthorized === true,
           sendEmail: item.kind === 'mail' && item.allowAutoReply === true && sendAuthorized}))),
     source?.kind !== 'mail' ? 'Mail sending: ' + (sendAuthorized && availableSources.some(item => item.kind === 'mail' && item.allowAutoReply === true)
       ? 'enabled for the sources that list sendEmail. Send a message, a reply, a forward, or an existing draft only when the trusted task text asks for it.'
       : 'unavailable.') : '',
-    source?.kind === 'calendar' ? 'Calendar reading: ' + (source.readEnabled !== false ? 'enabled' : 'disabled') +
+    source?.kind === 'calendar' ? 'Calendar reading: ' + (source.readEnabled === true ? 'enabled' : 'disabled') +
       '. Calendar editing: ' + (source.calendarWrite && calendarAuthorized ? 'enabled for the trusted task' : 'unavailable') + '.' : '',
     calendarAuthorized ? 'Calendar editing is available for these calendar source IDs: ' +
       JSON.stringify(availableSources.filter(item => item.calendarWrite === true).map(item => item.id)) + '.' : '',
     source?.kind === 'mail' ? [
-      'Mail reading: ' + (source.readEnabled !== false ? 'enabled' : 'unavailable') +
+      'Mail reading: ' + (source.readEnabled === true ? 'enabled' : 'unavailable') +
         '. Saving or editing drafts: ' + (source.draftEnabled === true ? 'enabled' : 'unavailable') + '.',
       'Account mail sending setting for Ambient: ' + (source.allowAutoReply ? 'enabled' : 'disabled') + '.',
       sendAuthorized ? 'The configured task authorizes connector_send_email for this event: a reply, a reply to all, a forward, a new message, or an existing draft. A reply or forward uses this exact message ID: ' + JSON.stringify(run.event?.resourceId) + '.'
@@ -201,10 +198,6 @@ export function createAmbientDriver(ctx) {
   const owners = new Map();
   const cooldowns = searchProviders(ctx.home);
   const projected = process.env.AMBIENT_MODEL_PROJECTION ? () => select.search() : undefined;
-  const fileIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-  // HTTP header values must remain ASCII; JSON.parse restores the original name.
-  const sourceHeader = (assistantId, assistantName) => JSON.stringify({ assistantId, assistantName })
-    .replace(/[^\x00-\x7f]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
   // A generated image joins the shared library through the same delivery path as execution outputs,
   // then becomes a card in the Assistant conversation.
   async function deliverImage(name, data, signal, agentId) {
@@ -218,17 +211,16 @@ export function createAmbientDriver(ctx) {
         'content-type': 'application/octet-stream',
         'x-fairy-file-name': name,
         'x-fairy-output': encodeURIComponent(JSON.stringify({ name })),
-        'x-fairy-file-source': sourceHeader(turn.run.assistantId, turn.assistant.name),
+        'x-fairy-file-producer': 'imagegen',
       },
       body: data,
       redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(10 * 60_000)]),
     });
     if (!response.ok) throw new Error('The generated image could not be stored in the shared library.');
-    const file = await response.json();
-    if (!fileIdPattern.test(file?.id)) throw new Error('The shared library returned an invalid file.');
-    turn.delivered?.([file.id]);
-    return file.id;
+    const file = await deliveredFile(response);
+    turn.delivered?.([file.revisionId]);
+    return file.revisionId;
   }
   const providers = registerProviderTools(ctx, cooldowns, deliverImage, projected);
   // Recover any unexpired reports left by a previous process.
@@ -254,11 +246,10 @@ export function createAmbientDriver(ctx) {
       if (!base) throw new Error('The Chat service is not configured.');
       return new URL(path, base).toString();
     },
-    logger: ctx.logger,
   }) : undefined;
   const sourcesFor = turn => turn.source ? [turn.source] : turn.availableSources;
-  const canUse = (turn, kind, provider = 'outlook') => sourcesFor(turn)
-    .some(item => item.kind === kind && sourceProvider(item) === provider && item.readEnabled !== false);
+  const canUse = (turn, kind, provider) => sourcesFor(turn)
+    .some(item => item.kind === kind && item.provider === provider && item.readEnabled === true);
   const canWriteCalendar = turn => turn.calendarAuthorized && turn.availableSources.some(item => item.calendarWrite === true);
   const eventFields = { subject: nonempty, start: nonempty, end: nonempty, source_id: optional };
 
@@ -497,7 +488,7 @@ export function createAmbientDriver(ctx) {
       (turn, args) => turn.searchAmbientMessages(args), turn => typeof turn.searchAmbientMessages === 'function'),
     ...scheduledTaskTools(),
     tool('list_code_computers', 'Find available Code computers, or get workspace IDs for one computer. Device and workspace IDs must come from the returned catalog.', { device_id: optional },
-      (turn, args, exec) => turn.codeTargets(args.device_id, exec.signal)),
+      (turn, args, exec) => turn.codeTargets(args.device_id, exec.signal), turn => !!turn.codeTargets),
     tool('delegate_task', 'Send a user-authorized request to Chat or Code. Find the target first: list_code_computers for Code, chat_list_project and search_chats for an existing Chat. Returns an asynchronous receipt that confirms queueing, not completion; read it later with delegation_status. Chat mode defaults to notice without starting a model turn. Set Chat mode request only when the task explicitly asks Chat to analyze or respond. Use Code IDs from the device/workspace catalog.',
       { module: { type: 'string', enum: ['chat', 'code'], required: true }, instruction: nonempty,
         mode: { type: 'string', enum: ['notice', 'request'] }, thread_id: optional, branch_id: optional,
@@ -517,7 +508,6 @@ export function createAmbientDriver(ctx) {
           // The workspace is this Assistant's, and a delivered file is shown in this conversation.
           const value = await execution.tool.execute(args, exec, {
             assistantId: turn.run.assistantId,
-            assistantName: turn.assistant.name,
             live: () => active.get(exec.agent.id) === turn,
             artifactAction: turn.artifactAction,
           });
@@ -534,8 +524,7 @@ export function createAmbientDriver(ctx) {
         output: executionOutput,
         async execute(args, exec) {
           const turn = activeTurn(exec, execution.python.name);
-          const value = await execution.python.run({ assistantId: turn.run.assistantId, assistantName: turn.assistant.name },
-            args, exec.signal);
+          const value = await execution.python.run(args, exec.signal);
           if (value.fileIds.length) turn.delivered(value.fileIds);
           return value;
         },
@@ -543,9 +532,9 @@ export function createAmbientDriver(ctx) {
       enabled: () => true,
     }] : []),
     tool('connector_sources', connectorDescriptions.connector_sources, {},
-      turn => (isChild(turn) ? sourcesFor(turn).filter(item => item.readEnabled !== false) : turn.availableSources).map(item => ({
-        id: item.id, kind: item.kind, provider: sourceProvider(item), label: item.label, email: item.email,
-        read: (!turn.source || item.id === turn.source.id) && item.readEnabled !== false,
+      turn => (isChild(turn) ? sourcesFor(turn).filter(item => item.readEnabled === true) : turn.availableSources).map(item => ({
+        id: item.id, kind: item.kind, provider: item.provider, label: item.label, email: item.email,
+        read: (!turn.source || item.id === turn.source.id) && item.readEnabled === true,
         draft: !isChild(turn) && (!turn.source || item.id === turn.source.id) && item.kind === 'mail' && item.draftEnabled === true,
         sendEmail: (!turn.source || item.id === turn.source.id) && item.kind === 'mail' && item.allowAutoReply === true && turn.sendAuthorized === true,
         editCalendar: item.calendarWrite === true && canWriteCalendar(turn),
@@ -591,7 +580,7 @@ export function createAmbientDriver(ctx) {
     tool('connector_list_calendar', connectorDescriptions.connector_list_calendar,
       { start: optional, end: optional, source_id: optional },
       (turn, args, exec) => connectorAction(turn, 'list_calendar', { start: args.start, end: args.end }, exec, undefined, args.source_id, 'outlook'),
-      turn => canUse(turn, 'calendar')),
+      turn => canUse(turn, 'calendar', 'outlook')),
     tool('connector_create_calendar_event', connectorDescriptions.connector_create_calendar_event,
       eventFields, (turn, { source_id, ...event }, exec) => connectorAction(turn, 'create_calendar_event', event, exec, undefined, source_id, 'outlook'),
       canWriteCalendar),

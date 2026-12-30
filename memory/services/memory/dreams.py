@@ -24,31 +24,45 @@ GLOBAL_SPACES = ("chat:global", "ambient:global")
 OTHER_WAIT_SECONDS = 5
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS preferences (
+CREATE TABLE preferences (
     id INTEGER PRIMARY KEY CHECK (id=1), content TEXT NOT NULL, revision INTEGER NOT NULL
 );
-INSERT OR IGNORE INTO preferences VALUES (1, '', 0);
-CREATE TABLE IF NOT EXISTS spaces (id TEXT PRIMARY KEY, day INTEGER);
-CREATE TABLE IF NOT EXISTS receipts (role TEXT, digest BLOB, PRIMARY KEY(role, digest));
-CREATE TABLE IF NOT EXISTS routes (thread TEXT PRIMARY KEY, destination TEXT);
-CREATE TABLE IF NOT EXISTS pending (
+INSERT INTO preferences VALUES (1, '', 0);
+CREATE TABLE spaces (id TEXT PRIMARY KEY, day INTEGER);
+CREATE TABLE receipts (role TEXT, digest BLOB, PRIMARY KEY(role, digest));
+CREATE TABLE routes (thread TEXT PRIMARY KEY, destination TEXT);
+CREATE TABLE pending (
     id INTEGER PRIMARY KEY AUTOINCREMENT, space TEXT, thread TEXT, branch TEXT,
     title TEXT, at INTEGER, user TEXT, assistant TEXT
 );
-CREATE INDEX IF NOT EXISTS pending_space ON pending(space, at);
-CREATE INDEX IF NOT EXISTS pending_thread ON pending(thread);
-CREATE TABLE IF NOT EXISTS topics (
+CREATE INDEX pending_space ON pending(space, at);
+CREATE INDEX pending_thread ON pending(thread);
+CREATE TABLE topics (
     id TEXT PRIMARY KEY, space TEXT, title TEXT, normalized TEXT, content TEXT, at INTEGER,
     timeline TEXT, refresh_at INTEGER, UNIQUE(space, normalized)
 );
-CREATE TABLE IF NOT EXISTS project_tasks (
+CREATE TABLE project_tasks (
     space TEXT PRIMARY KEY, device TEXT NOT NULL, task TEXT NOT NULL, expires INTEGER
 );
-CREATE TABLE IF NOT EXISTS changes (
+CREATE TABLE changes (
     id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT, child TEXT REFERENCES topics(id) ON DELETE CASCADE,
     UNIQUE(target, child)
 );
 """
+
+
+def _schema(db):
+    return db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").fetchall()
+
+
+def _check_database(path):
+    # Use SQLite’s own stored DDL as the contract, including indexes and constraints.
+    with closing(sqlite3.connect(":memory:")) as reference, \
+            closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+        reference.executescript(SCHEMA)
+        db.execute("BEGIN")
+        if _schema(db) != _schema(reference) or not db.execute("SELECT 1 FROM preferences WHERE id=1").fetchone():
+            raise ValueError("DREAM_DB_PATH must name a new or current notebook database")
 
 
 class ProjectConflict(RuntimeError):
@@ -336,15 +350,11 @@ class DreamStore:
         self.schedule_changed = threading.Event()
         self._lock = threading.Lock()
         self._running = set()
-        with self._db() as db:
-            # A cold cutover must never attach the new writer to another SQLite store.
-            if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' LIMIT 1").fetchone():
-                columns = {row[1] for row in db.execute("PRAGMA table_info(topics)")}
-                if "muted" in columns and db.execute("SELECT 1 FROM topics WHERE muted IS NOT 0").fetchone():
-                    raise ValueError("DREAM_DB_PATH contains muted topics; use a new Dream database")
-                if "kind" in columns or not {"id", "space", "title", "content", "normalized", "at"} <= columns:
-                    raise ValueError("DREAM_DB_PATH must name a new or current notebook database")
-            db.executescript(SCHEMA)
+        if self.path.exists() and self.path.stat().st_size:
+            _check_database(self.path)
+        else:
+            with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+                db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
 
     @contextmanager
     def _db(self, write=False):

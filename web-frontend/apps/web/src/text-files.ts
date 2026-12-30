@@ -30,10 +30,7 @@ const binaryNames = new Set([
 ]);
 
 export type FileKind = 'markdown' | 'text' | 'binary' | 'unknown';
-// What the Chat service can name a file as, and what the page shows a file as: the kind the service states, or the
-// kind the page works out from the name and type of a file where an older service states none.
 export type PreviewKind = 'pdf' | 'office' | 'image' | 'audio' | 'video' | 'text' | 'unknown';
-export type FilePreview = PreviewKind | 'binary';
 export type TextEncoding = 'utf-8' | 'utf-16le' | 'utf-16be';
 const previewKinds = new Set<PreviewKind>(['pdf', 'office', 'image', 'audio', 'video', 'text', 'unknown']);
 
@@ -53,7 +50,6 @@ export function fileKind(name: string, mediaType?: string): FileKind {
   if (textNames.has(extension)) return 'text';
   if (type === 'text/markdown') return 'markdown';
   if (type && (type.startsWith('text/') || textTypes.has(type))) return 'text';
-  if (textNames.has(extension)) return 'text';
   if (binaryNames.has(extension)) return 'binary';
   return 'unknown';
 }
@@ -64,28 +60,6 @@ export function isMarkdown(name: string, mediaType?: string) {
 
 export function declaredPreviewKind(value: unknown): PreviewKind | undefined {
   return typeof value === 'string' && previewKinds.has(value as PreviewKind) ? value as PreviewKind : undefined;
-}
-
-// What the page shows a file as when the service states no preview kind (older data): its type first, then the name
-// that says which document it is, and what its name and type say about text.
-function namedPreview(name: string, mediaType?: string): FilePreview {
-  const type = mediaType?.split(';')[0].trim();
-  if (type?.startsWith('image/')) return 'image';
-  if (type?.startsWith('audio/')) return 'audio';
-  if (type?.startsWith('video/')) return 'video';
-  if (type === 'application/pdf' || /\.pdf$/i.test(name)) return 'pdf';
-  if (/\.(docx|xlsx|pptx)$/i.test(name)) return 'office';
-  const kind = fileKind(name, mediaType);
-  return kind === 'markdown' || kind === 'text' ? 'text' : kind === 'binary' ? 'binary' : 'unknown';
-}
-
-// What the page shows a file as. The service states the kind where it knows it; a kind the service calls unknown is
-// read by the page to see whether it is text, also where the name reads like that of a binary file.
-export function filePreview(name: string, mediaType?: string, previewKind?: unknown): FilePreview {
-  const stated = declaredPreviewKind(previewKind);
-  if (stated && stated !== 'unknown') return stated;
-  const named = namedPreview(name, mediaType);
-  return stated === 'unknown' && named === 'binary' ? 'unknown' : named;
 }
 
 const binaryControls = /[\u0000-\u0008\u000b\u000e-\u001f\u007f-\u009f]/u;

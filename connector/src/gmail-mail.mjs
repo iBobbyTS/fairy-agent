@@ -40,14 +40,14 @@ function summary(value) {
 
 export function gmailMailReader(call, email) {
   const project = value => summary({ ...value, accountEmail: email });
-  async function list({ query, from, subject, after, before, folder, unread, hasAttachment, size, cursor, legacyToken, legacyQuery }) {
+  async function list({ query, from, subject, after, before, folder, unread, hasAttachment, size, cursor }) {
     const drafts = folder?.[1] === 'drafts';
-    const q = legacyQuery || [query && literal(query), from && 'from:' + literal(from), subject && 'subject:' + literal(subject),
+    const q = [query && literal(query), from && 'from:' + literal(from), subject && 'subject:' + literal(subject),
       !drafts && folder?.[0], after && 'after:' + (Math.floor(Date.parse(after) / 1000) - 1),
       before && 'before:' + Math.ceil(Date.parse(before) / 1000),
       unread !== undefined && (unread ? 'is:unread' : 'is:read'),
       hasAttachment !== undefined && (hasAttachment ? 'has:attachment' : '-has:attachment')].filter(Boolean).join(' ');
-    const params = { q, maxResults: size, pageToken: cursor ?? legacyToken };
+    const params = { q, maxResults: size, pageToken: cursor };
     if (drafts) {
       const result = await call('drafts', params);
       const messages = await Promise.all((result.drafts ?? []).map(async item => {

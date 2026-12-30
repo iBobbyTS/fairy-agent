@@ -41,7 +41,9 @@ platform-docs/local-stack/fairy-stack.sh features --planned --json # 用稳定 I
 
 从[配置模板](../config/features.example.yaml)创建 `platform-docs/config/features.local.yaml`，在 `switches` 下设置布尔项。预览后运行 `up` 生效。以下配置只用于本机，不修改 NAS。
 
-- **语义检索**：将可信的 HTTPS `CHAT_PROJECT_EMBEDDING_URL` 和可选 `CHAT_PROJECT_EMBEDDING_MODEL` 写入 `.fairy-stack/local.env`。密钥来自根 `.env` 的开发组。启用项目资料检索后，还可分别开启 `chat.file-search`、`chat.history-search`。这些配置会向模型服务发送查询和[既有内容](../../chat/services/chat/README.md#L190)，包括旧分支；先确认隐私范围和费用。Chat 的 AI 搜索和 Agent 的语义查找需要 `chat.history-search`。历史向量只使用标题、用户可见消息与助手摘要；首次启用新版索引会重建派生向量，未启用不影响关键词搜索。
+- **语义检索**：将可信的 HTTPS `CHAT_PROJECT_EMBEDDING_URL` 和可选的 `CHAT_PROJECT_EMBEDDING_MODEL` 写入 `.fairy-stack/local.env`。密钥来自根 `.env` 的开发组。启用项目资料检索后，可分别开启 `chat.file-search`、`chat.history-search`。
+  - **启用前确认外发范围和费用。** 查询和已有内容都可能发送到向量服务。文件检索包括附件与交付物的名称和提取文本、文档标题和正文、邮件草稿标题。历史检索包括归档会话与历史分支中的标题、可见用户消息、助手摘要，以及符合条件的短答或摘要失败后经过过滤的回复正文。详见 [Chat 存储与检索](../../chat/services/chat/README.md#storage-search-and-versioning)。
+  - Chat 的 AI 搜索和会话语义检索需要 `chat.history-search`。空索引可从当前可见内容建立；结构不匹配的历史索引不会自动转换，语义检索不可用时可另发 `exact_text` 请求。
 - **断点续传**：没有 Access 身份的本机测试需在私有 YAML 中同时指定 `chat.resumable: true` 和 `chat.local-uploads: true`。后者仅在本机叠加层生效，不接受 Shell 或旧环境文件单独开启。仅在可信本机使用，不对局域网发布端口或转发到公网。
 - **隔离执行器**：私有 YAML 显式设置 `chat.exec` 和/或 `ambient.exec` 为 `true`。首次启动会构建任务镜像，并通过 `colima ssh` 在 `fairy` 虚拟机内以 root 设置独立的临时 systemd 服务和 ext4 稀疏工作盘。每端一个槽、1 GiB 工作盘和 1 GiB 总输入上限，仅挂载本端 Unix socket。任务断网，不使用 VMM 全局转发规则；构建可联网。探针失败时中止，不回退到宿主执行。`down` 停止受管执行器并保留卷与工作盘。虚拟机重启后重新执行 `up`。
 - **Code 委派**：在 `.fairy-stack/local.env` 配置 `FAIRY_CODE_URL=http://host.lima.internal:8790` 和独立随机 `FAIRY_CODE_TOKEN`，按[本机设备格式](../../web-frontend/README.md#local-code-delegation-optional)创建 `.fairy-stack/code-devices.json`（0600）。`up` 管理 Mac 回环网关，`status` 检查进程。只转交已受信设备的 DSH 注册工作区；生产 VPC 绑定不会自动出现在本机。
@@ -80,11 +82,11 @@ platform-docs/local-stack/fairy-stack.sh features --planned --json # 用稳定 I
 
 单仓根目录 `.env`（0600）的字段和生产同步命令见[凭据分发](../docs/release.md#凭据分发)。本机只读取开发组和共享 OAuth 客户端。每次启动按 Compose 模板重新生成各项目的私有 env 文件。已有 Portal 进程首次切换到 localhost 回调时用 `restart`。开发端用 `http://localhost:8780` 注册回调，原有 127.0.0.1 入口也可用。
 
-首次运行默认生成 `<单仓根>/.fairy-stack/local.env`（权限 0600，不进 Git），已有文件缺少 `FAIRY_CHAT_CONNECTOR_TOKEN` 时补一个独立随机值供 Chat 与 Connector 共用。可用 `FAIRY_STACK_HOME` 指定本机状态目录的绝对路径。
+首次运行默认生成 `<单仓根>/.fairy-stack/local.env`（权限 0600，不进 Git），Chat 和 Connector 共用独立的 `FAIRY_CHAT_CONNECTOR_TOKEN`。已有配置缺少必需令牌或整组 Dream 角色字段时启动失败，不追加、不轮换。可用 `FAIRY_STACK_HOME` 指定本机状态目录的绝对路径。
 
 - `MODEL_ADMIN_TOKEN`、`FAIRY_INTEROP_TOKEN`、`MODEL_SERVICE_TOKEN`：自动生成的随机值。`MODEL_SERVICE_TOKEN` 供 Chat 和 Ambient 向 Model management 上报搜索供应商的冷却。
-- `up`、`build`、`restart` 对全新或完全没有 [Dream](../docs/dream-interface.md) 角色字段的设置，首次生成三个独立随机令牌 `DREAM_CHAT_TOKEN`、`DREAM_AMBIENT_TOKEN`、`DREAM_CODE_TOKEN`。已有任一字段（含空值）则不补齐、不轮换。Chat 和 Ambient 各自只收到本端令牌；Code 设备需单独配置。清空某端令牌可停用该端；要关闭 Dream，保留三行并将值清空，再执行 `up`，脚本停止 Memory、保留数据卷，其他服务照常启动。不要删除全部三行，否则下次启动将重新初始化。
-- 未保存指派时默认精确选择订阅 `openai-codex:gpt-6.3-astra`、优先 `high`。需先在 Model Management 完成 Codex 登录。已有指派（含关闭）优先；可在 Settings → Model 的 Memory 列更改模型和推理档位。原先显式 `MODEL_SEED_MEMORY_FROM_CHAT=1` 仍适用；独立部署无投影时才用 `DREAM_API_URL`、`DREAM_MODEL`、`DREAM_API_KEY`。
+- 仅创建全新设置时，生成三个独立的 [Dream](../docs/dream-interface.md) 角色令牌 `DREAM_CHAT_TOKEN`、`DREAM_AMBIENT_TOKEN`、`DREAM_CODE_TOKEN`。已有任一字段（含空值）则不补齐、不轮换。Chat 和 Ambient 各自只收到本端令牌；Code 设备需单独配置。清空某端令牌可停用该端；要关闭 Dream，保留三行并将值清空，再执行 `up`，脚本停止 Memory、保留数据卷，其他服务照常启动。不要删除全部三行。
+- 未保存指派时默认精确选择订阅 `openai-codex:gpt-6.3-astra`、优先 `high`。需先在 Model Management 完成 Codex 登录。已有指派（含关闭）优先；可在 Settings → Model 的 Memory 列更改模型和推理档位。显式 `MODEL_SEED_MEMORY_FROM_CHAT=1` 可从 Chat 初始化；独立部署无投影时才用 `DREAM_API_URL`、`DREAM_MODEL`、`DREAM_API_KEY`。
 - `CONNECTOR_ENCRYPTION_KEY`：自动生成。修改后 Connector 已加密的数据无法读取。
 - `MODEL_DEFAULT_PROVIDER`：Model management 首次启动时分配给 Chat 的模型来源，留空用服务默认值。之后在 Portal 的 Settings → Model 里调整。
 - `MODEL_DEFAULT_MEMORY_MODEL` 可指定完整目录 ID，优先于从 Chat 初始化；显式空值关闭初始化。

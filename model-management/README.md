@@ -25,8 +25,8 @@ Run `npm start` with private, writable directories. For local use, bind to `127.
 | `MODEL_SERVICE_TOKEN` | Optional separate Chat/Ambient bearer with the same constraints. Without it global failure reporting returns 503. |
 | `OPENCODE_GO_API_KEY`, `DEEPSEEK_API_KEY` | Nonempty values overwrite the same-named API key references on startup. |
 | `MODEL_DEFAULT_PROVIDER`, `MODEL_DEFAULT_MODEL` | Initial Chat provider and preferred upstream model. Defaults to OpenCode Go and `deepseek-v4.1-flash` (`deepseek-flash` for `deepseek-official`). Ambient starts empty. |
-| `MODEL_DEFAULT_MEMORY_MODEL` | Initial Memory catalogue ID. Unset defaults to `openai-codex:gpt-6.3-astra`. An explicitly empty value disables it. A qualified ID must match exactly; an unmatched ID selects nothing. For migration, a bare `DREAM_MODEL` can also resolve to a unique compatible completions model, never to a subscription. Saved choices, including empty, always win. |
-| `MODEL_SEED_MEMORY_FROM_CHAT` | `1` seeds a new configuration from the exact compatible initial Chat default instead of Codex, only when `MODEL_DEFAULT_MEMORY_MODEL` is unset. This does not populate legacy assignment files. |
+| `MODEL_DEFAULT_MEMORY_MODEL` | Initial Memory catalogue ID. Unset defaults to `openai-codex:gpt-6.3-astra`. An explicitly empty value disables it. Only an exact catalogue ID selects a model; a provider model name alone is not an alias. Saved choices, including empty, always win. |
+| `MODEL_SEED_MEMORY_FROM_CHAT` | `1` seeds a new configuration from the exact compatible initial Chat default instead of Codex, only when `MODEL_DEFAULT_MEMORY_MODEL` is unset. |
 | `MODEL_CHAT_OUTPUT_DIR`, `MODEL_AMBIENT_OUTPUT_DIR`, `MODEL_MEMORY_OUTPUT_DIR` | Three distinct directories; defaults `/projections/chat`, `/projections/ambient`, `/projections/memory`. |
 | `MODEL_BIND`, `MODEL_PORT` | HTTP listener, defaults `0.0.0.0:8782`. |
 | `MODEL_CATALOG_RETRY_MS`, `MODEL_PANEL` | Initial publication/catalogue retry delay (30000 ms, doubled on further failures to at most five minutes) and optional panel path (default `web/dist/panel.js`). |
@@ -45,18 +45,18 @@ Use `Authorization: Bearer <token>` and `Content-Type: application/json` for wri
 | --- | --- | --- |
 | `GET /health` | None | 503 before publication or while saved configuration is not applied. |
 | `GET /v1/settings` | Admin | `{catalog, providers:[{id,name}], assignments:{chat,ambient,memory}, assignmentRevision, searchProviders:{order,items:[{id,name,available,unavailableUntil}]}, applied}`. Providers are read-only. |
-| `PATCH /v1/settings` | Admin | Returns the same shape as GET. Send `{assignments}` with optional `assignmentRevision` and/or `searchProviders:{order}`, only `{searchProviders:{order}}`, or only `{retryPublish:true}`. |
+| `PATCH /v1/settings` | Admin | Returns the same shape as GET. Send `{assignments,assignmentRevision}` with optional `searchProviders:{order}`, only `{searchProviders:{order}}`, or only `{retryPublish:true}`. |
 | `POST /v1/search-providers/unavailable` | Service | `{provider:"codex" or "deepseek",until:epoch_ms}`. Returns `{search}` after persisting the latest deadline and republishing. Missing/invalid bearer: 401. No service token configured: 503. |
 | `POST /v1/providers` | Removed | 404. Provision credentials at deployment. |
 | `GET, HEAD /panel.js` | Admin | Standalone Model settings bundle exporting `mountModelSettings`. |
 
 ### Saving settings
 
-Each assignment is `{models:[id,...],defaultModel:id|null}`; nonempty selections require a selected default. Chat needs an available model when the catalogue is nonempty. A request containing `assignments` always goes through assignment validation, even when it also changes search. Send the opaque `assignmentRevision` from GET with assignment edits; an intervening assignment change returns 409 without saving either change. Legacy full PATCH requests without a revision remain unconditional. Omitting `searchProviders` preserves the latest order.
+Each assignment is `{models:[id,...],defaultModel:id|null}`; nonempty selections require a selected default. Chat needs an available model when the catalogue is nonempty. A request containing `assignments` always goes through assignment validation, even when it also changes search. Send the opaque `assignmentRevision` from GET with assignment edits; an intervening assignment change returns 409 without saving either change. A missing revision or missing Chat, Ambient or Memory assignment returns 400 without saving. Omitting `searchProviders` preserves the latest order.
 
 Dream and chat summaries use the Memory default. In Model access, check the desired model under Memory, choose its default and select Dream reasoning effort. The catalogue marks `memorySupported` for signed-in Codex models and compatible chat-completions routes with a valid positive integer `contextWindow` from the resolved model. Optional `assignments.memory.reasoningEffort` must match an `efforts[].id` of that default, not just another selected model. `memoryDefaultEffort` prefers `high`, then an available model default. No effort selector appears for models without selectable efforts. Changing the default resets the effort; clearing all Memory models disables the assignment.
 
-For a search-only edit omit `assignments` entirely. The service preserves the latest saved assignments, even when a selected Memory model cannot currently be enumerated. If there is **no assignment file yet**, the first save requires a healthy catalogue and validates and saves the automatic defaults alongside the order so older servers can still read the file. An incomplete catalogue returns 400 without creating the file. Search-only edits to an existing legacy file do not materialize its missing Memory field. A publication retry uses the latest saved settings, not the panel snapshot.
+For a search-only edit omit `assignments` entirely. The service preserves the latest saved assignments, even when a selected Memory model cannot currently be enumerated. If there is **no assignment file yet**, the first save requires a healthy catalogue and validates and saves the automatic defaults alongside the order. An incomplete catalogue returns 400 without creating the file. Existing files must include `chat`, `ambient`, `memory` and `search.order`; an incomplete file prevents startup and is not rewritten. A publication retry uses the latest saved settings, not the panel snapshot.
 
 ### Search and authorization
 

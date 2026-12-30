@@ -16,7 +16,7 @@ The Python entry point (`python3 -m memory` from this directory) defaults to `12
 
 ## Storage and scheduling
 
-`DREAM_DB_PATH` is the SQLite file itself: `/data/dream.sqlite3` in the image, `data/dream.sqlite3` by default outside it. Start with a fresh database. Earlier source-linked notebook databases are not accepted. Preserve them and point the service at a fresh location. No old store, outbox or transcript is imported. Stop old writers first and coordinate the service, clients and settings UI at cutover. The offline `memory/migrate.py` tool is not included in the service image. See [user controls and cutover](../../../platform-docs/docs/unified-dreams.md#用户控制与切换) for the procedure. Run only one service and scheduler per database; wake notifications are local to the store. The 14-day recent Chat window and source transcripts are independent of this file.
+`DREAM_DB_PATH` is the SQLite file itself: `/data/dream.sqlite3` in the image, `data/dream.sqlite3` by default outside it. Use a fresh file or an intact current notebook database. Startup validates the existing schema and preference record read-only. An incompatible file is rejected, not modified or imported. Preserve it and configure a fresh path. Run only one service and scheduler per database; wake notifications are local to the store. The 14-day recent Chat window and source transcripts are independent of this file.
 
 Daily processing starts at server-local midnight, including on 23- and 25-hour days. Inputs exactly at midnight belong to the new day. Both Compose files bind the Docker host’s `/etc/localtime` read-only; the file must exist. If the host replaces the file or retargets its symlink, recreate the container to pick up the new binding.
 

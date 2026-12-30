@@ -98,6 +98,7 @@ export function createDelegations(home: string, callbacks: {
   notice(where: ChatRef, requestId: string, text: string): Promise<void>;
 }, env = process.env, fetcher = fetch) {
   const token = env.FAIRY_INTEROP_TOKEN;
+  const credentials = { ambient: token, code: env.FAIRY_CODE_TOKEN?.trim() };
   const upstreams = { ambient: remoteUrl(env.FAIRY_AMBIENT_URL), code: remoteUrl(env.FAIRY_CODE_URL) };
   const data = chatData<Record<string, Entry>>(join(home, 'fairy-delegations'), true);
   let entries = data.read('items') ?? {};
@@ -129,7 +130,7 @@ export function createDelegations(home: string, callbacks: {
 
   async function remote(module: Target['module'], path: string, payload?: RequestBody, signal?: AbortSignal) {
     const base = upstreams[module];
-    const auth = module === 'code' ? env.FAIRY_CODE_TOKEN || token : token;
+    const auth = credentials[module];
     if (!base || !auth) throw new HttpError(503, 'The Fairy destination is not configured.');
     const headers = new Headers({ Authorization: 'Bearer ' + auth });
     if (module === 'code' && env.FAIRY_CODE_ACCESS_CLIENT_ID && env.FAIRY_CODE_ACCESS_CLIENT_SECRET) {
@@ -180,7 +181,7 @@ export function createDelegations(home: string, callbacks: {
   }
 
   function enqueue(source: ChatRef, target: Target, text: unknown) {
-    if (!upstreams[target.module] || !token) throw new HttpError(503, 'The Fairy destination is not configured.');
+    if (!upstreams[target.module] || !credentials[target.module]) throw new HttpError(503, 'The Fairy destination is not configured.');
     const instruction = instructionText(text);
     const renewed = Array.from(pending.values()).find(entry => entry.direction === 'out' && entry.request.source.threadId === source.threadId &&
       entry.request.source.branchId === source.branchId && !terminal.has(entry.receipt.state) && entry.request.instruction === instruction &&
@@ -287,7 +288,7 @@ export function createDelegations(home: string, callbacks: {
   }
 
   return {
-    enabled: Boolean(token), ambient: Boolean(upstreams.ambient), code: Boolean(upstreams.code), accept, enqueue,
+    enabled: Boolean(token), ambient: Boolean(upstreams.ambient && credentials.ambient), code: Boolean(upstreams.code && credentials.code), accept, enqueue,
     get(id: string, source?: ChatRef) {
       if (!Object.hasOwn(entries, id)) return;
       const entry = entries[id];

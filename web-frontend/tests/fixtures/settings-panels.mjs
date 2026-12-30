@@ -1,6 +1,18 @@
-// Public browser mount contracts from model-management 181e99b (web/src/panel.ts)
-// and chat 29524ea (services/chat/src/ui/chat.ts). The interactive tests can
-// substitute those projects' full browser bundles via the environment.
+// Only model IDs from the catalogue may appear in assignments. Search has its own providers.
+export const modelCatalog = [
+  {id: 'flash', model: 'flash', name: 'DeepSeek Flash', provider: 'opencode-go', contextWindow: 128_000, memorySupported: true},
+  {id: 'pro', model: 'pro', name: 'DeepSeek Pro', provider: 'opencode-go', contextWindow: 128_000, memorySupported: true},
+  {id: 'other:vision', model: 'vision', name: 'Example Vision', provider: 'other', contextWindow: 8192, memorySupported: false},
+];
+export const searchProviders = {
+  order: ['codex', 'deepseek'],
+  items: [
+    {id: 'codex', name: 'Codex Search', available: true, unavailableUntil: null},
+    {id: 'deepseek', name: 'DeepSeek Search', available: true, unavailableUntil: null},
+  ],
+};
+
+// The browser tests can substitute full panel bundles via the environment.
 export const modelPanelContract = `
 export function mountModelSettings(root, endpoint) {
   const label = document.createElement('p');
@@ -10,10 +22,10 @@ export function mountModelSettings(root, endpoint) {
   const request = fetch(endpoint).then(response => response.json());
   void request.then(() => { label.textContent = 'Model panel fixture'; });
   save.onclick = async () => {
-    const {assignments, searchProviders} = await request;
+    const {assignments, assignmentRevision, searchProviders} = await request;
     const response = await fetch(endpoint, {
       method: 'PATCH', headers: {'content-type': 'application/json'},
-      body: JSON.stringify({assignments, searchProviders: {order: searchProviders.order}}),
+      body: JSON.stringify({assignments, assignmentRevision, searchProviders: {order: searchProviders.order}}),
     });
     if (response.ok) label.textContent = 'Model access fixture saved';
   };

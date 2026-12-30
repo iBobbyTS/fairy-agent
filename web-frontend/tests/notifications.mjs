@@ -40,10 +40,8 @@ agents.get('main').inbox.nextTurn=[{source:{kind:'user'}}];end(main,3,{kind:'com
 handlers.get('api-session/error')('main');end(main,4,{kind:'error'});
 await delay(150);await host.flush();
 let events=JSON.parse(await readFile(file));assert.deepEqual(events.map(e=>e.kind),['completed','completed','failed']);
-  // Every event carries the project folder and sidebar title, but never the path.
-  assert(events.every(e=>e.project==='test'&&e.name.length>0));assert(!JSON.stringify(events).includes('/test'));
-  // Every event carries the project folder and sidebar title, but never the path.
-  assert(events.every(e=>e.project==='test'&&e.name.length>0));assert(!JSON.stringify(events).includes('/test'));
+// Every event carries the project folder and sidebar title, but never the path.
+assert(events.every(e=>e.project==='test'&&e.name.length>0));assert(!JSON.stringify(events).includes('/test'));
 // Automatic approvals and immediately answered questions never notify.
 await handlers.get('approval/request')({agent:{session:main}},async()=> 'allowed-once');
 await handlers.get('user-questions/request')({agent:{session:main}},async()=> 'answer');
@@ -112,7 +110,12 @@ globalThis.fetch=async(url,opts)=>{
 };
 try{await box.send(subscription,{title:'done',body:'done',tag:'completion',url:'/#code/mac1/main'});assert.equal((await call('test')).status,200)}finally{globalThis.fetch=savedFetch}
 box.send=async(sub,data)=>{sends.push(data);return new Response(null,{status:fail?503:201})};
-spool=[{id:'old',sessionId:'main',time:now-10000,kind:'completed'},...['completed','question','approval','failed'].map((kind,i)=>({id:'e'+i,sessionId:'main',time:Date.now()+1,kind,project:'myrepo',name:'修复推送'}))];
+const invalid={id:'malformed',sessionId:'main',time:Date.now()+1,kind:'completed'};
+for(const [sessions,context] of [[undefined,{project:'',name:''}],[[],{project:''}],[[],{name:''}]]){
+  open=sessions;spool=[{...invalid,...context}];await box.alarm();
+  assert.equal(sends.length,0);assert.equal(await store.get('seen:mac1:malformed'),undefined);
+}
+spool=[{id:'old',sessionId:'main',time:now-10000,kind:'completed',project:'',name:''},...['completed','question','approval','failed'].map((kind,i)=>({id:'e'+i,sessionId:'main',time:Date.now()+1,kind,project:'myrepo',name:'修复推送'}))];
 await box.alarm();assert.equal(sends.length,4);await box.alarm();assert.equal(sends.length,4);
 assert.deepEqual(sends.map(s=>s.url),['/#code/mac1/main','/#code/mac1','/#code/mac1','/#code/mac1']);
 assert.deepEqual(sends.map(s=>[s.title,s.body]),[
@@ -120,12 +123,12 @@ assert.deepEqual(sends.map(s=>[s.title,s.body]),[
   ['Mac 1 · myrepo','修复推送 · 需要回答问题'],
   ['Mac 1 · myrepo','修复推送 · 需要权限审批'],
   ['Mac 1 · myrepo','修复推送 · 任务失败']]);
-spool.push({id:'retry',sessionId:'main',time:Date.now()+1,kind:'failed'});fail=true;await box.alarm();assert.equal((await store.list({prefix:'job:'})).size,1);
+spool.push({id:'retry',sessionId:'main',time:Date.now()+1,kind:'failed',project:'',name:''});fail=true;await box.alarm();assert.equal((await store.list({prefix:'job:'})).size,1);
 fail=false;await box.alarm();assert.equal((await store.list({prefix:'job:'})).size,0);
-// Events without context (an older plugin) fall back to kind label and fixed body.
+// Empty titles and project names use the localized kind and fixed body.
 assert.deepEqual([sends[5].title,sends[5].body],['Mac 1 · 任务失败','请打开 DSH 查看失败详情']);
 // An on-screen completion creates no job at all and never turns into a late push.
-open=['main'];spool.push({id:'e4',sessionId:'main',time:Date.now()+1,kind:'completed'});
+open=['main'];spool.push({id:'e4',sessionId:'main',time:Date.now()+1,kind:'completed',project:'',name:''});
 await box.alarm();assert.equal(sends.length,6);await box.alarm();assert.equal(sends.length,6);
 open=[];await box.alarm();assert.equal(sends.length,6,'a suppressed completion stays seen after the view closes');
 // Another session completing while main is on screen still pushes.
@@ -133,7 +136,7 @@ open=['main'];spool.push({id:'e5',sessionId:'side',time:Date.now()+1,kind:'compl
 await box.alarm();assert.equal(sends.length,7);
 assert.deepEqual([sends[6].title,sends[6].body],['Mac 1 · side-repo','旁路任务 · 任务完成']);
 // A queued completion is dropped instead of pushed once its session is on screen.
-spool.push({id:'e6',sessionId:'late',time:Date.now()+1,kind:'completed'});open=[];fail=true;
+spool.push({id:'e6',sessionId:'late',time:Date.now()+1,kind:'completed',project:'',name:''});open=[];fail=true;
 await box.alarm();assert.equal(sends.length,8);assert.equal((await store.list({prefix:'job:'})).size,1);
 open=['late'];fail=false;await box.alarm();assert.equal((await store.list({prefix:'job:'})).size,0);assert.equal(sends.length,8,'on-screen job is dropped, not pushed');
 // Durable reconstruction preserves keys and dedup state.
@@ -145,7 +148,7 @@ const afterLanguage=[...(await store.list({prefix:'sub:'})).values()][0];
 assert.deepEqual(afterLanguage,{...beforeLanguage,language:'en'});
 assert.equal((await call('test')).status,200);
 assert.deepEqual([sends[8].title,sends[8].body],['Fairy notifications enabled','Background notification test']);
-spool.push({id:'english',sessionId:'side',time:Date.now()+1,kind:'completed',name:'旁路任务'});
+spool.push({id:'english',sessionId:'side',time:Date.now()+1,kind:'completed',project:'',name:'旁路任务'});
 await restored.alarm();
 assert.deepEqual([sends[9].title,sends[9].body],['Mac 1 · Task completed','旁路任务 · Task completed']);
 await call('unsubscribe');await box.alarm();assert.equal((await store.list({prefix:'sub:'})).size,0);
@@ -157,7 +160,7 @@ Date.now=()=>clock;
 try{
   const mailbox=new Storage();
   let reachable=true, pushStatus=201, events=[];
-  const bridge={async fetch(){return reachable?Response.json({ok:true,events}):new Response(null,{status:503});}};
+  const bridge={async fetch(){return reachable?Response.json({ok:true,events,openSessions:[]}):new Response(null,{status:503});}};
   const bindings={...env,MAC1:bridge,PC1:{async fetch(){return new Response(null,{status:503});}},BRIDGE_KEY_PC1:'other'};
   const create=()=>new Notifications({storage:mailbox},bindings);
   const change=path=>create().fetch(new Request('https://box/'+path,{method:'POST',body:JSON.stringify({subscription})}));
@@ -171,17 +174,17 @@ try{
   };
   await change('subscribe');
   assert.equal(mailbox.alarm,clock+1000);
-  events=[{id:'mail',sessionId:'main',time:clock,kind:'completed'}];
+  events=[{id:'mail',sessionId:'main',time:clock,kind:'completed',project:'',name:''}];
   for(const delay of [3000,6000,12000,15000,15000])await poll(delay);
   reachable=false;
   for(const delay of [15000,30000,60000,120000,120000])await poll(delay);
   await change('subscribe');
   assert.equal(mailbox.alarm,clock+120000,'re-registering the same endpoint does not reset backoff');
   reachable=true;
-  events.push({id:'after-outage',sessionId:'main',time:clock,kind:'question'});
+  events.push({id:'after-outage',sessionId:'main',time:clock,kind:'question',project:'',name:''});
   await poll(3000);
   pushStatus=503;
-  events.push({id:'retry-me',sessionId:'main',time:clock,kind:'question'});
+  events.push({id:'retry-me',sessionId:'main',time:clock,kind:'question',project:'',name:''});
   await poll(15000);
   await poll(30000);
   pushStatus=201;
@@ -191,7 +194,7 @@ try{
   assert.equal(await mailbox.get('poll'),undefined);
   await change('subscribe');
   pushStatus=410;
-  events.push({id:'expired',sessionId:'main',time:clock,kind:'question'});
+  events.push({id:'expired',sessionId:'main',time:clock,kind:'question',project:'',name:''});
   await poll(null);
 }finally{Date.now=realNow;}
 console.log('PASS: adaptive device alarm / persisted bounded backoff / recovery / cancellation and expiration');
@@ -202,5 +205,5 @@ assert.equal((await worker.fetch(new Request('https://agent.example.com/api/noti
 assert.equal((await worker.fetch(new Request('https://agent.example.com/api/notifications/subscribe',{method:'POST',headers:{origin:'https://agent.example.com','content-type':'application/json'},body:JSON.stringify({subscription})}),apiEnv,{access:{}})).status,200);
 assert.equal(requests.length,1);
 assert.match(serviceWorker,/notificationclick/);
-console.log('PASS: persistent subscription/key / actual VAPID and encrypted payload / four event delivery / initial baseline / dedup / retry / context title+body with old-plugin fallback / unsubscribe / on-screen push suppression / Access and CSRF');
+console.log('PASS: persistent subscription/key / actual VAPID and encrypted payload / four event delivery / initial baseline / dedup / retry / context title+body with empty names / unsubscribe / on-screen push suppression / Access and CSRF');
 }finally{for(const fn of cleanup)fn?.();await rm(temp,{recursive:true,force:true})}

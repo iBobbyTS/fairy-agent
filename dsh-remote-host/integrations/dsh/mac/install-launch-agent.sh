@@ -16,7 +16,7 @@ PLIST="$HOME/Library/LaunchAgents/dev.dsh.cloudflare-bridge.plist"
 BRIDGE="$DIR/bridge.mjs"
 DATA="$HOME/.dsh-cloudflare"
 MANAGED=0
-if [[ "${DSH_MANAGED_UPDATES:-0}" == 1 || -f "$DATA/bridge-updates/supervisor.mjs" || -f "$DATA/updates/supervisor.mjs" ]]; then
+if [[ "${DSH_MANAGED_UPDATES:-0}" == 1 || -f "$DATA/bridge-updates/supervisor.mjs" ]]; then
   GIT_BIN="$(command -v git)"
   "$NODE_BIN" - "$DATA" "$DASHBOARD_HOST" <<'JS'
 const fs = require('node:fs');

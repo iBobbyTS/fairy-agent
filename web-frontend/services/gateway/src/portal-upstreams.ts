@@ -20,7 +20,7 @@ const definitions = {
   connector: {prefix: '/api/connectors'},
 };
 const connectorCallback = /^\/api\/connectors\/(outlook|gmail|google-chat)\/callback$/;
-const legacyApiPrefixes = ['/api/devices', '/api/notifications', '/api/port-forward', '/api/platform/models'];
+const gatewayApiPrefixes = ['/api/devices', '/api/notifications', '/api/port-forward', '/api/platform/models'];
 const privateMemoryPath = /^\/(?:admin|v1\/(?:dream|memories|retrieve[^/]*))(?:\/|$)/i;
 const safePath = /^(?:\/[A-Za-z0-9._~-]+)*\/?$/;
 const chatMethods = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'];
@@ -32,8 +32,8 @@ function inNamespace(path: string, prefix: string) {
   return path === prefix || path.startsWith(prefix + '/');
 }
 
-export function isLegacyApiPath(path: string) {
-  return legacyApiPrefixes.some(prefix => inNamespace(path, prefix));
+export function isGatewayApiPath(path: string) {
+  return gatewayApiPrefixes.some(prefix => inNamespace(path, prefix));
 }
 
 function overlaps(one: string, two: string) {
@@ -63,7 +63,7 @@ export function createPortalUpstreams(env: WorkerEnv, url: URL, hasDeviceProxy: 
   const nas = production ? env.NAS_CHAT : undefined;
   const chatPrefix = local && env.PORTAL_CHAT_API_PREFIX || definitions.chat.prefix;
   const valid = /^\/api(?:\/[a-z0-9-]+)+$/.test(chatPrefix) &&
-    ![...legacyApiPrefixes, '/api/shared', definitions.ambient.prefix, definitions.connector.prefix]
+    ![...gatewayApiPrefixes, '/api/shared', definitions.ambient.prefix, definitions.connector.prefix]
       .some(prefix => overlaps(chatPrefix, prefix));
   return {
     chat: {
@@ -125,9 +125,6 @@ export function isConnectorCallbackNavigation(request: Request, url: URL) {
 function connectorRedirect(location: string, target: URL, provider: string) {
   const result = redirectLocation(location, target, '', '');
   if (!result) return;
-  if (provider === 'outlook' && /^\/(?:\?connector=(?:connected|error))?#settings\/connectors$/.test(result)) {
-    return result.replace('#settings/connectors', '#connectors/outlook');
-  }
   const group = provider === 'outlook' ? 'microsoft' : 'google';
   const allowed = new RegExp('^/(?:[?]connector=(?:connected|error))?#connectors/(?:' + provider + '|' + group + ')' +
     '(?:/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?$');

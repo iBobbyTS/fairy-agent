@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -18,20 +18,20 @@ test('registers original file identity once and reopens immutable revisions from
   let initial;
   let revised;
   try {
-    initial = catalog.register(original);
+    initial = catalog.register(original, { createdBy: 'user' });
     assert.equal(initial.revisionId, original.id);
     assert.notEqual(initial.resourceId, original.id);
     assert.equal(initial.parentRevisionId, null);
-    assert.deepEqual(catalog.register({ ...original }), initial);
-    const independent = catalog.register(file());
+    assert.deepEqual(catalog.register({ ...original }, { createdBy: 'user' }), initial);
+    const independent = catalog.register(file(), { createdBy: 'user' });
     assert.notEqual(independent.resourceId, initial.resourceId);
     const replacement = file('分析报告 · 更新.md', 73);
-    revised = catalog.register(replacement, { replaces: original.id });
+    revised = catalog.register(replacement, { replaces: original.id, createdBy: 'user' });
     assert.equal(revised.resourceId, initial.resourceId);
     assert.equal(revised.parentRevisionId, original.id);
-    assert.deepEqual(catalog.register(replacement), revised);
-    assert.deepEqual(catalog.register(replacement, { replaces: original.id }), revised);
-    const sibling = catalog.register(file(), { replaces: original.id });
+    assert.deepEqual(catalog.register(replacement, { createdBy: 'user' }), revised);
+    assert.deepEqual(catalog.register(replacement, { replaces: original.id, createdBy: 'user' }), revised);
+    const sibling = catalog.register(file(), { replaces: original.id, createdBy: 'user' });
     assert.deepEqual(catalog.revisions(initial.resourceId), [initial, revised, sibling]);
   } finally {
     catalog.close();
@@ -41,7 +41,7 @@ test('registers original file identity once and reopens immutable revisions from
   try {
     assert.deepEqual(reopened.lookup(original.id), initial);
     assert.deepEqual(reopened.lookup(revised.revisionId), revised);
-    assert.deepEqual(reopened.register(original), initial);
+    assert.deepEqual(reopened.register(original, { createdBy: 'user' }), initial);
     assert.equal(reopened.revisions(initial.resourceId).length, 3);
   } finally {
     reopened.close();
@@ -52,20 +52,20 @@ test('rejects conflicting metadata and parent assertions without changing the ca
   const catalog = createResourceCatalog(':memory:');
   try {
     const original = file();
-    const stable = catalog.register(original);
-    const other = catalog.register(file());
+    const stable = catalog.register(original, { createdBy: 'user' });
+    const other = catalog.register(file(), { createdBy: 'user' });
     const childFile = file();
-    const child = catalog.register(childFile, { replaces: original.id });
+    const child = catalog.register(childFile, { replaces: original.id, createdBy: 'user' });
     for (const changed of [{ name: 'different.md' }, { bytes: 51 }, { mediaType: 'text/plain' }]) {
-      assert.throws(() => catalog.register({ ...original, ...changed }), /different metadata or parent/);
+      assert.throws(() => catalog.register({ ...original, ...changed }, { createdBy: 'user' }), /different metadata or parent/);
     }
-    assert.throws(() => catalog.register(childFile, { replaces: other.revisionId }), /different metadata or parent/);
+    assert.throws(() => catalog.register(childFile, { replaces: other.revisionId, createdBy: 'user' }), /different metadata or parent/);
     const unregistered = file();
-    assert.throws(() => catalog.register(unregistered, { replaces: randomUUID() }), /Base file revision not found/);
+    assert.throws(() => catalog.register(unregistered, { replaces: randomUUID(), createdBy: 'user' }), /Base file revision not found/);
     assert.equal(catalog.lookup(unregistered.id), undefined);
     assert.deepEqual(catalog.revisions(stable.resourceId), [stable, child]);
     assert.deepEqual(catalog.revisions(other.resourceId), [other]);
-    assert.equal(catalog.register(unregistered).parentRevisionId, null);
+    assert.equal(catalog.register(unregistered, { createdBy: 'user' }).parentRevisionId, null);
   } finally {
     catalog.close();
   }
@@ -81,9 +81,8 @@ test('a file version records who made it and when, so the history is one timelin
   let byChat;
   let byAmbient;
   try {
-    // A new version states its maker only when told: the time is always the moment it was recorded.
-    initial = catalog.register(original);
-    assert.equal(initial.createdBy, undefined);
+    initial = catalog.register(original, { createdBy: 'user' });
+    assert.equal(initial.createdBy, 'user');
     assert.ok(Number.isSafeInteger(initial.createdAt));
 
     // The user, a Chat turn and an Ambient run each replace the file; all belong to the one resource, and each
@@ -98,7 +97,7 @@ test('a file version records who made it and when, so the history is one timelin
     assert.equal(byChat.createdBy, 'chat');
     assert.equal(byAmbient.createdBy, 'ambient');
     const history = catalog.revisions(initial.resourceId);
-    assert.deepEqual(history.map(revision => revision.createdBy), [undefined, 'user', 'chat', 'ambient']);
+    assert.deepEqual(history.map(revision => revision.createdBy), ['user', 'user', 'chat', 'ambient']);
     // The first version carries the moment of the test; the rest keep the times they were given.
     assert.deepEqual(history.map(revision => revision.createdAt?.toString().slice(0, 5)),
       [initial.createdAt.toString().slice(0, 5), '17000', '17000', '17000']);
@@ -118,14 +117,14 @@ test('a file version records who made it and when, so the history is one timelin
   try {
     assert.equal(reopened.lookup(byAmbient.revisionId).createdBy, 'ambient');
     assert.equal(reopened.lookup(byChat.revisionId).createdAt, 1_700_000_000_001);
-    const timed = reopened.register(file('timed.md', 1));
+    const timed = reopened.register(file('timed.md', 1), { createdBy: 'user' });
     assert.ok(Number.isSafeInteger(timed.createdAt) && timed.createdAt > 1_600_000_000_000);
   } finally {
     reopened.close();
   }
 });
 
-test('a ledger from before versions kept their maker gains the columns in place and its rows read as unmade', async t => {
+test('an incomplete revision ledger fails closed without changing schema or data', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'agent-resource-catalog-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, 'resources.sqlite');
@@ -150,24 +149,28 @@ test('a ledger from before versions kept their maker gains the columns in place 
     VALUES (?,?,?,?,?,?)`).run(legacyId, 'legacy', null, 'old.md', 1, 'text/markdown');
   legacy.close();
 
+  const before = await readFile(path);
+  assert.throws(() => createResourceCatalog(path), /Invalid Chat database schema/);
+  assert.deepEqual(await readFile(path), before);
+});
+
+test('automatic statistics are harmless, but a missing uniqueness index blocks reopening without changes', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'agent-resource-catalog-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'resources.sqlite');
   const catalog = createResourceCatalog(path);
-  try {
-    const before = catalog.lookup(legacyId);
-    // The old row reads as a version that states no maker and no time: not null, and not a time invented for it.
-    assert.equal(before.createdBy, undefined);
-    assert.equal(before.createdAt, undefined);
-    assert.equal('createdBy' in before && before.createdBy === null, false);
-    // A new version joins the same timeline and carries its maker.
-    const next = catalog.register(file('new.md', 2), { replaces: legacyId, createdBy: 'ambient', createdAt: 5 });
-    assert.equal(next.resourceId, 'legacy');
-    assert.equal(next.createdBy, 'ambient');
-    assert.deepEqual(catalog.revisions('legacy').map(revision => [revision.createdBy, revision.createdAt]),
-      [[undefined, undefined], ['ambient', 5]]);
-  } finally {
-    catalog.close();
-  }
-  // Opening it a second time does not try to add the columns again.
-  const again = createResourceCatalog(path);
-  assert.equal(again.lookup(legacyId).createdBy, undefined);
-  again.close();
+  const original = catalog.register(file(), { createdBy: 'user' });
+  catalog.close();
+  const stats = new DatabaseSync(path);
+  stats.exec('ANALYZE');
+  stats.close();
+  const current = createResourceCatalog(path);
+  assert.deepEqual(current.lookup(original.revisionId), original);
+  current.close();
+  const broken = new DatabaseSync(path);
+  broken.exec('DROP INDEX resource_initial_revision');
+  broken.close();
+  const before = await readFile(path);
+  assert.throws(() => createResourceCatalog(path), /Invalid Chat database schema/);
+  assert.deepEqual(await readFile(path), before);
 });

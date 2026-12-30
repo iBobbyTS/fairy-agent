@@ -331,7 +331,7 @@ Intelligent UI 是 Message Content Part 的扩展，与 Thread 权威状态分�
 
 附件应使用统一资源引用及受控上传/读取/下载接口，避免把大型附件正文混在实时消息事件中。Chat 核验资源版本和权限，按模型能力和大小限制把附件引用转换为模型输入。
 
-Chat 文件的生命周期、版本和权限、检索、NAS 迁移及上线验收见 [Chat 文件管理试生产方案](chat-file-management-design.md)。
+Chat 文件的生命周期、版本和权限、检索、NAS 恢复及上线验收见 [Chat 文件管理试生产方案](chat-file-management-design.md)。
 
 ## 10. 跨系统公共契约
 
@@ -471,7 +471,7 @@ Portal 的记忆管理通过 Chat Host 访问 Dream。Memory 只提供按角色�
 | Code | 嵌入设备的 DSH Desktop UI |
 | Port Forward | 经 Worker 代理设备上的目标 Web 服务 |
 
-Portal 壳与 Chat 浏览器模块各自构建，运行时通过约定入口组合。根 `./fairy install` 按组件安装锁定依赖，`./fairy sync` 同步共享源码。更新 Chat 或 Gateway 时保持 API 及浏览器模块契约兼容。
+Portal 壳与 Chat 浏览器模块各自构建，运行时通过约定入口组合。根 `./fairy install` 按组件安装锁定依赖，`./fairy sync` 同步共享源码。更新 Chat 或 Gateway 时同步核对 API 及浏览器模块契约，版本不符时停止切换。
 
 ### 12.2 Portal SDK
 
@@ -520,10 +520,10 @@ Portal 控制顶部/底部导航、资源弹窗、返回行为、键盘与滚动
 | `/api/ambient/*` | NAS Ambient API/Stream |
 | `/api/chat/memory` | Chat Host 的记忆设置 API；浏览器不直连 Dream |
 | `/api/devices/*` | 电脑设备状态与授权控制 |
-| `/devices/*` | DSH Desktop UI 代理（现有路径基础，Origin 策略待定） |
-| `/forward/*` | 端口转发代理（现有路径迁移与 Origin 策略待定） |
+| 设备独立域名 | DSH Desktop UI 代理 |
+| 转发独立域名 | 端口转发代理 |
 
-不要求维持示例中的所有路径文字不变。重构要兼容既有深链接（包括现有 hash 路由）、设备控制、通知跳转和 Port Forward 行为，或者提供明确迁移。API 路由不可被 SPA fallback 吞掉；附件下载与 WS/SSE 需经过专门验证。
+上表为设计示意。设备控制、通知跳转和 Port Forward 使用当前 Portal 链接和独立域名，不转发旧书签或旧回调。API 路由不可被 SPA fallback 吞掉；附件下载与 WS/SSE 需经过专门验证。
 
 ### 13.3 认证与信任边界
 
@@ -541,7 +541,7 @@ Portal 控制顶部/底部导航、资源弹窗、返回行为、键盘与滚动
 
 构建入口见 [仓库说明](../../README.md)。修改共享运行时后同时验证 Chat、Ambient 及模型投影契约。Web、Gateway、Chat、独立 Memory、设备插件与 iOS 分别验证各自的产物，并按对应环境安排发布和回退。Git 布局迁移与运行环境中的数据、配置和凭据管理是独立操作。
 
-Gateway 和 Portal 壳变更需运行 Worker 及浏览器回归，并以 Wrangler dry run 检查打包。Chat 保留独立 Host 和浏览器构建及测试。独立 Memory 验证 Python HTTP 接口、角色隔离、持久化和健康检查。设备 Bridge 检查 Mac 和 Windows 更新兼容性、插件包和原始下载路径。iOS 使用 Xcode 和 XcodeGen 构建 IPA；对登录、流式对话、设备 DSH 和 Port Forward 的实际行为，按需要安排真机验收。
+Gateway 和 Portal 壳变更需运行 Worker 及浏览器回归，并以 Wrangler dry run 检查打包。Chat 保留独立 Host 和浏览器构建及测试。独立 Memory 验证 Python HTTP 接口、角色隔离、持久化和健康检查。设备 Bridge 检查 Mac 和 Windows 托管更新与回滚、插件包和原始下载路径。iOS 使用 Xcode 和 XcodeGen 构建 IPA；对登录、流式对话、设备 DSH 和 Port Forward 的实际行为，按需要安排真机验收。
 
 任务委派、Code Reference 与原生桥接按各自的接口和授权范围验收。
 
@@ -558,7 +558,7 @@ Gateway 和 Portal 壳变更需运行 Worker 及浏览器回归，并以 Wrangle
 | Interop | 来源身份、幂等、委派状态、目标链接、拒绝未授权读取、禁止泄露内部执行数据 |
 | Portal | 认证、API 路由与 SPA fallback、WS/SSE、跨模块弹窗、独立 Origin/同源威胁 |
 | 旧功能回归 | 现有电脑桥接、设备状态、启动、Code iframe、Port Forward、推送、移动端 |
-| 部署与升级 | 持久化、重启恢复、插件/前端/API 版本兼容、失败回退 |
+| 部署与升级 | 持久化、重启恢复、插件/前端/API 版本一致性、失败回退 |
 
 ## 15. 已确定、推荐基线和待验证决策
 

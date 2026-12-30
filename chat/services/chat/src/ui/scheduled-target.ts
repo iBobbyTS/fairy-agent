@@ -19,23 +19,18 @@ function named(text: Text, name: string | null | undefined, id: string, kind: Me
   return text(kind);
 }
 
-// Where an occurrence actually runs. A task saved before targets existed starts a fresh unfiled chat.
-export function describeTaskTarget(target: TaskTarget | undefined, text: Text, assistantName?: string,
+export function describeTaskTarget(target: TaskTarget, text: Text, assistantName?: string,
   places: TaskPlaces = {}): TaskTargetView {
-  if (!target) return { text: text(chatText.runsInNewChat) };
   if (target.kind === 'thread') return { threadId: target.threadId, text: named(text, places.chatTitle, target.threadId,
     chatText.runsInExistingChat, chatText.runsInNamedChat, chatText.runsInChatById, 'title') };
   if (target.kind === 'ambient') return { text: text(chatText.runsInAmbientAssistant), assistantId: target.assistantId,
     assistantName: assistantName?.trim() || target.assistantId.slice(0, 8),
     assistantHref: '#ambient/' + encodeURIComponent(target.assistantId) };
   const project = target.organization === 'project';
-  const group = target.organization === 'group';
-  const filing = target.organization === 'none' || !target.collectionId
-    ? text(project ? chatText.filedInProject : group ? chatText.filedInGroup : chatText.notFiled)
+  const filing = target.organization === 'none' ? text(chatText.notFiled)
     : named(text, places.collectionName, target.collectionId,
       project ? chatText.filedInProject : chatText.filedInGroup,
       project ? chatText.filedInProjectNamed : chatText.filedInGroupNamed,
       project ? chatText.filedInProjectById : chatText.filedInGroupById, 'name');
-  return { text: text(chatText.runsInNewChatTitled, {
-    title: target.title || text(chatText.newChat), filing }) };
+  return { text: text(chatText.runsInNewChatTitled, { title: target.title, filing }) };
 }

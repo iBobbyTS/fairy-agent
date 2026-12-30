@@ -5,7 +5,7 @@ import { defineTool } from '../../../../packages/runtime/tools.mjs';
 type Source = {
   id: string;
   kind: 'mail' | 'calendar' | 'chat';
-  provider?: 'gmail' | 'google-chat' | 'outlook';
+  provider: 'gmail' | 'google-chat' | 'outlook';
   label: string;
   email: string;
   readEnabled?: boolean;
@@ -83,7 +83,7 @@ export function createConnectorTools(base: string, token: string, active: (id: s
     try {
       const sources = await run.reload(AbortSignal.any([signal, AbortSignal.timeout(2_000)]));
       if (!signal.aborted && Array.isArray(sources)) {
-        run.sources = sources;
+        run.sources = sources.filter(available);
         run.loadedAt = Date.now();
       }
     } catch {
@@ -97,8 +97,8 @@ export function createConnectorTools(base: string, token: string, active: (id: s
     const presentsDraft = ['create_mail_draft', 'update_mail_draft', 'read_mail_draft'].includes(command);
     function draftReference(sourceId: string, result: unknown, subject?: unknown) {
       if (!result || typeof result !== 'object') return;
-      const value = ('draft' in result ? result.draft : result) as { draftId?: unknown; subject?: unknown } | null;
-      if (!value || typeof value.draftId !== 'string' || !value.draftId) return;
+      const value = result as { draftId?: unknown; subject?: unknown };
+      if (typeof value.draftId !== 'string' || !value.draftId) return;
       const accountId = sourceId.split(':')[0];
       if (!/^[a-f0-9-]{36}$/i.test(accountId)) return;
       const title = value.subject ?? subject;
@@ -146,11 +146,11 @@ export function createConnectorTools(base: string, token: string, active: (id: s
             const verb = resourceId ? 'Update personal appointment ' + resourceId + ' for ' : 'Create a personal appointment for ';
             const changes = [subject && 'Title: ' + subject, start && 'Start: ' + start, end && 'End: ' + end].filter(Boolean);
             if (!await run.confirm(verb + source.email + '?\n\n' + changes.join('\n'), exec.signal)) return '{"status":"cancelled"}';
-            delete args.event_id;
           }
+          if (resource) delete args[resource];
           let result: unknown;
           try {
-            ({ result } = await send(command, { ...args, pageToken: args.page_token }));
+            ({ result } = await send(command, args));
           } catch (error) {
             await settle(run, exec.signal, true);
             throw error;
@@ -168,6 +168,7 @@ export function createConnectorTools(base: string, token: string, active: (id: s
   }
 
   function available(source: Source) {
+    if (!['outlook', 'gmail', 'google-chat'].includes(source.provider)) return false;
     return canUse(source, 'read') || canUse(source, 'draft') || canUse(source, 'send') || canUse(source, 'calendarWrite');
   }
 
@@ -181,7 +182,7 @@ export function createConnectorTools(base: string, token: string, active: (id: s
           const run = agent && active(agent.id);
           if (!run || parent) throw new Error('Connectors are unavailable in this turn.');
           return JSON.stringify(run.sources.filter(available).map(source => ({
-            id: source.id, kind: source.kind, provider: source.provider ?? 'outlook', label: source.label, email: source.email,
+            id: source.id, kind: source.kind, provider: source.provider, label: source.label, email: source.email,
             read: canUse(source, 'read'), draft: run.writable && canUse(source, 'draft'), sendEmail: run.writable && canUse(source, 'send'),
             editCalendar: run.writable && canUse(source, 'calendarWrite'),
           })));

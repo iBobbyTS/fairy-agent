@@ -1,6 +1,6 @@
 # Chat 上下文、Project 资料与工具设计
 
-> 2026-12-10 更新：模型侧的文件读取、检索与文档编辑已统一为共享产物库的 `artifact_read`、`artifact_search`、`artifact_edit`。本文里按工作区路径读文件、`search_project`、`http_request` 的设计没有落地或已移除，仓库研究改走 `run_container`。现行工具见 [README](../services/chat/README.md) 的 Chat context and documents。
+> 文件检索、读取与文档编辑使用共享产物库的 `artifact_search`、`artifact_read`、`artifact_edit`，仓库研究使用 `run_container`。具体接口见 [Chat 服务说明](../services/chat/README.md)。
 
 ## 引用会话与按需搜索
 
@@ -21,15 +21,13 @@ Claude 已把历史搜索作为用户可见的工具调用。Open WebUI 同时�
 - **逐轮摘要**。完整问答达到 96K 后，较旧的轮次改用已生成并关联到对应回答的摘要，完整问答目标为 48K。没有可用摘要时保留原文。长问题保留首尾约 1,024 tokens（含省略标记）。上述两档触发值在小窗口分别不超过原生窗口的 1/8、3/8。
 - **最终截断**。输入预算为 `min(512 × 1024, floor(原生窗口 × 0.8))`。仍放不下才从最旧整轮移除，回落目标为预算的一半；不在后续每轮滚动截断。当前轮不作为历史处理，必要时缩短过大的工具结果，不重放命令。
 - **标记与缓存**。在最后缩短的问答后说明摘要不是原文，在最后移除过程的轮次后说明曾有工作步骤。两种标记各至多一个，均不放在系统前缀。只移动发生变化的边界，在第一次差异前保持相同序列；缓存是否命中以供应商回执为准。检查点仅持久化边界和关联信息，可重启、分叉，原始事件仍用于搜索和展示。
-- **文件提示**。工作标记只带本批已确认编辑或交付的文件版本，以及可核实的本分支持久工作区顶层普通文件名快照。它们是历史线索，不是授权、当前文件清单或指令。再次压缩时替换，不累加；旧服务、按轮 VM、须唤醒的虚拟机池或授权失效时不提供目录快照。工作区销毁状态单独随有效上下文装配。
+- **文件提示**。工作标记只带本批已确认编辑或交付的文件版本，以及可核实的本分支持久工作区顶层普通文件名快照。它们是历史线索，不是授权、当前文件清单或指令。再次压缩时替换，不累加；按轮 VM、须唤醒的虚拟机池或授权失效时不提供目录快照。工作区销毁状态单独随有效上下文装配。
 
 参考：[Anthropic threshold compaction](https://platform.claude.com/docs/en/build-with-claude/compaction-threshold)。
 
 ## Project 搜索与文件管理
 
-Project Sources 的文件归 Project 所有，上传、预览、下载、移除的 HTTP 路由都携带 Project ID。首版给 Project Chat 的工具按当前归属提供文件清单与读取能力。会话移出项目后，后续请求无法继续读取旧项目的文件。此前已用于回答的正文属于会话历史。遇到曾引用但已撤回的资料应显示来源不可用。
-
-下一步设计 `search_project({query, kind, file_ids?, limit})`，`kind` 为 `chat` 或 `file`。返回带文件版本和原文位置的结果。查询默认覆盖当前 Project 的已授权来源。文件按文档结构分块，建立可过滤的标题、全文和向量索引，上传时后台异步处理，前端可查看处理状态和错误。替换文件生成新版本，删除立即取消索引可见性，下载和读取在服务端再次校验。Agent 先按文件名和关键词找文件，然后按页、段落、工作表范围或幻灯片读取小片段。把生成的交付物加入 Sources、以新版本替换、删除共享来源，应通过可审阅的用户动作。 [ChatGPT Projects](https://help.openai.com/en/articles/10169521-projects-in-chatgpt) · [Claude Project RAG](https://support.claude.com/en/articles/11473015-retrieval-augmented-generation-rag-for-projects)
+Project Sources 的管理路由携带项目 ID。项目影响 `artifact_search` 的默认范围，不隔离共享文件库。项目内可显式选 `scope: all`。`artifact_read` 和 `run_python` 按具体版本及其当前可用性检查，不依赖会话是否仍在原项目。替换生成新版本；历史回答保留原文，不会自动获得对已撤回资料的读取权。
 
 ## 文档处理
 

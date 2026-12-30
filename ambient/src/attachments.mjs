@@ -63,9 +63,8 @@ async function documentAttachment(chat, card, signal) {
 async function fileAttachment(chat, card, signal, { attachments, chatInput, maxFileBytes = maxLocalFileBytes } = {}) {
   const file = await chat(artifactPath, { action: 'attach', id: card.id, ...(card.revisionId ? { revisionId: card.revisionId } : {}) }, signal, artifactTimeout);
   if (file?.kind !== 'file') throw unavailable();
-  const revisionId = typeof file.revisionId === 'string' && uuid.test(file.revisionId) ? file.revisionId
-    : typeof file.id === 'string' && uuid.test(file.id) ? file.id : undefined;
-  if (!revisionId) throw unavailable();
+  const { revisionId } = file;
+  if (typeof revisionId !== 'string' || !uuid.test(revisionId)) throw unavailable();
   const title = titleOf(card.title) ?? titleOf(file.title) ?? titleOf(file.filename) ?? 'File';
   const filename = titleOf(file.filename) ?? title;
   const bytes = Number.isSafeInteger(file.bytes) && file.bytes >= 0 ? file.bytes : undefined;
@@ -148,7 +147,7 @@ export function attachmentCards(resolved) {
   return resolved.flatMap(item => {
     if (item?.kind === 'document') return [{ kind: 'document', id: item.id, revisionId: item.revisionId,
       ...(item.title !== undefined ? { title: item.title } : {}) }];
-    if (item?.kind === 'file') return [{ kind: 'file', id: item.revisionId ?? item.id, revisionId: item.revisionId ?? item.id,
+    if (item?.kind === 'file') return [{ kind: 'file', id: item.revisionId, revisionId: item.revisionId,
       ...(item.title !== undefined ? { title: item.title } : {}),
       ...(typeof item.mediaType === 'string' ? { mediaType: item.mediaType } : {}) }];
     if (item?.kind === 'email_draft') return [{ kind: 'email_draft', accountId: item.accountId, draftId: item.draftId,

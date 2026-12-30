@@ -4,12 +4,12 @@ import { classificationContext } from '../src/classification-context.mjs';
 
 const at = seconds => new Date(Date.UTC(2026, 0, 1, 0, 0, seconds)).toISOString();
 const space = 'spaces/room';
-const chat = n => ({ id: space + '/messages/' + n, conversationId: space, space, sender: 'users/alex',
+const chat = n => ({ messageId: space + '/messages/' + n, conversationId: space, sender: 'users/alex',
   text: 'message ' + n, createdAt: at(n), nextBodyOffset: null });
 const mail = (n, body = 'body ' + n) => ({ id: 'mail' + n, threadId: 'thread', receivedDateTime: at(n),
   from: 'alex@example.test', subject: 'Orchid', body, nextBodyOffset: null });
 const chatEvent = { id: 'chat-event', sourceId: 'google:chat', eventType: 'chat.message.created',
-  occurredAt: at(40), resourceId: chat(40).id, data: chat(40) };
+  occurredAt: at(40), resourceId: chat(40).messageId, data: chat(40) };
 const mailEvent = { id: 'mail-event', sourceId: 'google:mail', eventType: 'mail.received',
   occurredAt: at(40), resourceId: mail(40).id, data: { id: 'mail40', threadId: 'thread', preview: 'current preview' } };
 const google = { id: chatEvent.sourceId, kind: 'chat', provider: 'google-chat', readEnabled: true };
@@ -58,7 +58,7 @@ test('Google Chat uses a stable scoped query and keeps the nearest 30 before the
     : { messages: [chat(41), chat(40), { ...chat(39), nextBodyOffset: 600, attachments: ['private'] },
       ...Array.from({ length: 18 }, (_, i) => chat(38 - i)), chat(21)], next_cursor: 'next' });
   const result = await collect();
-  assert.deepEqual(result.chat.map(item => item.id), Array.from({ length: 30 }, (_, i) => chat(39 - i).id));
+  assert.deepEqual(result.chat.map(item => item.messageId), Array.from({ length: 30 }, (_, i) => chat(39 - i).messageId));
   assert.equal(result.chat[0].truncated, true);
   assert.equal(result.incomplete, undefined);
   assert.doesNotMatch(JSON.stringify(result), /private/);
@@ -80,16 +80,17 @@ test('Chat excludes the trigger by ID, handles sub-millisecond boundaries, and r
   assert.equal(calls.length, 0);
   const { chat: items } = await collect({ chatHistoryCount: 2 });
   assert.equal(calls[0].payload.input.before, createdAt);
-  assert.deepEqual(items.map(item => item.id), [chat(22).id, chat(12).id]);
+  assert.deepEqual(items.map(item => item.messageId), [chat(22).messageId, chat(12).messageId]);
 });
 
 test('wrong conversations, invalid records and cyclic cursors cannot contaminate or stall Chat context', async () => {
   const { collect, calls } = fixture(google, chatEvent, () => ({ next_cursor: 'same', messages: [null, chat(3),
-    { ...chat(4), space: 'spaces/other' }, { ...chat(5), id: 'spaces/other/messages/5' },
+    { ...chat(4), conversationId: 'spaces/other' }, { ...chat(5), messageId: 'spaces/other/messages/5' },
+    { ...chat(8), messageId: undefined, id: chat(8).messageId },
     { ...chat(6), createdAt: 'bad' }, { ...chat(7), text: { bytes: 'private' } }] }));
   const result = await collect();
   assert.equal(result.incomplete, true);
-  assert.deepEqual(result.chat.map(item => item.id), [chat(3).id]);
+  assert.deepEqual(result.chat.map(item => item.messageId), [chat(3).messageId]);
   assert.equal(calls.length, 2);
 });
 
@@ -116,7 +117,7 @@ test('email count and character limits independently stop older page requests', 
 });
 
 test('Outlook event without threadId resolves the trigger, follows body offsets and spends budget newest first', async () => {
-  const source = { id: 'work:mail', kind: 'mail', readEnabled: true };
+  const source = { id: 'work:mail', kind: 'mail', provider: 'outlook', readEnabled: true };
   const event = { ...mailEvent, sourceId: source.id, data: { id: 'mail40', receivedDateTime: at(40) } };
   const current = { ...mail(40, 'a'.repeat(2400)), nextBodyOffset: 2400, attachments: [{ bytes: 'private' }] };
   const { collect, calls } = fixture(source, event, ({ action, input }) => action === 'read_mail_thread'
@@ -172,6 +173,7 @@ test('missing current mail falls back to the bounded event preview, never an unr
 test('invalid source, owner or event association never invokes Connector', async () => {
   for (const [source, event, settings] of [[gmail, chatEvent], [{ ...gmail, readEnabled: false }, mailEvent],
     [{ ...gmail, status: 'disconnected' }, mailEvent], [{ ...gmail, provider: 'google-chat' }, mailEvent],
+    [{ ...gmail, provider: undefined }, mailEvent], [google, { ...chatEvent, data: { id: chatEvent.resourceId, space } }],
     [gmail, mailEvent, { id: 'other' }], [google, { ...chatEvent, resourceId: 'spaces/other/messages/1' }],
     [google, { ...chatEvent, occurredAt: at(1) }], [gmail, { ...mailEvent, occurredAt: null }],
     [gmail, { ...mailEvent, data: { id: 'another' } }]]) {

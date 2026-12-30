@@ -19,10 +19,11 @@ const [colors, portalCss] = await Promise.all([
   readFile(join(repo, 'apps/web/src/portal.css'), 'utf8'),
 ]);
 
+const http = createHttpServer();
 const vite = await createViteServer({
   root: join(repo, 'apps/web'), configFile: false, appType: 'custom', cacheDir, plugins: [svelte()],
   optimizeDeps: {entries: ['src/main.ts']},
-  server: {middlewareMode: true, hmr: false, fs: {allow: [repo, cacheDir]}},
+  server: {middlewareMode: true, hmr: {server: http}, fs: {allow: [repo, cacheDir]}},
 });
 const props = {
   devices: [
@@ -36,7 +37,7 @@ const pageHtml = '<!doctype html><html><head><meta charset="utf-8"><meta name="v
   '<style>' + colors + '\n' + portalCss + '</style></head>' +
   '<body><div id="portal"></div><script type="application/json" id="portal-data">' + data + '</script>' +
   '<script type="module" src="/src/main.ts"></script></body></html>';
-const http = createHttpServer((request, response) => {
+http.on('request', (request, response) => {
   if (request.url === '/') { response.setHeader('content-type', 'text/html'); response.end(pageHtml); return; }
   vite.middlewares(request, response, () => response.writeHead(404).end());
 });
@@ -190,7 +191,7 @@ try {
         ? {services: [{device: 'pc1', title: 'Docs', port: 3000, url: 'http://127.0.0.1:3000/'}],
             unavailable: true, unavailableDevices: ['mac1']}
         : {services: [{device: 'pc1', title: 'Docs', port: 3000, url: 'http://127.0.0.1:3000/'},
-            {device: 'pc1', title: 'API', port: 4000, url: 'http://127.0.0.1:4000/'}], unavailable: false};
+            {device: 'pc1', title: 'API', port: 4000, url: 'http://127.0.0.1:4000/'}], unavailable: false, unavailableDevices: []};
       route.fulfill({json: body});
     });
     await page.goto(origin + '/#port-forward');
@@ -222,15 +223,15 @@ try {
     await page.goto(origin + '/#port-forward');
     const status = page.locator('.forward-status');
     await status.waitFor();
-    assert.doesNotMatch(await status.innerText(), /Ports unavailable from/,
-      'An older gateway without unavailableDevices shows only the general notice.');
+    assert.match(await status.innerText(), /Could not load forwarded ports/);
+    assert.equal(await page.getByText('Docs', {exact: true}).count(), 0);
     assert.equal(await page.getByRole('button', {name: 'Retry'}).count(), 1);
     assert.deepEqual(page.errors, []);
     await page.close();
   }
   {
     const page = await openPage();
-    await page.route('**/api/port-forward*', route => route.fulfill({json: {services: [], unavailable: false}}));
+    await page.route('**/api/port-forward*', route => route.fulfill({json: {services: [], unavailable: false, unavailableDevices: []}}));
     await page.goto(origin + '/#port-forward');
     const status = page.locator('.forward-status');
     await status.waitFor();
@@ -244,8 +245,8 @@ try {
     const page = await openPage();
     const accounts = [
       {id: 'a1', label: 'Work', email: 'work@example.test', provider: 'outlook', pollIntervalMinutes: 5, calendarPollIntervalMinutes: 1, status: 'connected',
-        permissions: {mailRead: true, mailDraft: true, mailSend: true, calendarRead: true},
-        chatPermissions: {mailRead: true, mailDraft: true, mailSend: true, calendarRead: true},
+        permissions: {mailRead: true, mailDraft: true, mailSend: true, calendarRead: true, calendarWrite: false},
+        chatPermissions: {mailRead: true, mailDraft: true, mailSend: true, calendarRead: true, calendarWrite: false},
         mailWriteGranted: true, calendarWriteGranted: true},
       {id: 'a2', label: 'Work', email: 'personal.account@gmail.example.test', provider: 'gmail', pollIntervalMinutes: 5, status: 'connected',
         permissions: {mailRead: true, mailDraft: true, mailSend: true},
@@ -292,6 +293,12 @@ try {
     await page.goto(origin + '/#connectors/outlook/a1');
     await page.locator('.account-email').waitFor();
     assert.equal(await page.locator('.account-email').innerText(), 'work@example.test');
+    for (const invalid of [{provider: undefined}, {permissions: undefined, allowAutoReply: true}, {chatPermissions: {}}]) {
+      await page.route('**/api/connectors/accounts', route => route.fulfill({json: {accounts: [{...accounts[0], ...invalid}]}}), {times: 1});
+      await page.reload();
+      await page.getByRole('alert').filter({hasText: 'Could not load accounts.'}).waitFor();
+      assert.equal(await page.getByRole('checkbox').count(), 0);
+    }
     assert.deepEqual(page.errors, []);
     await page.close();
   }
@@ -831,7 +838,7 @@ try {
     await screenshot(page, `memory-danger-${colorScheme}-${width}.png`);
     await page.close();
   }
-  console.log('Port-forward retry, empty and legacy states passed; connector identity and 44px permission target passed; Shared memory preferences, revisions, clearing, Dream memory scopes, main entries, single-response lists, search, edits, deletion, preferences navigation, failure and empty states passed.');
+  console.log('Port-forward retry, empty and malformed states passed; connector identity and 44px permission target passed; Shared memory preferences, revisions, clearing, Dream memory scopes, main entries, single-response lists, search, edits, deletion, preferences navigation, failure and empty states passed.');
 } finally {
   await browser.close();
   await vite.close();

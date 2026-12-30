@@ -1,11 +1,11 @@
 <script lang="ts">
   import {onMount} from 'svelte';
   import {
-    ArtifactError, fileResourceId, loadArtifact, readFileBytes, renameFile, sameOriginFileUrl,
+    ArtifactError, loadArtifact, readFileBytes, renameFile, sameOriginFileUrl,
     type ArtifactEdit, type ArtifactFileRecord, type ArtifactUse,
   } from './artifact-api.ts';
 import {chatMessageHash} from './artifact-links.ts';
-  import {decodeText, filePreview, fileSizeText, looseText, maxTextBytes, readsAsText, sampleBytes} from './text-files.ts';
+  import {decodeText, fileSizeText, looseText, maxTextBytes, readsAsText, sampleBytes} from './text-files.ts';
   import ArtifactColumns from './ArtifactColumns.svelte';
   import ArtifactDocument from './ArtifactDocument.svelte';
   import ArtifactLink from './ArtifactLink.svelte';
@@ -48,9 +48,7 @@ import {chatMessageHash} from './artifact-links.ts';
   let download = $derived(sameOriginFileUrl(record?.downloadUrl));
   let preview = $derived(sameOriginFileUrl(record?.previewUrl ?? record?.downloadUrl));
   let name = $derived(record?.title || t('file'));
-  // What the file is shown as: the preview kind the Chat service states, or what the page works out itself from the
-  // name and type where an older service states none.
-  let kind = $derived(record ? filePreview(record.title, record.mediaType, record.previewKind) : undefined);
+  let kind = $derived(record?.previewKind);
 
   async function loadFile() {
     loading = true;
@@ -79,7 +77,7 @@ import {chatMessageHash} from './artifact-links.ts';
   // and any other text as it is, unrendered. What is not text, more than the page reads whole, or would not come back
   // as it went is shown alone.
   async function open(value: ArtifactFileRecord) {
-    const shownAs = filePreview(value.title, value.mediaType, value.previewKind);
+    const shownAs = value.previewKind;
     // Media and documents are read from their address. Only text is read into the page; a file whose kind the
     // service does not know is read as a sample first to see whether it is text at all.
     let read;
@@ -99,7 +97,7 @@ import {chatMessageHash} from './artifact-links.ts';
     // Writing needs the whole file, bytes that read as text and come back as they went, and a service that keeps
     // versions of files. A file that more than one project holds as a source is left alone: a new version of it
     // would be the source of one project and not of the others.
-    if (!read.truncated && readsAsText(read.bytes) && value.resourceId && (value.projectIds?.length ?? 0) <= 1) writing = value;
+    if (!read.truncated && readsAsText(read.bytes) && (value.projectIds?.length ?? 0) <= 1) writing = value;
   }
 
   // The content holds the file alone, so its name is changed from the tools column. The service renames the resource
@@ -109,8 +107,7 @@ import {chatMessageHash} from './artifact-links.ts';
     if (!record || renaming) return t('renameError');
     renaming = true;
     try {
-      const resource = await fileResourceId(record.id);
-      await renameFile(resource, value);
+      await renameFile(record.resourceId, value);
       if (!alive) return;
       record = {...record, title: value};
       onTitle(value);
@@ -216,10 +213,8 @@ import {chatMessageHash} from './artifact-links.ts';
             onclick={event => void saveFile(event, download)}><Icon name="download" />{t('download')}</a>
         {/if}
         <ArtifactLink target={() => ({kind: 'file', id, title: record?.title})} />
-        {#if record.resourceId}
-          <ArtifactUses kind="file" id={record.resourceId} active={close.compact ? sheet : toolsOpen}
-            onopen={(use, element) => openUse(use, close, element)} />
-        {/if}
+        <ArtifactUses kind="file" id={record.resourceId} active={close.compact ? sheet : toolsOpen}
+          onopen={(use, element) => openUse(use, close, element)} />
       {:else if !loading}
         <p class="artifact-note">{t('unavailable')}</p>
       {/if}

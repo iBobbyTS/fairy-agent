@@ -45,7 +45,8 @@ async function harness(t) {
 
 test('forgetting a topic retires only its snapshot and the command, not original chat or other recent messages', async t => {
   const { ctx, requests, compactions } = await harness(t);
-  const threads = ['source', 'answer'].map(id => ({ id, title: id, branches: [{ id: 'main' }] }));
+  const threads = ['source', 'answer'].map(id => ({ id, title: id,
+    membership: { source: 'manual', collectionId: null }, branches: [{ id: 'main' }] }));
   const store = { threads, get: id => threads.find(row => row.id === id), defaultBranch: thread => thread.branches[0] };
   const journal = dreamJournal(':memory:', store, undefined, () => 100);
   t.after(() => journal.close());

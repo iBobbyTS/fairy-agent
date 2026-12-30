@@ -38,7 +38,7 @@ const target = {
       description: 'new_chat: required. Where each chat is filed. Choose none unless the user names a group or project.' },
     collection_id: { type: 'string', description: 'new_chat with a group or project: its exact ID from chat_list_project.' },
     thread_id: { type: 'string', description: 'thread: the ID of the existing chat, from chat_list_project or search_chats.' },
-      assistant_id: { type: 'string', description: 'ambient: the ID from list_ambient_assistants.' },
+    assistant_id: { type: 'string', description: 'ambient: the ID from list_ambient_assistants.' },
   },
   additionalProperties: false,
   description: 'Where each run happens.',
@@ -46,15 +46,14 @@ const target = {
 const enabled = { type: 'boolean', description: 'false pauses the task. true resumes it.' } as const;
 
 function view(task: ScheduledTask) {
-  const { runs, approvalId: _approval, pendingEdit, ...rest } = task;
+  const { runs, ...rest } = task;
   return { ...rest, nextRunAt: rest.nextRunAt === null ? null : new Date(rest.nextRunAt).toISOString(),
-    pendingEdit: pendingEdit && { name: pendingEdit.name, prompt: pendingEdit.prompt, schedule: pendingEdit.schedule },
     lastRun: runs[0] ? { status: runs[0].status, finishedAt: runs[0].finishedAt } : null };
 }
 
 function card(task: ScheduledTask, action: 'created' | 'edited' | 'deleted'): Record<string, JsonValue> {
   const { frequency, timeZone, time, date, weekdays } = task.schedule;
-  return { id: task.id, action, name: task.name, prompt: task.prompt, target: task.target ?? null,
+  return { id: task.id, action, name: task.name, prompt: task.prompt, target: task.target,
     schedule: { frequency, timeZone, time, ...(date && { date }), ...(weekdays && { weekdays }) },
     nextRunAt: task.nextRunAt === null ? null : new Date(task.nextRunAt).toISOString(), enabled: task.enabled };
 }
@@ -81,7 +80,7 @@ export function scheduledTaskTools(tasks: ScheduledTasksService, sourceThread: (
     }),
     defineTool({
       name: 'view_scheduled_task',
-      description: 'Read the instruction, schedule, target, latest run, and a change that still awaits the user in the panel. Use it for a known task ID. Do not call it to verify a task you just created or changed.',
+      description: 'Read the instruction, schedule, target, and latest run. Use it for a known task ID. Do not call it to verify a task you just created or changed.',
       parameters: { taskId },
       output,
       async execute({ taskId }, { agent, signal }) {
@@ -91,7 +90,7 @@ export function scheduledTaskTools(tasks: ScheduledTasksService, sourceThread: (
     }),
     defineTool({
       name: 'create_scheduled_task',
-      description: 'Create a scheduled task from what the user asked for. It takes effect at once and the conversation shows its card, so do not ask for an approval and do not read the task back. For new_chat, give the title of each chat it starts and where the chats are filed. For thread, use the ID of the existing chat. For ambient, use the ID from the ambient tool.',
+      description: 'Create a scheduled task from what the user asked for. It takes effect at once and the conversation shows its card, so do not read the task back. For new_chat, give the title of each chat it starts and where the chats are filed. For thread, use the ID of the existing chat. For ambient, use the ID from the ambient tool.',
       parameters: { name: { ...taskName, required: true }, prompt: { ...prompt, required: true },
         schedule: { ...schedule, required: true }, target: { ...target, required: true } },
       output,

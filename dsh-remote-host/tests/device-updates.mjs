@@ -40,18 +40,14 @@ async function waitFor(check, timeout = 12_000) {
   }
   throw Error('Condition timed out');
 }
-async function version(label, moved = false) {
-  const implementation = moved ? dshRelease : repo;
-  await writeFile(join(implementation, 'mac', 'bridge.mjs'), childBridge(label));
-  if (moved) {
-    await cp(new URL('../mac/bridge.mjs', import.meta.url), join(repo, 'mac', 'bridge.mjs'));
-  }
+async function version(label) {
+  await writeFile(join(dshRelease, 'mac', 'bridge.mjs'), childBridge(label));
   git('add', '.');
   git('commit', '-m', label);
   return git('rev-parse', 'HEAD');
 }
 function install(...args) {
-  return execFileSync(process.execPath, [join(repo,'device','install.mjs'),state,...args], {stdio:'pipe'});
+  return execFileSync(process.execPath, [join(dshRelease,'device','install.mjs'),state,...args], {stdio:'pipe'});
 }
 function spawnSupervisor() {
   return spawn(process.execPath,[join(state,'bridge-updates','supervisor.mjs'),state],{
@@ -95,10 +91,10 @@ let child, upgrade, host;
 try {
   await mkdir(repo, {recursive:true});
   await mkdir(state);
-  await mkdir(join(repo, 'mac'));
   await cp(new URL('../device', import.meta.url), join(repo,'device'), {recursive:true});
   await cp(new URL('device/', dshSource), join(dshRelease, 'device'), {recursive:true});
-  await cp(new URL('mac/port-forward.mjs', dshSource), join(repo,'mac','port-forward.mjs'));
+  await mkdir(join(dshRelease, 'mac'));
+  await cp(new URL('mac/port-forward.mjs', dshSource), join(dshRelease, 'mac', 'port-forward.mjs'));
   execFileSync('git', ['init', '-b', 'main', checkout], {stdio:'pipe'});
   git('config', 'user.name', 'DSH Test');
   git('config', 'user.email', 'fixture@example.test');
@@ -122,6 +118,7 @@ try {
   await writeFile(join(legacyUpdates,'supervisor.mjs'),'// Legacy rollback fixture');
   await writeFile(legacyManifest,legacySelection);
   await writeFile(join(legacyPlugin,'notifications.js'),'throw Error("Do not load the legacy release.");');
+  for (const alias of ['--unlock','--resume-updates']) assert.throws(() => install(alias), /Unknown option/);
   install();
   if (monorepo) {
     git('remote', 'set-url', 'origin', temp);
@@ -159,9 +156,7 @@ try {
     }
   })();
   try {
-    await mkdir(join(dshRelease, 'mac'));
-    await cp(new URL('mac/port-forward.mjs', dshSource), join(dshRelease, 'mac', 'port-forward.mjs'));
-    hotCommit = await version('hot', true);
+    hotCommit = await version('hot');
     await waitFor(async () => (await status()).release === 'hot');
     if (monorepo) {
       const releases = join(state, 'bridge-updates', 'releases');
@@ -176,11 +171,11 @@ try {
       await waitFor(async () => execFileSync('git', ['-C', cache, 'rev-parse', 'refs/remotes/origin/main'],
         {encoding:'utf8',stdio:'pipe'}).trim() === unrelated);
     }
-    restartCommit = await version('restart', true);
+    restartCommit = await version('restart');
     await waitFor(async () => (await status()).release === 'restart');
     assert.equal((await host.status()).pluginVersion,pluginPackage.version);
     assert.equal(await readFile(legacyManifest,'utf8'),legacySelection);
-    await writeFile(join(repo,'mac','bridge.mjs'), "throw Error('fixture: cannot start');");
+    await writeFile(join(dshRelease,'mac','bridge.mjs'), "throw Error('fixture: cannot start');");
     git('add','.'); git('commit','-m','failed readiness');
     await waitFor(async () => (await readFile(join(state,'updates.log'),'utf8')).includes('exited before readiness'));
     assert.equal((await status()).release,'restart');
@@ -221,7 +216,7 @@ try {
   assert.equal(JSON.parse(await readFile(pinFile,'utf8')).commit,initialCommit);
 
   // Main moving forward must not wake the pinned bridge, including after a supervisor restart.
-  const futureCommit = await version('future', true);
+  const futureCommit = await version('future');
   await delay(600);
   assert.equal((await status()).release,'initial');
   await restartSupervisor();

@@ -88,6 +88,10 @@ test('plugin requires local authority and matches existing sessions to their sel
   assert.equal((await f.call({ headers: { 'x-fairy-local-dispatch': 'b'.repeat(64) } })).status, 403);
   assert.equal((await f.call({ method: 'POST', body: f.body })).status, 403);
   assert.deepEqual((await f.list()).data.workspaces.map(({ id }) => id), ['workspace-a', 'workspace-b']);
+  for (const workspaceId of [undefined, 'workspace-a']) {
+    const target = { ...f.body.target, workspaceId, workspace: 'workspace-a' };
+    assert.equal((await f.submit({ ...f.body, target })).status, 400);
+  }
   assert.equal((await f.submit({ ...f.body, target: { ...f.body.target, workspaceId: 'workspace-b' } })).status, 404);
   assert.equal((await f.submit({ ...f.body, target: { ...f.body.target, sessionId: 'archived-a' } })).status, 404);
   assert.equal(f.messages.length, 0);

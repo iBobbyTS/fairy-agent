@@ -71,8 +71,7 @@ async function loadSnapshot(){
     const u=new URL(j.url);
     if(u.protocol!=='http:'||u.hostname!=='127.0.0.1'||Number(u.port)!==j.port||!u.searchParams.get('token'))return null;
     return {port:j.port,url:j.url,updatedAt:j.updatedAt||null,pluginVersion:typeof j.pluginVersion==='string'?j.pluginVersion:null,
-      delegationKey:typeof j.delegationKey==='string'&&/^[0-9a-f]{64}$/.test(j.delegationKey)?j.delegationKey:undefined,
-      pluginUpdate:Object.hasOwn(j,'pluginUpdate') ? (j.pluginUpdate??null) : undefined};
+      delegationKey:typeof j.delegationKey==='string'&&/^[0-9a-f]{64}$/.test(j.delegationKey)?j.delegationKey:undefined};
   }catch{return null;}
 }
 async function getAuthenticatedHost(){
@@ -109,7 +108,7 @@ async function getAuthenticatedHost(){
 async function status(){
   const [running,host]=await Promise.all([dshProcessRunning(),getAuthenticatedHost()]);
   return {ok:true,deviceOnline:true,appRunning:running||Boolean(host),hostReady:Boolean(host),state:host?'ready':running?'host_starting':'app_stopped',profile:'desktop',pluginVersion:host?.pluginVersion??null,
-    managedUpdates:process.env.DSH_BRIDGE_MANAGED==='1',commit:process.env.DSH_BRIDGE_COMMIT||null,pluginUpdate:host?.pluginUpdate,time:new Date().toISOString()};
+    managedUpdates:process.env.DSH_BRIDGE_MANAGED==='1',commit:process.env.DSH_BRIDGE_COMMIT||null,time:new Date().toISOString()};
 }
 function acceptableOrigin(req){ const origin=req.headers.origin; const safeOrigin=`https://${req.headers.host}`; if(origin!==undefined && origin!==safeOrigin) return false; if(!origin && !['GET','HEAD','OPTIONS'].includes(req.method||'GET'))return false; return true; }
 function backendHeaders(req, host, websocket=false){
@@ -181,9 +180,14 @@ const server=http.createServer(async (req,res)=>{
         const info=await stat(file);
         if((!IS_WIN&&(info.mode&0o077)!==0)||info.size>512000)throw new Error('invalid spool');
         const events=JSON.parse(await readFile(file,'utf8'));
-        if(!Array.isArray(events))throw new Error('invalid spool');
+        if(!Array.isArray(events)||events.some(e=>typeof e?.project!=='string'||typeof e.name!=='string')){
+          throw new Error('invalid spool');
+        }
         return sendJson(res,200,{ok:true,events:events.slice(-1000),openSessions});
-      }catch{return sendJson(res,200,{ok:true,events:[],openSessions});}
+      }catch(error){
+        if(error.code==='ENOENT')return sendJson(res,200,{ok:true,events:[],openSessions});
+        return sendJson(res,500,{ok:false,code:'invalid_notifications'});
+      }
     }
     if(url.pathname==='/bridge/status' && req.method==='GET'){
       if(!authenticControl(req)) return sendJson(res,403,{ok:false,code:'forbidden'});

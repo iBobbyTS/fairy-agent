@@ -6,8 +6,7 @@ const savers = new Map<string, { save: Save; draftKey?: string }>();
 
 export type Values = Record<string, unknown>;
 
-// Only JSON null means the server has no saved state. A missing or malformed reply
-// must go through the read/write failure path, never the cache or conflict resolver.
+// Only JSON null means the server has no saved state. An invalid reply is a read/write failure.
 export function parseWidgetState(value: unknown): Values | null {
   if (value === null) return null;
   if (typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid widget state.');
@@ -30,23 +29,20 @@ export function widgetWrite(expected: Values | null, values: Values) {
   return expected === null ? { values, createOnly: true } : { values, expected };
 }
 
-// What follows from reading the saved state of an interactive answer. The copy of this browser is moved to the
-// server only when the server has none, and nothing at all is written while the saved state could not be read:
-// that is not the same as no saved state, and an older copy must not replace what another device saved.
+// Only an unconfirmed edit in this tab can create state after a confirmed empty read.
 export type Reconcile =
   | { kind: 'show'; values: Values | undefined }
   | { kind: 'create'; values: Values }
   | { kind: 'conflict'; saved: Values }
   | { kind: 'unread' };
 
-export function reconcileRead(read: 'unread' | Values | null, held?: Values, local?: Values): Reconcile {
+export function reconcileRead(read: 'unread' | Values | null, held?: Values): Reconcile {
   if (read === 'unread') return { kind: 'unread' };
   if (read !== null) {
     // Something is stored. A change that was made without knowing it is the user's to keep or to drop.
     return held && JSON.stringify(held) !== JSON.stringify(read) ? { kind: 'conflict', saved: read } : { kind: 'show', values: read };
   }
-  const copy = held ?? local;
-  return copy ? { kind: 'create', values: copy } : { kind: 'show', values: undefined };
+  return held ? { kind: 'create', values: held } : { kind: 'show', values: undefined };
 }
 
 // A read started before a newer acknowledgement cannot arbitrate a conflict for it.
@@ -56,7 +52,7 @@ export function reconcilePreflight(checked: Values | null, latest: Values | null
   return checked && current ? 'conflict' : 'review';
 }
 
-// Keep unconfirmed snapshots in this document, never in the shared confirmed cache.
+// Keep unconfirmed snapshots in this document and tab.
 // A new mount claims its own token even when its values equal a pending write.
 type Draft = { values: Values; oversized?: { base: Values | null | undefined } };
 const drafts = new Map<string, Draft>();
@@ -76,10 +72,17 @@ function updateDocumentDraft(key: string, draft?: Draft) {
   else if (previousSize && !drafts.size) window.removeEventListener('beforeunload', warnPending);
 }
 
-export function claimWidgetDraft(key: string, stored?: Values) {
+export function claimWidgetDraft(key: string) {
   const prior = drafts.get(key);
-  if (!prior && !stored) return;
-  const draft = prior ? { ...prior } : { values: stored! };
+  let draft: Draft;
+  if (prior) draft = { ...prior };
+  else {
+    try {
+      const values = parseWidgetState(JSON.parse(sessionStorage.getItem(key) ?? 'null'));
+      if (!values) return;
+      draft = { values };
+    } catch { return; }
+  }
   updateDocumentDraft(key, draft);
   return draft;
 }
@@ -142,8 +145,7 @@ export function hasForkDestination(value: unknown): boolean {
     thread.branches.some(branch => branch?.id === branchId);
 }
 
-// An explicit retry reuses the exact message and model selection from dispatch. The
-// text of an unconfirmed edit belongs only to this tab, never the shared widget cache.
+// An explicit retry reuses the exact message and model selection from dispatch in this tab.
 export type PendingFork = { operationId: string; snapshot: string };
 export type TurnRequest = { messageId: number; model?: string; reasoningEffort?: string } & (
   { mode: 'edit'; text: string } | { mode: 'regenerate' }

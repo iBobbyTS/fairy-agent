@@ -5,10 +5,12 @@ import {fileURLToPath} from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const [action, selected, ...extra] = process.argv.slice(2);
 const consumers = ["chat", "web-frontend"];
-if (!["sync", "check"].includes(action) || extra.length ||
+if (!["sync", "check", "inputs"].includes(action) || extra.length ||
     (selected !== undefined && !consumers.includes(selected))) {
-  throw Error("Usage: node tools/shared.mjs sync|check [chat|web-frontend]");
+  throw Error("Usage: node tools/shared.mjs sync|check|inputs [chat|web-frontend]");
 }
+
+const inputs = new Set(["tools/shared.mjs"]);
 
 // Only exported package files enter a component build context. No recursive copies.
 for (const app of selected ? [selected] : consumers) {
@@ -23,6 +25,10 @@ for (const app of selected ? [selected] : consumers) {
       const source = join(root, "packages", pkg, file);
       const target = join(dir, file);
       if (!lstatSync(source).isFile()) throw Error(`Not a shared source file: ${source}`);
+      if (action === "inputs") {
+        inputs.add(`packages/${pkg}/${file.slice(2)}`);
+        continue;
+      }
       const contents = readFileSync(source);
       const existing = lstatSync(target, {throwIfNoEntry: false});
       if (existing && !existing.isFile()) throw Error(`Not a regular file: ${target}`);
@@ -34,3 +40,4 @@ for (const app of selected ? [selected] : consumers) {
     }
   }
 }
+if (action === "inputs") console.log(JSON.stringify([...inputs]));

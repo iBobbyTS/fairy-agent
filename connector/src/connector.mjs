@@ -34,15 +34,13 @@ function appointmentTime(value) {
   return hasOffset(value?.dateTime) ? Date.parse(value.dateTime) : NaN;
 }
 
-function mail(value, includeBody = false) {
+function mail(value) {
   return {
     id: compact(value.id, 1024), subject: compact(value.subject, 512),
     receivedDateTime: compact(value.receivedDateTime, 40),
     from: compact(value.from?.emailAddress?.address, 320),
     fromName: compact(value.from?.emailAddress?.name, 256),
     preview: compact(value.bodyPreview, 512), webLink: compact(value.webLink, 4096),
-    ...(includeBody ? { body: compact(value.body?.content, 32_000),
-      replyTo: (value.replyTo ?? []).slice(0, 10).map(item => compact(item.emailAddress?.address, 320)).filter(Boolean).join(', ') } : {}),
   };
 }
 
@@ -104,7 +102,7 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
 
   function publicAccount(value) {
     return {
-      id: value.id, label: value.label, email: value.email, allowAutoReply: Boolean(value.allow_reply),
+      id: value.id, provider: value.provider, label: value.label, email: value.email,
       permissions: permissionsFor(value, 'ambient'),
       chatPermissions: permissionsFor(value, 'chat'),
       calendarWriteGranted: grantsCalendarWrite(store.decrypt(value.credential, value.id)),
@@ -118,7 +116,7 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
   }
 
   function startConnect(accountId, enableCalendarWrite = false, client) {
-    client = consumer(client);
+    client = consumer(client, enableCalendarWrite);
     if (typeof enableCalendarWrite !== 'boolean' || (enableCalendarWrite && !accountId)) {
       throw new ConnectorError(400, 'Select an Outlook account for calendar authorization');
     }
@@ -164,7 +162,7 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
         }
         db.prepare('UPDATE source_sync SET next_poll = ?, error = NULL WHERE account_id = ?').run(now(), id);
       } else {
-        db.prepare(`INSERT INTO accounts (id, graph_id, email, label, credential, connected_at, poll_minutes) VALUES (?, ?, ?, ?, ?, ?, 1)`)
+        db.prepare(`INSERT INTO accounts (id, provider, graph_id, email, label, credential, connected_at) VALUES (?, 'outlook', ?, ?, ?, ?, ?)`)
           .run(id, graphId, email, compact(profile.displayName, 128) || email, encrypted, now());
         const insert = db.prepare('INSERT INTO source_sync (account_id, kind, initializing, next_poll) VALUES (?, ?, 1, ?)');
         for (const kind of kinds) insert.run(id, kind, now());
@@ -284,11 +282,7 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
     const { pollIntervalMinutes: pollMinutes = value.poll_minutes,
       calendarPollIntervalMinutes: calendarMinutes = value.calendar_poll_minutes } = input;
     const { client, flags, patch } = permissionsPatch(value, input);
-    if (input.allowAutoReply !== undefined && (client !== 'ambient' || typeof input.allowAutoReply !== 'boolean')) {
-      throw new ConnectorError(400, 'Invalid Outlook account settings');
-    }
-    const { mailRead, mailDraft, calendarRead, calendarWrite } = flags;
-    const mailSend = patch.mailSend ?? input.allowAutoReply ?? flags.mailSend;
+    const { mailRead, mailDraft, mailSend, calendarRead, calendarWrite } = flags;
     if (![pollMinutes, calendarMinutes].every(minutes => Number.isInteger(minutes) && minutes >= 1 && minutes <= 1440)) {
       throw new ConnectorError(400, 'Invalid Outlook account settings');
     }
@@ -324,7 +318,7 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
 
   function storeEvent(value, kind, type, occurredAt, data, revision) {
     const id = hash([value.id, kind, data.id, type, revision]);
-    eventLog.append(id, value.id, kind, occurredAt, type, data);
+    eventLog.append(id, value.id, kind, occurredAt, type, data.id, data);
   }
 
   function acceptMail(value, entry) {
@@ -435,26 +429,6 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
     };
   }
 
-  async function mutateMail(value, input, resourceId, reply, client) {
-    const flags = permissionsFor(value, client);
-    if (!reply && !(flags.mailRead && flags.mailDraft)) throw new ConnectorError(403, 'Outlook drafts are disabled for this source');
-    if (reply && !(flags.mailSend && (client === 'ambient' || flags.mailRead))) throw new ConnectorError(403, 'Outlook sending is disabled for this account');
-    const text = required(input.input?.text ?? input.input?.body, 'reply text', 16_000);
-    const requestId = required(input.requestId, 'requestId', 256);
-    // A reply that Ambient sends names its event. A draft reply that names one is held to the same message.
-    const eventId = reply && client === 'ambient' || input.eventId != null || input.input?.eventId != null
-      ? required(input.eventId ?? input.input?.eventId, 'eventId', 256) : undefined;
-    if (eventId && !eventTargetsMessage(db, value.id, eventId, resourceId)) {
-      throw new ConnectorError(403, 'Automatic replies and forwards may only address the triggering Outlook message');
-    }
-    const fingerprint = hash([value.id, input.action, resourceId, text, eventId, ...(client === 'chat' ? [client] : [])]);
-    return recordAction(value, requestId, fingerprint, async () => {
-      const path = `${mailPath(resourceId)}/${reply ? 'reply' : 'createReply'}`;
-      const response = await authorized(value, path, { permission: reply ? 'mailSend' : 'mailDraft', client, body: { comment: text } });
-      return reply ? { status: 'accepted' } : { status: 'drafted', ...mail(response) };
-    });
-  }
-
   async function composeMail(value, input, client) {
     const { action } = input;
     const sending = action === 'send_mail' || action === 'send_mail_draft';
@@ -486,7 +460,7 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
         const existing = await getOutlookDraft(call, path, resourceId, value.email, false);
         checkDraftVersion(input.input.version, existing);
         await updateOutlookDraft(call, null, path, existing, fields, [], []);
-        return { status: 'drafted', id: resourceId, draftId: resourceId, threadId: existing.threadId, webLink: existing.webLink };
+        return { status: 'drafted', draftId: resourceId, threadId: existing.threadId, webLink: existing.webLink };
       });
       return write();
     });
@@ -590,7 +564,7 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
     }
     if (mailReadActions.has(input.action)) {
       const call = path => authorized(value, path, { permission: 'mail', client });
-      return createMailReader({ provider: 'outlook', ...outlookMailReader(call, mail), parseAttachment })(input, client, value);
+      return createMailReader({ ...outlookMailReader(call, mail), parseAttachment })(input, client, value);
     }
     if (input.action === 'read_mail_draft') {
       const id = required(input.resourceId, 'draft ID', 1024);
@@ -600,9 +574,6 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
       return agentDraft(draft, value.id, { canEdit: flags.mailDraft, canSend: flags.mailSend }, input.input?.body_offset);
     }
     if (mailWriteActions.has(input.action)) return composeMail(value, input, client);
-    const resourceId = required(input.resourceId, 'resourceId', 1024);
-    if (input.action === 'read_mail') return mail(await authorized(value, mailPath(resourceId), { permission: 'mail', client }), true);
-    if (input.action === 'draft_reply' || input.action === 'reply_mail') return mutateMail(value, input, resourceId, input.action === 'reply_mail', client);
     throw new ConnectorError(400, 'Unsupported Outlook action');
   }
 
@@ -630,7 +601,7 @@ export function createConnector({ store, graph, google = createGoogleClient(), n
       const connected = value.status === 'connected';
       return kinds.map(kind => ({
         id: sourceId(value.id, kind), accountId: value.id, label: `${value.label} · ${kind === 'mail' ? '邮件' : '日历'}`,
-        kind, readEnabled: connected && (kind === 'mail' ? flags.mailRead : flags.calendarRead),
+        kind, provider: value.provider, readEnabled: connected && (kind === 'mail' ? flags.mailRead : flags.calendarRead),
         draftEnabled: kind === 'mail' && connected && flags.mailDraft,
         calendarWrite: kind === 'calendar' && connected && flags.calendarWrite && grantsCalendarWrite(store.decrypt(value.credential, value.id)),
         allowAutoReply: kind === 'mail' && connected && flags.mailSend,

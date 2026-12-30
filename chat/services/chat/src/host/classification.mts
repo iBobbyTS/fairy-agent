@@ -125,7 +125,7 @@ export function firstTurnOrganizer(store: ThreadStore, classify: (groups: Collec
   async function resolve(id: string, text: string) {
     const thread = store.get(id);
     const sessionId = thread?.branches[0]?.sessionId;
-    const groups = thread?.membership?.source === 'pending' ? store.collections : undefined;
+    const groups = thread?.membership.source === 'pending' ? store.collections : undefined;
     const result = sessionId
       ? await bounded(AbortSignal.timeout(timeout), signal => classify(groups, text, signal, sessionId)) : undefined;
     store.finishNaming(id, result?.title);
@@ -140,7 +140,7 @@ export function firstTurnOrganizer(store: ThreadStore, classify: (groups: Collec
       job = resolve(id, thread.firstMessage).finally(() => jobs.delete(id));
       jobs.set(id, job);
     }
-    if (thread.membership?.source === 'pending') return job;
+    if (thread.membership.source === 'pending') return job;
     void job.catch(() => console.warn('[agent-chat] Automatic title unavailable.'));
   };
 }
@@ -180,7 +180,7 @@ export function answerFiling(ctx: FairyRuntime, store: ThreadStore, timeout = 10
     async file(threadId: string, id: SessionId) {
       const turn = active.get(id);
       active.delete(id);
-      if (store.get(threadId)?.membership?.source !== 'pending') return;
+      if (store.get(threadId)?.membership.source !== 'pending') return;
       const input = turn?.request;
       const answer = turn?.answer;
       let group: Filing | undefined;

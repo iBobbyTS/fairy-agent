@@ -15,10 +15,10 @@ python3 -m venv .venv
 
 ## Build the NAS image
 
-Build from a clean `memory/` checkout on the build machine. The image contains the Python service and its offline tokenizer; the host port in [NAS Compose](services/memory/compose.nas.yaml) is loopback-only.
+Run these commands from `memory/` at the selected monorepo commit. Use only this component directory as the build context. The image contains the Python service and its offline tokenizer; the host port in [NAS Compose](services/memory/compose.nas.yaml) is loopback-only.
 
 ```sh
-release=v0.1.0
+release=$(git rev-parse --short=12 HEAD)
 docker buildx build --platform linux/amd64 \
   --tag "fairy-memory:$release" --output "type=docker,dest=fairy-memory-$release.tar" \
   --file services/memory/Dockerfile .
