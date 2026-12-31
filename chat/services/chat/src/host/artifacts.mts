@@ -292,13 +292,13 @@ export function createArtifacts(store: ReturnType<typeof createArtifactStore>, l
         const { id, kind, revisionId, versionId, replayed, title: savedTitle } = create({ title, markdown, operationId, editSessionId, source }, actor);
         return { id, kind, title: savedTitle, revisionId, versionId, replayed: !!replayed };
       }
-      case 'edit': {
+      case 'edit': return store.withBodies(() => {
         const id = idOf(input.id);
         const baseRevisionId = idOf(input.baseRevisionId);
         const { title, markdown, replaced } = applyEdit(store.requireDocument(id, baseRevisionId), input);
         const { editSessionId, operationId } = input;
         return { ...edit(id, { baseRevisionId, title, markdown, editSessionId, operationId }, actor), uncommitted: false, replaced };
-      }
+      });
       case 'record_email_draft': return recordEmailDraft(input);
       default: throw new HttpError(400, 'Unknown artifact action.');
     }
@@ -311,7 +311,7 @@ export function createArtifacts(store: ReturnType<typeof createArtifactStore>, l
   }
 
   return { create, edit, restore, get, search, read, uses, action, recordEmailDraft, backfill,
-    revisions: store.revisions, document: store.requireDocument };
+    revisions: store.revisions, document: store.requireDocument, withBodies: store.withBodies };
 }
 
 export interface ArtifactToolOptions {
@@ -412,7 +412,7 @@ export function artifactTools(artifacts: ReturnType<typeof createArtifacts>, opt
     async execute(args, { agent, signal }) {
       signal.throwIfAborted();
       const { id, base_revision_id, create_revision, ...change } = args;
-      return editReceipt(options.edits!.edit(session(agent), id, change, create_revision === true, base_revision_id));
+      return artifacts.withBodies(() => editReceipt(options.edits!.edit(session(agent), id, change, create_revision === true, base_revision_id)));
     },
   });
 

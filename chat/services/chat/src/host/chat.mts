@@ -252,7 +252,10 @@ export function configureChat(ctx: FairyRuntime) {
   const resourceCatalog = createResourceCatalog(join(home, 'chat-resources.sqlite'));
   ctx.effect(() => () => resourceCatalog.close());
   const artifactStore = createArtifactStore(join(home, 'chat-artifacts.sqlite'));
-  ctx.effect(() => () => artifactStore.close());
+  ctx.effect(() => {
+    artifactStore.startArchiving();
+    return () => artifactStore.close();
+  });
   const files = createFiles(join(home, 'chat-files'), ctx.attachments, resourceCatalog, file => {
     // The upload is already durable. An index failure must not report a failed publication.
     try { queueChatFile(file); } catch { console.warn('[agent-chat] Could not queue an uploaded file for indexing.'); }
@@ -899,7 +902,7 @@ export function configureChat(ctx: FairyRuntime) {
       file(id) {
         if (resourceCatalog.removed(id)) return;
         if (files.available(id)) return { name: files.info(id).name };
-        const doc = artifactStore.byRevision(id);
+        const doc = artifactStore.revisionLabel(id);
         if (doc) return { name: doc.title, id: doc.id };
       },
     });

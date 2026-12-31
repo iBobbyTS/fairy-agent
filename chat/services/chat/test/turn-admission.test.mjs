@@ -14,7 +14,7 @@ const models = ['deepseek-v4.1-flash', 'deepseek-v4-pro'].map(id => ({
 const selection = { model: models[1].id, reasoningEffort: 'high' };
 let port; // Chat reads its local HTTP authority once, at import time.
 
-async function host(t, respond) {
+async function host(t, respond, seed) {
   if (!port) {
     await using probe = createServer().listen(0, '127.0.0.1');
     await once(probe, 'listening');
@@ -99,6 +99,7 @@ async function host(t, respond) {
     assert.ok(response.ok, `${path}: ${response.status} ${JSON.stringify(result)}`);
     return result;
   }
+  seed?.(home);
   await restart();
   const { id, branches } = await api('threads', {});
   const branch = `threads/${id}/branches/${branches[0].id}`;
@@ -786,6 +787,38 @@ test('stopping a turn settles only accepted edits and never retries a conflicted
   assert.equal(events.filter(e => e.type === 'fairy/artifact-saved').length, 1);
   assert.equal((await api(path)).revisionId, manual.revisionId);
   assert.equal((await api(path + '/revisions')).items.length, 4);
+});
+
+test('Chat startup archives idle history; API downloads exact saves and restores the pinned version as a hot head', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { createArtifactStore } = await import('../dist/host/artifact-store.mjs');
+  const get = globalThis.fetch;
+  let path, pinned, head;
+  const { api, restart } = await host(t, () => {}, home => {
+    path = join(home, 'chat-artifacts.sqlite');
+    const seed = createArtifactStore(path, () => Date.now() - 2 * 86_400_000);
+    try {
+      pinned = seed.create({ title: 'Report', markdown: '旧版🌱\r\nBody' }, 'user');
+      head = seed.edit(pinned.id, { baseRevisionId: pinned.revisionId, markdown: 'new' }, 'user').document;
+    } finally { seed.close(); }
+  });
+  const db = new DatabaseSync(path, { readOnly: true });
+  t.after(() => db.close());
+  const pack = db.prepare('SELECT pack_id FROM artifact_document_revisions WHERE id=?');
+  await t.waitFor(() => assert.ok(pack.get(pinned.revisionId).pack_id), { timeout: 5000 });
+  const base = 'artifacts/' + pinned.id;
+  const opened = await api(base + '?revisionId=' + pinned.revisionId);
+  assert.equal(opened.markdown, pinned.markdown);
+  const response = await get(`http://127.0.0.1:${port}${opened.downloadUrl}`);
+  assert.equal(response.status, 200);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.from(pinned.markdown));
+  const saved = await api(base + '/restore', { revisionId: pinned.revisionId, baseRevisionId: head.revisionId, operationId: randomUUID() });
+  assert.equal(saved.markdown, pinned.markdown);
+  assert.notEqual(saved.revisionId, pinned.revisionId);
+  assert.equal(pack.get(saved.revisionId).pack_id, null);
+  await restart();
+  assert.equal((await api(base)).revisionId, saved.revisionId);
+  assert.equal((await api(base + '/revisions')).items[0].restoredFrom, pinned.revisionId);
 });
 
 test('an Ambient delegation cannot authorize Chat history from its own instruction', async t => {

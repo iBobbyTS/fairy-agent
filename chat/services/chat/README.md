@@ -247,7 +247,13 @@ docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,size=176m,mode
 - Chat keeps one working copy per document and branch. Explicit commits each create a version if changed, and turn settlement (including cancellation) attempts one save per remaining edited document. Ambient publishes each edit immediately; consecutive changes in one run share one group until a different writer commits. The editing tool cannot supply session or operation identities.
 - File uploads, file revisions, execution outputs and mailbox drafts are outside document grouping. Within the document library, only the latest committed body is indexed. Superseded work is removed from the index queue; no-ops and replays do not invalidate the current index.
 
-**Storage:** new stores are created with the complete current schema. Incompatible databases are rejected rather than upgraded or cleared. Keep the original data intact and use a matching binary and backup together for recovery. SQLite reuses freed pages; there is no automatic `VACUUM` or history deletion.
+### Incremental document archival
+
+Chat [archives](src/host/artifact-packs.mts) old document bodies at startup, hourly and after a save advances the head. The current revision always stays inline. Other saves become eligible after 24 hours. If a document’s uncompressed **history** exceeds 16 MiB, the oldest saves are packed toward 4 MiB even when recent. Idle documents need no new save to qualify.
+
+Each independent Zstd level 3 frame holds up to 16 full snapshots of one document and at most 2 MiB of UTF-8 input. Packs do not follow display groups, depend on one another or get repacked. The worker yields between batches, verifies a byte-for-byte round trip outside the write transaction, then atomically rechecks the selected bodies and switches their references. A failed batch leaves those originals intact. Reads verify the frame and its save directory, and a sequential merge reuses the current decoded frame. Lists and titles do not require decompression. A restore always writes changed content inline as a new head.
+
+**Storage:** new stores are created with the complete current schema, including inline and packed revisions. Incompatible databases are rejected rather than upgraded or cleared. Keep the original data intact and use a matching binary and backup together for recovery. SQLite reuses freed pages; there is no automatic `VACUUM` or history deletion.
 
 ## Resumable upload testing
 

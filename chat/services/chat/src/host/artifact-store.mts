@@ -1,4 +1,5 @@
 import { initializeSchema } from './sqlite-schema.mjs';
+import { revisionPackSchema, revisionPacks, type StoredBody } from './artifact-packs.mjs';
 import { mergeText } from '@agent/contracts/document-merge';
 import { validDraftId } from './attached-artifacts.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -89,11 +90,15 @@ export function createArtifactStore(path: string, now = Date.now) {
       CREATE TABLE artifact_document_revisions (
         ordinal INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
         artifact_id TEXT NOT NULL REFERENCES artifact_documents(id), parent_id TEXT,
-        title TEXT NOT NULL, markdown TEXT NOT NULL, created_at TEXT NOT NULL,
+        title TEXT NOT NULL, inline_body TEXT NOT NULL, created_at TEXT NOT NULL,
         created_by TEXT NOT NULL CHECK (created_by IN ('user', 'chat', 'ambient')),
         version_id TEXT NOT NULL REFERENCES artifact_document_revisions(id), edit_session_id TEXT,
         save_kind TEXT NOT NULL CHECK (save_kind IN ('auto', 'explicit', 'restore')),
-        restored_from TEXT REFERENCES artifact_document_revisions(id)
+        restored_from TEXT REFERENCES artifact_document_revisions(id),
+        body_bytes INTEGER NOT NULL CHECK (body_bytes >= 0),
+        pack_id INTEGER REFERENCES artifact_revision_packs(id), pack_offset INTEGER,
+        CHECK ((pack_id IS NULL AND pack_offset IS NULL) OR
+          (pack_id IS NOT NULL AND pack_offset IS NOT NULL AND pack_offset >= 0 AND inline_body=''))
       ) STRICT;
       CREATE INDEX artifact_document_history ON artifact_document_revisions(artifact_id, ordinal);
       CREATE TABLE artifact_email_drafts (
@@ -107,6 +112,7 @@ export function createArtifactStore(path: string, now = Date.now) {
         PRIMARY KEY(actor, operation_id)
       ) STRICT;
       CREATE INDEX artifact_version_history ON artifact_document_revisions(artifact_id, version_id, ordinal);
+      ${revisionPackSchema}
     `);
     db.exec('PRAGMA synchronous = FULL');
   } catch (error) {
@@ -114,15 +120,19 @@ export function createArtifactStore(path: string, now = Date.now) {
     throw error;
   }
 
-  const columns = `d.id, 'document' AS kind, r.title, r.id AS revisionId, r.version_id AS versionId, r.markdown,
+  const packs = revisionPacks(db, now, atomic);
+  const columns = `d.id, 'document' AS kind, r.title, r.id AS revisionId, r.version_id AS versionId,
+    r.inline_body AS inlineBody, r.pack_id AS packId,
     d.created_at AS createdAt, r.created_at AS updatedAt, r.created_by AS createdBy`;
   const summaryColumns = `d.id, 'document' AS kind, r.title, r.id AS revisionId, r.version_id AS versionId,
     d.created_at AS createdAt, r.created_at AS updatedAt, r.created_by AS createdBy,
-    length(cast(r.markdown AS BLOB)) AS bytes`;
+    r.body_bytes AS bytes`;
   const head = db.prepare(`SELECT ${columns} FROM artifact_documents d JOIN artifact_document_revisions r ON r.id=d.head WHERE d.id=?`);
   const revision = db.prepare(`SELECT ${columns} FROM artifact_documents d JOIN artifact_document_revisions r ON r.artifact_id=d.id WHERE d.id=? AND r.id=?`);
   const byRevision = db.prepare(`SELECT ${columns} FROM artifact_documents d JOIN artifact_document_revisions r ON r.artifact_id=d.id WHERE r.id=?`);
-  const since = db.prepare(`SELECT title, markdown, created_by AS createdBy FROM artifact_document_revisions
+  const labelByRevision = db.prepare('SELECT artifact_id AS id, title FROM artifact_document_revisions WHERE id=?');
+  const since = db.prepare(`SELECT id AS revisionId, title, inline_body AS inlineBody, pack_id AS packId, created_by AS createdBy
+    FROM artifact_document_revisions
     WHERE artifact_id=? AND ordinal > (SELECT ordinal FROM artifact_document_revisions WHERE id=?) ORDER BY ordinal`);
   const currentHead = db.prepare('SELECT head FROM artifact_documents WHERE id=?');
   function currentRevision(id: string) {
@@ -148,8 +158,8 @@ export function createArtifactStore(path: string, now = Date.now) {
     WHERE o.actor=? AND o.operation_id=?`);
   const acknowledge = db.prepare('INSERT INTO artifact_document_operations(actor, operation_id, fingerprint, revision_id, changed, concurrent_human) VALUES (?,?,?,?,?,?)');
   const insertDoc = db.prepare('INSERT INTO artifact_documents VALUES (?, ?, ?, ?)');
-  const insertRevision = db.prepare(`INSERT INTO artifact_document_revisions (id,artifact_id,parent_id,title,markdown,created_at,created_by,
-    version_id,edit_session_id,save_kind,restored_from) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const insertRevision = db.prepare(`INSERT INTO artifact_document_revisions (id,artifact_id,parent_id,title,inline_body,created_at,created_by,
+    version_id,edit_session_id,save_kind,restored_from,body_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const updateDoc = db.prepare('UPDATE artifact_documents SET head=?, updated_at=? WHERE id=?');
   const draftColumns = `id, 'email_draft' AS kind, account_id AS accountId, draft_id AS draftId, title, updated_at AS updatedAt`;
   const draftById = db.prepare(`SELECT ${draftColumns} FROM artifact_email_drafts WHERE id=?`);
@@ -180,8 +190,14 @@ export function createArtifactStore(path: string, now = Date.now) {
     }
   }
 
+  function document(row: Record<string, unknown> | undefined): ArtifactDocument | undefined {
+    if (!row) return;
+    const { inlineBody, packId, ...doc } = row as StoredBody & Omit<ArtifactDocument, 'markdown'>;
+    return { ...doc, markdown: packs.body(doc.id, { revisionId: doc.revisionId, inlineBody, packId }) };
+  }
+
   function read(id: string, revisionId?: string) {
-    return withOrigin((revisionId === undefined ? head.get(id) : revision.get(id, revisionId)) as ArtifactDocument | undefined);
+    return withOrigin(document(revisionId === undefined ? head.get(id) : revision.get(id, revisionId)));
   }
 
   function requireDocument(id: string, revisionId?: string) {
@@ -226,7 +242,7 @@ export function createArtifactStore(path: string, now = Date.now) {
 
   function save(doc: ArtifactDocument, parent: string | null, context: SaveContext, restoredFrom?: string): DocumentSave {
     insertRevision.run(doc.revisionId, doc.id, parent, doc.title, doc.markdown, doc.updatedAt, doc.createdBy,
-      doc.versionId, context.session, context.kind, restoredFrom ?? null);
+      doc.versionId, context.session, context.kind, restoredFrom ?? null, Buffer.byteLength(doc.markdown));
     return { ...doc, changed: true };
   }
 
@@ -251,7 +267,11 @@ export function createArtifactStore(path: string, now = Date.now) {
 
   return {
     read, requireDocument, currentRevision,
-    byRevision(id: string) { return byRevision.get(id) as ArtifactDocument | undefined; },
+    byRevision(id: string) { return document(byRevision.get(id)); },
+    revisionLabel(id: string) { return labelByRevision.get(id) as Pick<ArtifactDocument, 'id' | 'title'> | undefined; },
+    withBodies: packs.batch,
+    startArchiving: packs.start,
+    archiveHistory: packs.archiveHistory,
     isCurrentDocument(id: string, revisionId: string) { return currentHead.get(id)?.head === revisionId; },
     documents() { return (list.all() as unknown as (Omit<ArtifactDocument, 'markdown'> & { bytes: number })[]).map(item => withOrigin(item)); },
     emailDrafts() { return (drafts.all() as unknown as ArtifactEmailDraft[]).map(item => withOrigin(item)); },
@@ -281,7 +301,7 @@ export function createArtifactStore(path: string, now = Date.now) {
     },
     edit(id: string, input: RequestBody, actor: Actor) {
       const context = saveContext(input, actor);
-      return write(actor, 'edit', id, input, () => {
+      const result = packs.batch(() => write(actor, 'edit', id, input, () => {
         const baseId = identifier(input.baseRevisionId, 'document version');
         const doc = requireDocument(id);
         const base = doc.revisionId === baseId ? doc : requireDocument(id, baseId);
@@ -294,7 +314,8 @@ export function createArtifactStore(path: string, now = Date.now) {
         if (base !== doc && actor === 'user') {
           // A later model version must neither hide an earlier human conflict nor block an unrelated manual change.
           let previous: Content = base;
-          for (const version of since.iterate(id, baseId) as Iterable<Content & { createdBy: Actor }>) {
+          for (const row of since.iterate(id, baseId) as Iterable<StoredBody & { title: string; createdBy: Actor }>) {
+            const version = { title: row.title, markdown: packs.body(id, row), createdBy: row.createdBy };
             concurrentHuman ||= version.createdBy === 'user';
             proposal = mergeDocument(previous, version, proposal, version.createdBy !== 'user');
             previous = version;
@@ -304,14 +325,18 @@ export function createArtifactStore(path: string, now = Date.now) {
         // The editor must not treat another person’s changes as AI text when merging in-flight typing.
         if (concurrentHuman) result.document.concurrentHuman = true;
         return result;
-      });
+      }));
+      if (result.document.changed && !result.document.replayed) packs.updated(id);
+      return result;
     },
     restore(id: string, input: RequestBody, actor: Actor) {
-      return write(actor, 'restore', id, input, () => {
+      const result = write(actor, 'restore', id, input, () => {
         const doc = current(id, input);
         const picked = requireDocument(id, identifier(input.revisionId, 'revision ID'));
         return advance(doc, picked.title, picked.markdown, actor, { session: null, kind: 'restore' }, picked.revisionId);
       }).document;
+      if (result.changed && !result.replayed) packs.updated(id);
+      return result;
     },
     recordEmailDraft(input: RequestBody) {
       const accountId = identifier(input.accountId, 'connector account');
@@ -328,6 +353,10 @@ export function createArtifactStore(path: string, now = Date.now) {
         return withOrigin(draft);
       });
     },
-    close() { db.close(); },
+    close() {
+      const closing = packs.stop();
+      db.close();
+      return closing;
+    },
   };
 }
