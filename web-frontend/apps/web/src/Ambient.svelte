@@ -345,7 +345,7 @@
     const slots = remainingAttachmentSlots(attached.length, uploads.length, largeFiles.length);
     const {targets, rest, overflow} = pasteArtifactLinks(plain, location.origin, attached.map(item => item.target), slots);
     if (overflow) uploadError = t('attachmentsFull', {count: maxAmbientAttachments});
-    if (!targets.length) return;
+    if (rest === plain) return;
     event.preventDefault();
     const field = event.currentTarget;
     // The rest of the pasted text takes the place of the selection, as a paste would have written it.

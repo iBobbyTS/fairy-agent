@@ -58,7 +58,10 @@ test('Ambient reserves slots for uploads and confirmations before consuming past
   const text = `${existing} ${foreign} ${next}。 ${extra}`;
   const slots = remainingAttachmentSlots(1, 4, 2);
   assert.deepEqual(pasteArtifactLinks(text, origin, [document], slots), {
-    targets: [file], rest: `${existing} ${foreign} 。 ${extra}`, overflow: true,
+    targets: [file], rest: ` ${foreign} 。 ${extra}`, overflow: true,
+  });
+  assert.deepEqual(pasteArtifactLinks(`Again ${existing}`, origin, [document], 0), {
+    targets: [], rest: 'Again ', overflow: false,
   });
   assert.deepEqual(pasteArtifactLinks(extra, origin, [document], remainingAttachmentSlots(1, 5, 2)),
     {targets: [], rest: extra, overflow: true});

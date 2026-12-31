@@ -290,9 +290,9 @@
         const items = event.clipboardData?.files;
         const paste = disabled ? undefined : pasteChatArtifacts(plain, artifacts);
         if (items?.length && !plain) event.preventDefault();
-        else if (paste?.targets.length) event.preventDefault();
+        else if (paste && paste.rest !== plain) event.preventDefault();
         if (items?.length) add(items);
-        if (!paste?.targets.length) return;
+        if (!paste || paste.rest === plain) return;
         // The rest of the pasted text takes the place of the selection, as a paste would have written it.
         const field = event.currentTarget;
         const { rest } = paste;

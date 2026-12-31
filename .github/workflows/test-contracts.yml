@@ -47,12 +47,15 @@ jobs:
             chat/package-lock.json
             connector/package-lock.json
             model-management/package-lock.json
+            web-frontend/package-lock.json
       - run: npm ci
         working-directory: chat
       - run: npm ci
         working-directory: connector
       - run: npm ci
         working-directory: model-management
+      - run: npm ci
+        working-directory: web-frontend
       - run: node --test chat/packages/runtime/test/*.test.mjs
       - run: ./fairy test --contracts
       - run: npm run check:ui --workspace agent-chat
@@ -63,7 +66,8 @@ jobs:
       - run: 'python3 -m pip install --only-binary=:all: -r memory/services/memory/requirements.txt'
       - run: python3 -B -m unittest discover -s tests
         working-directory: memory/services/memory
-      - run: node --test ambient/test/service.test.mjs web-frontend/tests/artifact-text.test.mjs
+      - run: node --test ambient/test/service*.test.mjs ambient/test/run-lifecycle.test.mjs web-frontend/tests/artifact-{text,links,tabs}.test.mjs
+      - run: node --test chat/services/chat/test/queue-settlement.test.mjs chat/services/chat/test/artifact-links.test.mjs
       - run: node --test chat/services/chat/test/delegations.test.mjs chat/services/chat/test/model-projection.test.mjs chat/services/chat/test/dream-tokens.test.mjs
       - run: npm test
         working-directory: model-management

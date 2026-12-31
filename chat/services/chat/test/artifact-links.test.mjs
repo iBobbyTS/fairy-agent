@@ -36,16 +36,18 @@ test('only canonical links with a provider draft ID can leave the message text',
   }
 });
 
-test('the eighth attachment consumes only its first link; duplicates and overflow stay as text', () => {
+test('the eighth attachment deduplicates its links without consuming overflow', () => {
   const attached = Array.from({ length: 7 }, (_, i) => ({ kind: 'email_draft', accountId, draftId: `draft-${i}` }));
   const document = { kind: 'document', id: documentId };
   const docLink = origin + '/#artifacts/document/' + documentId;
   const fileLink = origin + '/#artifacts/file/' + fileId;
   const text = `Read (${docLink}), ${docLink} then ${fileLink}.`;
   assert.deepEqual(pasteChatArtifacts(text, attached, origin), {
-    targets: [document], rest: `Read (), ${docLink} then ${fileLink}.`, overflow: true,
+    targets: [document], rest: `Read (),  then ${fileLink}.`, overflow: true,
   });
-  assert.deepEqual(pasteChatArtifacts(text, [...attached, document], origin), { targets: [], rest: text, overflow: true });
+  assert.deepEqual(pasteChatArtifacts(text, [...attached, document], origin), {
+    targets: [], rest: `Read (),  then ${fileLink}.`, overflow: true,
+  });
 });
 
 test('pasted text yields its links and leaves the punctuation that follows', () => {

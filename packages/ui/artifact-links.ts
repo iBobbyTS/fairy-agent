@@ -82,20 +82,23 @@ export function withoutArtifactLinks(text: string, links: readonly ArtifactLink[
   return rest + text.slice(at);
 }
 
-// Only consume links for new attachments that fit. All other text stays exactly as pasted.
+// Already attached links are represented by their existing chip, without using another slot.
 export function pasteArtifactLinks(text: string, origin: string, attached: readonly ArtifactLinkTarget[], slots: number) {
   const seen = new Set(attached.map(artifactKey));
-  const accepted: ArtifactLink[] = [];
+  const consumed: ArtifactLink[] = [];
+  const targets: ArtifactLinkTarget[] = [];
   let overflow = false;
   for (const link of artifactLinks(text, origin)) {
     const key = artifactKey(link.target);
-    if (seen.has(key)) continue;
-    if (accepted.length >= slots) {
-      overflow = true;
-      break;
+    if (!seen.has(key)) {
+      if (targets.length >= slots) {
+        overflow = true;
+        continue;
+      }
+      seen.add(key);
+      targets.push(link.target);
     }
-    seen.add(key);
-    accepted.push(link);
+    consumed.push(link);
   }
-  return {targets: accepted.map(link => link.target), rest: withoutArtifactLinks(text, accepted), overflow};
+  return {targets, rest: withoutArtifactLinks(text, consumed), overflow};
 }
