@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { addAbortListener } from 'node:events';
 import { request } from 'node:https';
 import { isIP } from 'node:net';
 import { posix } from 'node:path';
@@ -144,15 +145,42 @@ export async function pooledDocuments(guest, powerFactory = createDocumentPower)
       return result.ready === true && result.protocol === 1;
     } catch { return false; }
   }});
+  // The guest admits one parse at a time. Apply backpressure before reading the
+  // body; a cold boot must not release a burst of competing requests into it.
+  const waiting = new Set();
+  let occupied = false;
+  async function enter(signal) {
+    signal.throwIfAborted();
+    if (!occupied) { occupied = true; return; }
+    if (waiting.size >= 8) throw fail(503, 'document_queue_full');
+    const slot = Promise.withResolvers();
+    waiting.add(slot);
+    using listener = addAbortListener(signal, () => {
+      if (waiting.delete(slot)) slot.reject(signal.reason);
+    });
+    await slot.promise;
+  }
+  function leave() {
+    const next = waiting.values().next().value;
+    if (!next) { occupied = false; return; }
+    waiting.delete(next);
+    next.resolve();
+  }
   return {
     ready: () => power.ready(AbortSignal.timeout(2200)),
     close: () => power.close(),
     async withRequest(signal, use) {
-      const release = await power.acquire(AbortSignal.any([signal, AbortSignal.timeout(240_000)]));
+      const admission = AbortSignal.any([signal, AbortSignal.timeout(240_000)]);
+      await enter(admission);
+      let release;
       try {
+        release = await power.acquire(admission);
         signal.throwIfAborted();
         return await use((options, callback) => request({ ...pinnedEndpoint(guest, credentials), ...options, path: '/v1/document' }, callback));
-      } finally { release(); }
+      } finally {
+        release?.();
+        leave();
+      }
     },
   };
 }

@@ -309,6 +309,35 @@ test('pooled document health and invalid input never wake the guest; valid data 
   assert.equal(reads, 1);
 });
 
+test('one parser serializes cold requests, drops cancelled waiters and releases after failure', async t => {
+  const { dir } = await certificateFixture(t);
+  let active = 0;
+  const docs = await pooledDocuments({caFile: join(dir, 'ca.pem'), certFile: join(dir, 'chat.pem'), keyFile: join(dir, 'chat.key')}, () => ({
+    acquire: async () => { active++; return () => { active--; }; },
+  }));
+  const call = (fn, signal = AbortSignal.timeout(4000)) => docs.withRequest(signal, fn);
+  const first = Promise.withResolvers();
+  const running = call(() => first.promise);
+  const abort = new AbortController();
+  const cancelled = call(() => assert.fail('cancelled request reached parser'), abort.signal);
+  const handled = assert.rejects(cancelled, {name: 'AbortError'});
+  abort.abort();
+  await handled;
+  const calls = [];
+  const pending = Array.from({length: 8}, (_, i) => call(async () => {
+    assert.equal(active, 1);
+    calls.push(i);
+  }));
+  await assert.rejects(call(() => assert.fail('unbounded queue')), {status: 503});
+  assert.deepEqual(calls, []);
+  const failure = assert.rejects(running, /request failed/);
+  first.reject(new Error('request failed'));
+  await failure;
+  await Promise.all(pending);
+  assert.deepEqual(calls, [0,1,2,3,4,5,6,7]);
+  assert.equal(active, 0);
+});
+
 test('Linux document IPC pins the socket inode and rejects a linked socket', { skip: process.platform !== 'linux' }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'document-ipc-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
