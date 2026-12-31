@@ -1,20 +1,9 @@
-export type ScheduleUnit = 'minute' | 'hour' | 'day' | 'week' | 'month' | 'year';
+import type {ManagedTask, Owner, Schedule, ScheduleTarget} from '@agent/ui/schedule.ts';
+export type {Schedule, ScheduleTarget, ScheduleUnit} from '@agent/ui/schedule.ts';
 
-export interface Schedule {
-  unit: ScheduleUnit;
-  interval: number;
-  startDate: string;
-  time: string;
-  timeZone: string;
-  weekdays?: number[];
-  monthMode?: 'day' | 'last' | 'weekday';
-  day?: number;
-  ordinal?: number;
-  weekday?: number;
-  month?: number;
-}
-
+export type AssistantPreset = 'personal' | 'code_manager';
 export interface Assistant {
+  preset?: AssistantPreset;
   id: string;
   name: string;
   instruction?: string;
@@ -38,6 +27,7 @@ export type AssistantArtifact =
 
 // A scheduled task as the conversation shows it: the task, its schedule, where it runs, and what was done.
 export interface ScheduleCardView {
+  owner?: Owner;
   id: string;
   name: string;
   task: string;
@@ -49,7 +39,17 @@ export interface ScheduleCardView {
   action: 'created' | 'edited' | 'deleted';
 }
 
+export interface Delegation {
+  requestId: string;
+  state: string;
+  href?: string;
+  error?: string;
+  instruction?: string;
+  target: {module: 'chat' | 'code'; threadId?: string; deviceId?: string; workspaceId?: string; sessionId?: string};
+}
+
 export interface AssistantMessage {
+  delegation?: Delegation;
   id: string;
   role: 'user' | 'assistant' | 'system';
   text: string;
@@ -105,14 +105,6 @@ export interface ConnectorConversation {
   type?: 'direct' | 'group' | 'channel';
 }
 
-// Where the occurrence of a scheduled task runs.
-export type ScheduleTarget =
-  | {module: 'ambient'; assistant_id?: string}
-  // An existing chat, by its ID.
-  | {module: 'chat'; thread_id: string}
-  // A new chat for every occurrence, with the title and the filing fixed when the task is made.
-  | {module: 'chat'; title: string; organization: 'none' | 'group' | 'project'; collection_id?: string};
-
 export type RuleInput = {enabled: boolean} & (
   | {type: 'connector'; sourceId: string; chatScope?: ChatScope; mustWhen: string; mustTask: string; askWhen: string; askTask: string; ignoreWhen: string}
   | {type: 'schedule'; schedule: Schedule; task: string; target: ScheduleTarget}
@@ -135,16 +127,15 @@ export function editableTarget(target: StoredScheduleTarget): ScheduleTarget {
   return {module: 'chat', thread_id: target.threadId};
 }
 
-export type Rule = {id: string; nextRunAt?: string | null} & (
-  | Extract<RuleInput, {type: 'connector'}>
-  | (Omit<Extract<RuleInput, {type: 'schedule'}>, 'target'> & {target: StoredScheduleTarget})
-);
+export type EventRule = Extract<RuleInput, {type: 'connector'}> & {id: string; assistantId: string};
+export type Rule = EventRule | (ManagedTask & {type: 'schedule'});
 
 export interface RuleRun {
   id: string;
   status: string;
-  startedAt?: string;
-  scheduledAt?: string;
+  startedAt?: string | number;
+  threadId?: string;
+  scheduledAt?: string | number;
   createdAt?: string;
   error?: string;
   result?: string;

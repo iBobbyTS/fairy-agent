@@ -24,7 +24,7 @@ export const HEADERS={'cache-control':'no-store','x-content-type-options':'nosni
 export const TARGET='http://127.0.0.1:39391';
 // Gateway's supported floor for manually installed DSH plugins. Update it
 // when a Gateway feature actually requires a newer device release.
-const MIN_DSH_PLUGIN_VERSION=[0,8,0];
+const MIN_DSH_PLUGIN_VERSION=[0,9,0];
 export function json(o: unknown,code=200){return new Response(JSON.stringify(o),{status:code,headers:{...HEADERS,'content-type':'application/json; charset=utf-8'}});}
 function restartStatus(info: BridgeStatus){
   if(info.state!=='ready')return null;

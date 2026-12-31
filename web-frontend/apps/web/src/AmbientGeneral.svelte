@@ -3,6 +3,7 @@
   import {requestJson, type AmbientModels, type Assistant} from './ambient-api.ts';
   import {language} from './i18n/index.ts';
   import {ambientTranslator} from './i18n/ambient.ts';
+  import AmbientPreset from './AmbientPreset.svelte';
   import SettingsActions from './settings/SettingsActions.svelte';
   import SettingsField from './settings/SettingsField.svelte';
   import SettingsSection from './settings/SettingsSection.svelte';
@@ -22,6 +23,7 @@
 
   // The parent keys this editor by assistant ID. Refreshing the sidebar must not replace a draft.
   const initial = untrack(() => assistant);
+  let preset = $state(initial.preset ?? 'personal');
   let name = $state(initial.name);
   let instruction = $state(initial.instruction ?? '');
   let models = $state({
@@ -48,6 +50,7 @@
     if (pending || !name.trim()) return;
     saved = false;
     const changes: Partial<Assistant> = {name: name.trim(), instruction: instruction.trim(), ...history};
+    if (preset !== (assistant.preset ?? 'personal')) changes.preset = preset;
     for (const key of modelFields) {
       // Keep an existing choice even when it is absent from the catalog. Clearing it explicitly sends null.
       const id = models[key] || null;
@@ -59,6 +62,7 @@
 
 <form class="setting-form" onsubmit={save} oninput={() => saved = false}>
   <SettingsField label={t('name')}><input type="text" bind:value={name} required maxlength="120" disabled={pending} /></SettingsField>
+  <AmbientPreset bind:value={preset} disabled={pending} />
   <SettingsField label={t('instructions')}><textarea rows="5" bind:value={instruction} maxlength="8000" disabled={pending}></textarea></SettingsField>
   <SettingsSection title={t('models')}>
     {#each modelFields as key}

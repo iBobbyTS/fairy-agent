@@ -1,7 +1,14 @@
 import {translate, type Language} from './index.ts';
-import type {Schedule, Source} from '../ambient-api.ts';
+import type {Source} from '../ambient-api.ts';
+import {runStates} from '@agent/ui/schedule.ts';
+export {describeSchedule} from '@agent/ui/schedule.ts';
 
 export const ambientText = {
+  preset: {en: 'Assistant preset', 'zh-CN': '助理预设'},
+  personal: {en: 'Personal assistant', 'zh-CN': '个人助理'},
+  manager: {en: 'Code manager', 'zh-CN': 'Code 管理者'},
+  personalHelp: {en: 'Handle daily requests, reminders, mail and calendars. Delegate complex analysis or coding when needed.', 'zh-CN': '处理日常请求、提醒、邮件和日程，需要时委派深入分析或编程任务。'},
+  managerHelp: {en: 'Coordinate parallel sessions within and across projects, track blockers and summarize results. Set preferred computers and workspaces below.', 'zh-CN': '协调同一项目或跨项目的并行开发，跟踪阻塞并汇总结果。可在下方指定常用电脑和工作区。'},
   ambient: {en: 'Ambient', 'zh-CN': '助理'},
   assistants: {en: 'Assistants', 'zh-CN': '助理列表'},
   newAssistant: {en: 'New assistant', 'zh-CN': '新建助理'},
@@ -113,28 +120,6 @@ export const ambientText = {
   noRuns: {en: 'No runs yet.', 'zh-CN': '暂无运行记录。'},
   confirmTriggerRemoval: {en: 'Delete this trigger?', 'zh-CN': '确定删除此触发器吗？'},
   chooseWeekday: {en: 'Choose at least one weekday.', 'zh-CN': '至少选择一个星期几。'},
-  repeatUnit: {en: 'Repeat unit', 'zh-CN': '重复单位'},
-  repeatEvery: {en: 'Repeat every', 'zh-CN': '重复间隔'},
-  startDate: {en: 'Start date', 'zh-CN': '开始日期'},
-  time: {en: 'Time', 'zh-CN': '运行时间'},
-  timeZone: {en: 'Time zone', 'zh-CN': '时区'},
-  daysOfWeek: {en: 'Days of the week', 'zh-CN': '每周运行日'},
-  runOn: {en: 'Run on', 'zh-CN': '运行日期'},
-  dayOfMonth: {en: 'Day of month', 'zh-CN': '指定日期'},
-  lastDayOfMonth: {en: 'Last day of the month', 'zh-CN': '当月最后一天'},
-  weekdayOfMonth: {en: 'Weekday in the month', 'zh-CN': '当月第几次周几'},
-  month: {en: 'Month', 'zh-CN': '月份'},
-  day: {en: 'Day', 'zh-CN': '日期'},
-  occurrence: {en: 'Occurrence', 'zh-CN': '次序'},
-  weekday: {en: 'Weekday', 'zh-CN': '星期几'},
-  nextRuns: {en: 'Next runs', 'zh-CN': '接下来的运行时间'},
-  calculating: {en: 'Calculating…', 'zh-CN': '正在计算…'},
-  completeSchedule: {en: 'Complete the schedule to see upcoming runs.', 'zh-CN': '填写完整的计划后可预览运行时间。'},
-  everyUnit: {en: 'Every {unit}', 'zh-CN': '每{unit}'},
-  everyNumberOfUnits: {en: 'Every {duration}', 'zh-CN': '每{duration}'},
-  lastDay: {en: 'Last day', 'zh-CN': '最后一天'},
-  monthlyDay: {en: 'Day {day}', 'zh-CN': '{day} 日'},
-  monthlyWeekday: {en: '{ordinal} {weekday}', 'zh-CN': '{ordinal}个{weekday}'},
   serviceNotConfigured: {en: 'This service has not been configured.', 'zh-CN': '此服务尚未配置。'},
   serviceUnavailable: {en: 'The service is temporarily unavailable.', 'zh-CN': '服务暂时无法访问。'},
   serviceTimeout: {en: 'The request timed out.', 'zh-CN': '请求超时。'},
@@ -145,34 +130,8 @@ export const ambientText = {
   runInterrupted: {en: 'Interrupted by a service restart. Check any actions already taken before retrying.', 'zh-CN': '服务重启中断了本次运行。请在重试前确认已执行的操作。'},
 };
 
-export const scheduleUnits = {
-  minute: {en: 'Minute', 'zh-CN': '分钟'},
-  hour: {en: 'Hour', 'zh-CN': '小时'},
-  day: {en: 'Day', 'zh-CN': '天'},
-  week: {en: 'Week', 'zh-CN': '周'},
-  month: {en: 'Month', 'zh-CN': '月'},
-  year: {en: 'Year', 'zh-CN': '年'},
-};
-
-export const scheduleOrdinals = {
-  1: {en: 'First', 'zh-CN': '第一'},
-  2: {en: 'Second', 'zh-CN': '第二'},
-  3: {en: 'Third', 'zh-CN': '第三'},
-  4: {en: 'Fourth', 'zh-CN': '第四'},
-  5: {en: 'Fifth', 'zh-CN': '第五'},
-  '-1': {en: 'Last', 'zh-CN': '最后一'},
-};
-
 export const ambientStates: Record<string, typeof ambientText.ambient> = {
-  queued: {en: 'Queued', 'zh-CN': '已排队'},
-  accepted: {en: 'Accepted', 'zh-CN': '已接受'},
-  running: {en: 'Running', 'zh-CN': '运行中'},
-  needs_input: {en: 'Waiting for reply', 'zh-CN': '等待回复'},
-  waiting_input: {en: 'Waiting for reply', 'zh-CN': '等待回复'},
-  completed: {en: 'Completed', 'zh-CN': '已完成'},
-  failed: {en: 'Failed', 'zh-CN': '失败'},
-  skipped: {en: 'Skipped', 'zh-CN': '已跳过'},
-  cancelled: {en: 'Cancelled', 'zh-CN': '已取消'},
+  ...runStates,
   tracking: {en: 'Tracking', 'zh-CN': '跟踪中'},
 };
 
@@ -187,42 +146,6 @@ export function ambientStatus(locale: Language, value: string) {
 export function ambientSourceLabel(locale: Language, source: Source) {
   const account = source.accountLabel ?? source.label.replace(/ · (?:邮件|日历|Mail|Calendar)$/u, '');
   return account + ' · ' + (source.kind === 'chat' ? 'Google Chat' : source.provider === 'gmail' ? 'Gmail' : translate(locale, ambientText[source.kind]));
-}
-
-export function localizedWeekdays(locale: Language) {
-  const format = new Intl.DateTimeFormat(locale, {weekday: 'long', timeZone: 'UTC'});
-  return Array.from({length: 7}, (_, index) => format.format(Date.UTC(2024, 0, index + 1)));
-}
-
-export function localizedMonths(locale: Language) {
-  const format = new Intl.DateTimeFormat(locale, {month: 'long', timeZone: 'UTC'});
-  return Array.from({length: 12}, (_, month) => format.format(Date.UTC(2024, month, 1)));
-}
-
-export function describeSchedule(locale: Language, schedule: Schedule) {
-  const {unit, interval, weekdays: days, time, timeZone, monthMode, day, month, ordinal, weekday} = schedule;
-  const repeat = interval === 1
-    ? translate(locale, ambientText.everyUnit, {unit: translate(locale, scheduleUnits[unit]).toLocaleLowerCase(locale)})
-    : translate(locale, ambientText.everyNumberOfUnits, {
-        duration: new Intl.NumberFormat(locale, {style: 'unit', unit, unitDisplay: 'long'}).format(interval),
-      });
-  let detail = '';
-  if (unit === 'week') {
-    const weekdays = localizedWeekdays(locale);
-    detail = new Intl.ListFormat(locale, {style: 'short', type: 'unit'}).format((days ?? []).map(value => weekdays[value - 1]));
-  } else if (unit === 'year' && month && day) {
-    detail = new Intl.DateTimeFormat(locale, {month: 'long', day: 'numeric', timeZone: 'UTC'}).format(Date.UTC(2024, month - 1, day));
-  } else if (unit === 'month') {
-    if (monthMode === 'last') detail = translate(locale, ambientText.lastDay);
-    else if (monthMode === 'weekday') {
-      const occurrence = ordinal === -1 || ordinal === 2 || ordinal === 3 || ordinal === 4 || ordinal === 5 ? ordinal : 1;
-      detail = translate(locale, ambientText.monthlyWeekday, {
-        ordinal: translate(locale, scheduleOrdinals[occurrence]),
-        weekday: localizedWeekdays(locale)[(weekday ?? 1) - 1],
-      });
-    } else if (day) detail = translate(locale, ambientText.monthlyDay, {day});
-  }
-  return [repeat, detail, ...(['minute', 'hour'].includes(unit) ? [] : [time, timeZone])].filter(Boolean).join(' · ');
 }
 
 const errors = new Map([

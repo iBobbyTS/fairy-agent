@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
@@ -44,7 +44,7 @@ test('browser and Ambient share the artifact collection without sharing containe
     async saveFile({ name, data }) {
       const path = join(home, randomUUID());
       await writeFile(path, data);
-      return { name, bytes: data.length, path };
+      return { name, bytes: data.length, path, attachmentId: 'sha256:' + createHash('sha256').update(data).digest('hex') };
     },
     async saveFileStream({ name, data }) {
       const chunks = [];
@@ -109,10 +109,13 @@ test('browser and Ambient share the artifact collection without sharing containe
     async entries() { return [{ file: attachment }, { file: notes, projectId: project.id }]; } });
   const artifacts = createArtifacts(store, library, index, false, chatsUsing);
   let stop;
-  const { executionPublisher, outputDeclarations } = await import('../dist/host/execution-files.mjs');
+  const { executionPublisher, outputDeclarations, stageExecutionBatch } = await import('../dist/host/execution-files.mjs');
   const publisher = executionPublisher(files, library);
   const producers = [];
   startHttp({ effect(effect) { stop = effect(); } }, { artifacts, resourceLibrary: library, files, execution: {
+    async deliverBatch(manifest, data, signal) {
+      return publisher.deliverNative(await stageExecutionBatch(files, manifest, data, signal), signal);
+    },
     async deliver(name, data, producer, signal, declaration) {
       producers.push(producer);
       return publisher.publish(await files.stageOutput(name, data, signal), declaration, 'ambient', producer);
@@ -224,11 +227,14 @@ test('browser and Ambient share the artifact collection without sharing containe
   assert.equal(defaultContent.items.length, 2);
 
   const assistantId = randomUUID();
-  // A document comes from the browser or the library; no model tool creates one.
-  assert.equal((await ambient('create', { title: 'Weekly update', markdown: '# Launch' })).status, 400);
-  assert.equal(agentTools.create, undefined);
-  const first = artifacts.create({ title: 'Weekly update', markdown: '# Launch\n\nFirst version.',
-    source: { assistantId, assistantName: 'Planning' } }, 'ambient');
+  const creation = { title: 'Weekly update', markdown: '# Launch\n\nFirst version.', editSessionId: randomUUID(),
+    operationId: 'e'.repeat(64), source: { assistantId, assistantName: 'Planning' } };
+  assert.equal((await ambient('create', { title: creation.title, markdown: creation.markdown })).status, 400);
+  const created = await (await ambient('create', creation)).json();
+  assert.equal(created.replayed, false);
+  assert.deepEqual(await (await ambient('create', creation)).json(), { ...created, replayed: true });
+  assert.equal((await ambient('create', { ...creation, title: 'Different' })).status, 409);
+  const first = artifacts.get(created.id, created.revisionId);
   assert.equal(first.createdBy, 'ambient');
   assert.deepEqual(first.source, { assistantId, assistantName: 'Planning' });
   const path = api + '/' + first.id;
@@ -344,6 +350,20 @@ test('browser and Ambient share the artifact collection without sharing containe
   const report = { name: 'report.txt', title: '销售报告.txt' };
   const python = async (item, text) => publisher.publish(await storage.saveFile({ name: item.name, data: Buffer.from(text) }),
     outputDeclarations([item])[0], 'chat', 'run_python');
+  const manifest = Buffer.from(JSON.stringify([{ declaration: { name: 'batch.txt' }, bytes: 3,
+    sha256: createHash('sha256').update('two').digest('hex') }])).toString('base64url');
+  const batch = (headers, data = 'two') => request('/internal/v1/execution/batch', data, { raw: true, headers: {
+    'x-fairy-outputs': manifest, 'x-fairy-file-producer': 'run_container', ...headers,
+  } });
+  assert.equal((await batch({})).status, 403);
+  assert.equal((await batch({ ...auth, origin: 'http://localhost' })).status, 403);
+  assert.equal((await batch({ ...auth, 'x-fairy-file-producer': 'imagegen' })).status, 400);
+  assert.equal((await batch({ ...auth, 'x-fairy-outputs': 'bad' })).status, 400);
+  assert.equal((await batch(auth, 'corrupt')).status, 400);
+  const receipt = await (await batch(auth)).json();
+  assert.equal(receipt.saved[0].version, 1);
+  assert.equal(catalog.lookup(receipt.saved[0].id).producer, 'run_container');
+  assert.match(receipt.checks[0], /Nonempty file: batch.txt/);
   const v1 = await python(report, 'one');
   const declaration = { name: 'next.txt', base_revision_id: v1.id };
   const deliver = (item, overrides = {}) => request('/internal/v1/execution/deliver', 'two', { raw: true, headers: {
@@ -445,6 +465,9 @@ test('browser and Ambient share the artifact collection without sharing containe
   const routeEdit = await ambient('edit', { id: first.id, old_string: 'Risks: reviewed.', new_string: 'Risks: none.', baseRevisionId: savedRewrite.revisionId });
   assert.equal(routeEdit.status, 200);
   const routeSaved = await routeEdit.json();
+  assert.equal(routeSaved.uncommitted, false);
+  assert.equal(routeSaved.replaced, 1);
+  assert.equal(routeSaved.changed, true);
   assert.equal(routeSaved.markdown, '# Launch\n\nAn easy launch.\n\nRisks: none.');
   assert.notEqual(routeSaved.revisionId, savedRewrite.revisionId);
   assert.equal((await ambient('edit', { id: first.id, baseRevisionId: routeSaved.revisionId, old_string: 'Risks: reviewed.', new_string: 'x' })).status, 409);

@@ -4,7 +4,8 @@ import { z } from 'zod';
 import { answerSummarySchema } from './answer-summary.mjs';
 import { HttpError } from './http.mjs';
 import { createUserMessage, type UserMessage } from '../../../../packages/runtime/llm.mjs';
-import { hasCredential, isTopicText, memoryQuery, safeDreamText } from './memory-turn.mjs';
+import { hasCredential, isTopicText, memoryQuery, safeDreamText, topicRequest } from './memory-turn.mjs';
+import type { VisibleChange } from '../../../../packages/runtime/memory.mjs';
 import { STEER_SOURCE, textOf } from './projection.mjs';
 import type { ThreadStore } from './store.mjs';
 
@@ -13,7 +14,8 @@ const updatedAt = z.iso.datetime({ offset: true }).refine(value => value.endsWit
 const list = z.object({ items: z.array(z.object({ id, title: id, content: z.string(), updatedAt })) });
 const spaces = z.object({ spaces: z.array(z.object({ id, label: id })) });
 const view = z.object({ id, version: z.int().positive(), text: z.string() });
-const context = z.object({ dreams: z.array(view) });
+const access = z.object({ proof: id, titles: z.array(id), create: z.boolean() });
+const context = z.object({ dreams: z.array(view.extend({ access: access.optional() })) });
 const preferences = z.strictObject({
   content: z.string().refine(text => text.isWellFormed() && !text.includes('\0') && Array.from(text).length <= 1200 && !hasCredential(text)),
   revision: z.int().nonnegative(),
@@ -66,7 +68,7 @@ export function visibleDreams(scope: string, dreams: Dream[]) {
     const item = dreams.find(item => item.id === id && item.text.trim());
     if (!item) return [];
     const text = safeDreamText(item.text);
-    return text.trim() ? [{ ...item, text }] : [];
+    return text.trim() ? [{ id, version: item.version, text }] : [];
   });
 }
 
@@ -84,6 +86,20 @@ function* memorySurface(session: Session) {
 export function dreamSnapshot(session: Session, scope: string, dreams: Dream[], recent: string) {
   const visible = visibleDreams(scope, dreams);
   if (!visible.length) return '';
+  const { previous, priorRecent, checkpoint, active, updates, current } = compareSnapshot(session, visible);
+  if (previous && current && priorRecent === recent) return previous;
+  return prefix + JSON.stringify({ checkpoint, active, updates });
+}
+
+// A fetched view, a dry assembly or a retained first-answer hint is not a write grant.
+export function editableDreams(session: Session, scope: string, items: Dream[], filedScope: string) {
+  const visible = visibleDreams(scope, items);
+  if (!visible.length || !compareSnapshot(session, visible).current) return [];
+  return items.filter(item => item.access && visible.some(v => v.id === item.id && v.version === item.version && v.text === item.text) &&
+    (!item.id.startsWith('chat:unit:') || item.id === 'chat:unit:' + filedScope));
+}
+
+function compareSnapshot(session: Session, visible: Dream[]) {
   let checkpoint = -1;
   let priorRecent = '';
   const snapshots: string[] = [];
@@ -119,8 +135,8 @@ export function dreamSnapshot(session: Session, scope: string, dreams: Dream[], 
     return body?.version !== version || body.text !== text ||
       !retained.some(old => old.id === id && old.version === version);
   });
-  if (previous && !updates.length && priorRecent === recent && JSON.stringify(retained) === JSON.stringify(active)) return previous;
-  return prefix + JSON.stringify({ checkpoint, active, updates });
+  const current = !!previous && !updates.length && JSON.stringify(retained) === JSON.stringify(active);
+  return { previous, priorRecent, checkpoint, active, updates, current };
 }
 
 // An active list alone does not withdraw old text. Replace only runtime-owned runtime nodes,
@@ -195,6 +211,12 @@ export function registerMemoryPrompt(ctx: FairyRuntime, session: Session, recent
   });
 }
 
+function viewRequest(question: string) {
+  // Use a direct deletion request for selection only, never for journaling.
+  if (topicRequest(question)) return { editable: true, query: Array.from(question.trim()).slice(0, 800).join('') };
+  return { query: memoryQuery(question) };
+}
+
 export function dreamClient(base = process.env.FAIRY_DREAM_URL, token = process.env.FAIRY_DREAM_TOKEN) {
   if (!base || !token?.trim() || !URL.canParse(base)) return;
   const url = new URL(base);
@@ -225,7 +247,10 @@ export function dreamClient(base = process.env.FAIRY_DREAM_URL, token = process.
       return (await post('summary', { assistant }, answerSummarySchema, signal)).summary;
     },
     async context(scope: string, signal: AbortSignal, question = '') {
-      return (await post('context', { scope, query: memoryQuery(question) }, context, signal)).dreams;
+      return (await post('context', { scope, ...viewRequest(question) }, context, signal)).dreams;
+    },
+    updateVisible(scope: string, question: string, change: VisibleChange, signal: AbortSignal) {
+      return post('update-visible', { scope, query: viewRequest(question).query, ...change }, ok, signal);
     },
     preferences(change?: unknown, signal?: AbortSignal) {
       if (change === undefined) return post('preferences', {}, preferences, signal);

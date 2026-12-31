@@ -53,7 +53,9 @@ const toolDescriptions = new Map<string, [ToolActivity, string]>([
   ['list_ambient_assistants', ['handoff', 'List Ambient assistants']],
   ['list_code_computers', ['handoff', 'Find Code computers']],
   ['search_ambient_message', ['handoff', 'Search Ambient messages']],
+  ['read_ambient_excerpt', ['recall', 'Read original Ambient messages']],
   ['delegate_task', ['handoff', 'Delegate a task']],
+  ['list_delegations', ['handoff', 'Review delegated tasks']],
   ['delegation_status', ['handoff', 'Check a delegated task']],
   ['read_document', ['reading', 'Read the document']],
   ['resource_list', ['fileSearch', 'List available files']],
@@ -65,6 +67,7 @@ const toolDescriptions = new Map<string, [ToolActivity, string]>([
   [UPDATE_MEMORY_TOOL, ['recall', 'Update memory']],
   [PREFERENCES_TOOL, ['recall', 'Memory preferences']],
   ['list_project_sources', ['fileSearch', 'Find project sources']],
+  ['artifact_create', ['writing', 'Create a document']],
   ['artifact_edit', ['writing', 'Edit a document']],
   ['list_scheduled_tasks', ['scheduled', 'List scheduled tasks']],
   ['view_scheduled_task', ['scheduled', 'View a scheduled task']],
@@ -223,6 +226,7 @@ function toolDescription(rawArgs: string, fallback: string): string {
 
 // The card of a scheduled task that a tool created, edited, or deleted.
 export interface ScheduleCard {
+  owner?: 'chat' | 'ambient';
   id: string;
   action: 'created' | 'edited' | 'deleted';
   name: string;
@@ -250,11 +254,12 @@ function scheduleCard(meta: unknown): ScheduleCard | undefined {
   }
   const nextRunAt = value.nextRunAt;
   return { id: value.id, action: value.action as ScheduleCard['action'], name: label(value.name), prompt: value.prompt.slice(0, 8000),
+    ...(value.owner === 'chat' || value.owner === 'ambient' ? { owner: value.owner } : {}),
     target, schedule, enabled: value.enabled,
     nextRunAt: typeof nextRunAt === 'string' && Number.isFinite(Date.parse(nextRunAt)) ? new Date(nextRunAt).toISOString() : null };
 }
 
-const artifactTools = new Set(['artifact_edit',
+const artifactTools = new Set(['artifact_create', 'artifact_edit',
   'connector_create_email_draft', 'connector_read_email_draft', 'connector_update_email_draft']);
 
 function artifactCard(meta: unknown): ArtifactCard | undefined {
@@ -269,7 +274,9 @@ function artifactCard(meta: unknown): ArtifactCard | undefined {
       validDraftId(draftId)) return { kind, accountId, draftId, ...label };
 }
 
-type Row = WorkRow | { id: number; role: 'delivery'; fileIds: string[] } | { id: number; role: 'tables'; tableId: string }
+export type HandoffCard = { requestId: string; module: 'code' | 'ambient'; title: string; state: string; href?: string };
+
+type Row = { id: number; role: 'handoffs'; tasks: HandoffCard[] } | WorkRow | { id: number; role: 'delivery'; fileIds: string[] } | { id: number; role: 'tables'; tableId: string }
   | { id: number; role: 'artifact'; artifact: ArtifactCard; settledFor?: number }
   | { id: number; role: 'save-error'; title: string; settledFor?: number }
   | { id: number; role: 'memory-forgotten' }
@@ -303,6 +310,8 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
   const memoryCalls = new Set<ToolCallId>();
   const history = new Set<ToolCallId>();
   const artifactCalls = new Set<ToolCallId>();
+  const handoffCalls = new Set<ToolCallId>();
+  let handoffs: HandoffCard[] = [];
   const scheduleCalls = new Set<ToolCallId>();
   let outcome: typeof turnStates[keyof typeof turnStates] | null = null;
   let limitedTurn: number | null = null;
@@ -357,6 +366,8 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
       rows.push({ id: seq, role: 'assistant', text: data.text, time, canRegenerate: false });
     }
     if (type === 'turn/start') {
+      handoffCalls.clear();
+      handoffs = [];
       memoryCalls.clear();
       history.clear();
       previousAnswer = answerId;
@@ -370,6 +381,7 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
       turnStart = { id: seq, time };
     }
     if (type === 'turn/end') {
+      if (handoffs.length) rows.push({ id: seq, role: 'handoffs', tasks: handoffs });
       const reason = data.reason.kind;
       if (reason === 'completed' && turnStart?.answer && !turnStart.answer.partial) {
         const checks = checkAnswer(turnStart.answer.text, evidence);
@@ -448,6 +460,7 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
       // Older transcripts still need the recorded tool/result metadata to resolve citations.
       if (['search_chats', 'read_chat_excerpt', 'search_project', 'search_chat_history'].includes(data.name)) history.add(data.callId);
       if (artifactTools.has(data.name)) artifactCalls.add(data.callId);
+      if (data.name === 'delegate_task') handoffCalls.add(data.callId);
       if (scheduleTools.has(data.name)) scheduleCalls.add(data.callId);
       const display = toolDescriptions.get(data.name);
       if (display) {
@@ -462,6 +475,12 @@ export function buildTranscript(events: readonly SessionEvent[], { busy, filesFo
       if (memoryCalls.delete(data.message.source.callId) && !data.message.isError && turnStart &&
           data.meta && typeof data.meta === 'object' && !Array.isArray(data.meta) && data.meta.kind === 'chat-memory-forgotten') {
         rows.push({ id: seq, role: 'memory-forgotten' });
+      }
+      if (handoffCalls.delete(data.message.source.callId) && !data.message.isError && data.meta &&
+          typeof data.meta === 'object' && !Array.isArray(data.meta) && data.meta.kind === 'handoff') {
+        const { requestId, module, title } = data.meta;
+        if (typeof requestId === 'string' && typeof title === 'string' && (module === 'code' || module === 'ambient') &&
+            !handoffs.some(t => t.requestId === requestId)) handoffs.push({ requestId, module, title, state: 'queued' });
       }
       const artifact = !data.message.isError && artifactCalls.has(data.message.source.callId) && artifactCard(data.meta);
       if (artifact) rows.push({ id: seq, role: 'artifact', artifact });

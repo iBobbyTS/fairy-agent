@@ -1,3 +1,4 @@
+import { memoryChange, memoryControl, memoryGuide, topicRequest } from '../../chat/packages/runtime/memory.mjs';
 import { peerClient } from './interop.mjs';
 import { deadline } from './deadlines.mjs';
 import { dreamQueue } from './store.mjs';
@@ -19,18 +20,59 @@ export function createDreamClient(env = process.env) {
 
 const spaces = scope => ['chat:global', 'code:global', 'ambient:unit:' + scope, 'ambient:other:' + scope];
 
-export async function dreamContext(client, scope, signal, userText) {
+export async function dreamContext(client, scope, signal, userText, interactive = false) {
   if (!client) return [];
   try {
     const query = Array.from(evidenceText(client, userText)).slice(0, 800).join('');
-    const { dreams } = await client('context', query ? { scope, query } : { scope }, signal);
+    const editable = interactive && topicRequest(userText) && !client.hasCredential?.(userText);
+    const { dreams } = await client('context', { scope, ...(query && { query }), ...(editable && { editable }) }, signal);
     if (!Array.isArray(dreams)) return [];
     return spaces(scope).flatMap(id => {
       const item = dreams.find(value => value?.id === id);
+      const grant = editable && item?.access;
+      const access = grant && typeof grant.proof === 'string' && typeof grant.create === 'boolean' &&
+        Array.isArray(grant.titles) && grant.titles.every(title => typeof title === 'string') ? grant : undefined;
       return Number.isSafeInteger(item?.version) && item.version > 0 && typeof item.text === 'string' && item.text.trim() && !client.hasCredential?.(item.text)
-        ? [{ id, version: item.version, text: item.text }] : [];
+        ? [{ id, version: item.version, text: item.text, ...(access && { access }) }] : [];
     });
   } catch { return []; }
+}
+
+// The host keeps edit proofs off the model surface. A retry can use only a committed snapshot.
+export function injectedDreams(session, dreams) {
+  const snapshot = dreamSnapshot(dreams);
+  if (!snapshot) return false;
+  for (const seq of [...session.surface.nodes].reverse()) {
+    const event = session.eventAt(seq);
+    if (event.type !== 'user/message') continue;
+    const { source } = event.data;
+    if (source.kind === 'compact-checkpoint') return false;
+    if (source.kind === 'runtime-context') return source.sections?.find(s => s.name === dreamSection)?.text === snapshot;
+  }
+  return false;
+}
+
+export function createMemoryUpdater(client, scope, dreams, question) {
+  if (!question || !topicRequest(question) || client.hasCredential?.(question)) return;
+  let submitted = false;
+  return async (args, signal) => {
+    if (submitted) return { error: 'Request already submitted. Ask before retrying.' };
+    if (args.action === 'guide') return { text: memoryGuide(dreams, question) };
+    const change = memoryChange(dreams, question, args);
+    if (!change || client.hasCredential?.(change.title) || client.hasCredential?.(change.content ?? '') ||
+        (change.content && evidenceText(client, change.content) !== change.content)) return { error: 'Invalid or unauthorized memory change.' };
+    submitted = true;
+    try {
+      signal?.throwIfAborted();
+      const query = Array.from(evidenceText(client, question)).slice(0, 800).join('');
+      const result = await client('update-visible', { scope, ...(query && { query }), ...change }, signal);
+      if (result?.ok === true) {
+        return { text: change.action === 'forget' ? 'Topic deleted. Future collection rules are unchanged.' : 'Memory change confirmed.' };
+      }
+    } catch { signal?.throwIfAborted(); }
+    finally { dreams.length = 0; } // Even a lost acknowledgement may have committed.
+    return { error: 'Memory change not confirmed.' };
+  };
 }
 
 // One capability per fresh interactive message. A model-supplied revision alone is never proof of a read.
@@ -81,7 +123,7 @@ const prefix = 'Ambient Dream evidence: ';
 
 // A snapshot is self-contained: the same version can be selected for different queries.
 export function dreamSnapshot(dreams) {
-  return dreams?.length ? prefix + JSON.stringify(dreams) : '';
+  return dreams?.length ? prefix + JSON.stringify(dreams.map(({ id, version, text }) => ({ id, version, text }))) : '';
 }
 
 // Retire only our contribution before the runtime can compact or replay an old snapshot.
@@ -173,6 +215,7 @@ export function createDreamOutbox({ client, store, now, logger }) {
 
   function record(run, input, output, { eventId = run.id, excluded } = {}) {
     try {
+      if (typeof input === 'string' && memoryControl(input) && !run.source && run.kind === 'message') return;
       const user = evidenceText(client, input);
       const assistant = evidenceText(client, output, excluded);
       if (!user && !assistant) return;

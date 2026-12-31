@@ -9,7 +9,6 @@ import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { parseEnv } from "node:util";
 import { buffer } from "node:stream/consumers";
-import { Readable } from "node:stream";
 
 const [mode, arm] = process.argv.slice(2);
 const paid = mode === "--live-deepseek-high";
@@ -106,13 +105,17 @@ const tool = pythonTool("./sandbox.sock", {
     reads.push({step,revision:file.id,sha256:sha(data)});
     return [{ name:file.name, data:data.toString("base64") }];
   },
-  async export(output, data, signal) {
-    assert(verified.some(x=>x.step===step && x.sha256===sha(data) && x.report.kind==="docx" && !x.report.errors.length));
-    assert((output.title ?? output.name).toLowerCase().endsWith(".docx"));
-    const ref = await files.stageOutput(output.name, Readable.from([data]), signal);
-    const file = publisher.publish(ref, output, "chat", "run_python");
-    published.push({ ...file, step, output, sha256:sha(data), parent:catalog.lookup(file.id).parentRevisionId });
-    return file;
+  async exportBatch(outputs, signal) {
+    for (const { declaration: output, data } of outputs) {
+      assert(verified.some(x=>x.step===step && x.sha256===sha(data) && x.report.kind==="docx" && !x.report.errors.length));
+      assert((output.title ?? output.name).toLowerCase().endsWith(".docx"));
+    }
+    const saved = await publisher.publishPython(outputs, "chat", signal);
+    for (const [index, file] of saved.entries()) {
+      const { declaration: output, data } = outputs[index];
+      published.push({ ...file, step, output, sha256:sha(data), parent:catalog.lookup(file.id).parentRevisionId });
+    }
+    return saved;
   },
 });
 const sandboxTrace = [];

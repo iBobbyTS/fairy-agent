@@ -28,6 +28,9 @@ export async function checkAmbientSettings(browser, origin) {
       {id: 'inbox:mail', accountId: 'inbox', kind: 'mail', label: 'Inbox', provider: 'outlook', readEnabled: true},
       {id: 'team:chat', accountId: 'team', kind: 'chat', label: 'Team', provider: 'google-chat', readEnabled: true},
     ]}}));
+    await page.route('**/api/ambient/schedules/all', route => route.fulfill({json: {
+      tasks: [], events: rules.map(rule => ({...rule, assistantId: 'a1'})),
+    }}));
     await page.route('**/api/ambient/assistants/a1/rules', route => {
       if (route.request().method() === 'GET') return route.fulfill({json: {rules}});
       rules.push({id: 'r1', ...route.request().postDataJSON()});
@@ -44,6 +47,9 @@ export async function checkAmbientSettings(browser, origin) {
       assert.equal(await main.inputValue(), '');
       assert.match(await classifier.locator('option:checked').innerText(), /Fast/);
       if (process.env.AMBIENT_SCREENSHOTS) await page.screenshot({path: join(process.env.AMBIENT_SCREENSHOTS, 'assistant-models-' + width + '.png')});
+      const preset = form.locator('select[name=preset]');
+      assert.equal(await preset.inputValue(), 'personal');
+      await preset.selectOption('code_manager');
       await main.selectOption('full');
       await classifier.selectOption('fast');
       const limits = [['emailThreadCount', 1, 10], ['emailCharacterLimit', 1, 40000], ['chatHistoryCount', 0, 30]];
@@ -60,7 +66,7 @@ export async function checkAmbientSettings(browser, origin) {
       if (process.env.AMBIENT_SCREENSHOTS) await page.screenshot({path: join(process.env.AMBIENT_SCREENSHOTS, 'assistant-history-' + width + '.png')});
       await save.click();
       await form.getByText(zh ? '设置已保存' : 'Settings saved').waitFor();
-      assert.deepEqual(patches, [{name: 'Ava', instruction: '', mainModelId: 'full', classifierModelId: 'fast',
+      assert.deepEqual(patches, [{name: 'Ava', instruction: '', preset: 'code_manager', mainModelId: 'full', classifierModelId: 'fast',
         emailThreadCount: 1, emailCharacterLimit: 1, chatHistoryCount: 0}]);
 
       await page.goto(origin + '/#ambient/a2/settings/general');
@@ -71,6 +77,7 @@ export async function checkAmbientSettings(browser, origin) {
       await page.goto(general);
       await form.getByText(zh ? '暂时无法获取模型列表。' : 'The model list is unavailable.').waitFor();
       assert.doesNotMatch(await form.innerText(), /private diagnostic/);
+      assert.equal(await preset.inputValue(), 'code_manager');
       assert.equal(await main.inputValue(), 'full');
       assert.equal(await classifier.inputValue(), 'fast');
       assert.equal(await form.locator('input[name=chatHistoryCount]').inputValue(), '0');

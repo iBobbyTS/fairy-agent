@@ -18,16 +18,19 @@ const maxLimit = 20;
 // One record of an Assistant conversation as the user sees it. A reply that is still being written, and a record
 // with neither text nor a card, is left out and counted where it stood.
 function entryOf(message) {
-  if (message.pending) return undefined;
+  if (message.pending || message.hidden || !['user', 'assistant'].includes(message.role)) return undefined;
   const text = typeof message.text === 'string' ? message.text : '';
   const card = message.artifacts?.length
     ? { kind: 'artifact', count: message.artifacts.length,
       ...(typeof message.artifacts[0].title === 'string' ? { title: message.artifacts[0].title } : {}) }
     : message.schedule ? { kind: 'scheduled_task', action: message.schedule.action, title: message.schedule.name } : undefined;
   if (!text && !card) return undefined;
+  // Only the source label shown on a scheduled message belongs to the conversation.
+  const { module, kind, taskId, taskName } = message.source ?? {};
+  const source = message.source && { module, kind, taskId, taskName };
   return { id: message.id, role: message.role, at: message.createdAt, ...(text ? { text } : {}), ...(card ? { card } : {}),
     ...(message.kind ? { kind: message.kind } : {}), ...(message.error ? { error: true } : {}),
-    ...(message.replyTo ? { reply_to: message.replyTo } : {}), ...(message.source ? { source: message.source } : {}) };
+    ...(message.replyTo ? { reply_to: message.replyTo } : {}), ...(source ? { source } : {}) };
 }
 
 const clip = (text, limit) => text.length > limit ? text.slice(0, limit) + '…' : text;
@@ -71,6 +74,8 @@ function windowOf(list, index) {
 }
 
 export function createAmbientSearch({ assistants, messages }) {
+  const references = new Map();
+
   // The visible messages of one conversation, oldest first, each at its place among the stored records.
   function conversation(owner) {
     const list = [];
@@ -78,9 +83,20 @@ export function createAmbientSearch({ assistants, messages }) {
     return list;
   }
 
-  function hit(list, index, at, assistant, titleMatch = false) {
+  function reference(owner, message) {
+    // Keep short refs stable while never rebinding a collision to a different conversation.
+    const hash = createHash('sha256').update(JSON.stringify([owner, message])).digest('hex');
+    for (let length = 8; length <= hash.length; length += 8) {
+      const ref = 'A-' + hash.slice(0, length);
+      const known = references.get(ref);
+      if (!known || (known.assistant_id === owner && known.message_id === message)) return ref;
+    }
+    throw new HttpError(409, 'Ambiguous message reference.');
+  }
+
+  function hit(list, index, at, assistant, titleMatch = false, compact = false) {
     const entry = list[index];
-    const [start, end] = windowOf(list, index);
+    const [start, end] = compact ? [index, index] : windowOf(list, index);
     const context = [];
     let previousDay;
     let omitted = 0;
@@ -98,11 +114,44 @@ export function createAmbientSearch({ assistants, messages }) {
       previousDay = day;
       omitted = 0;
     }
-    return { ref: 'A-' + createHash('sha256').update(assistant.id + ':' + entry.id).digest('hex').slice(0, 8),
+    return { ref: reference(assistant.id, entry.id),
       assistant_id: assistant.id, assistant_name: assistant.name, message_id: entry.id, role: entry.role, at: minute(entry.at),
       text: excerpt(entry.text, at), ...(titleMatch ? { title_match: true } : {}), context,
       ...(start === 0 ? { starts_conversation: true } : { omitted_before: start }),
       ...(end === list.length - 1 ? { ends_conversation: true } : { omitted_after: list.length - 1 - end }) };
+  }
+
+  // A ref locates a previously returned anchor; it never grants access or caches the text.
+  function readExcerpt(args = {}) {
+    const { before = 2, after = 2, cursor = 0 } = args;
+    if (![before, after].every(n => Number.isInteger(n) && n >= 0 && n <= 10) ||
+        !Number.isSafeInteger(cursor) || cursor < 0) {
+      throw new HttpError(400, 'Use 0–10 adjacent messages and a valid cursor.');
+    }
+    const ref = args.ref === undefined ? undefined : references.get(args.ref);
+    if (args.ref !== undefined && (!ref || (args.assistant_id !== undefined && ref.assistant_id !== args.assistant_id) ||
+        (args.message_id !== undefined && ref.message_id !== args.message_id))) {
+      throw new HttpError(404, 'Reference unavailable. Search again or pass the original IDs.');
+    }
+    const owner = id(ref?.assistant_id ?? args.assistant_id, 'Assistant');
+    const assistant = assistants().find(item => item.id === owner);
+    if (!assistant) throw new HttpError(404, 'Assistant not found.');
+    const list = conversation(owner);
+    const message = ref?.message_id ?? (args.message_id === undefined ? undefined : id(args.message_id, 'message'));
+    const index = message === undefined ? list.length - 1 : list.findIndex(item => item.id === message);
+    if (index < 0) throw new HttpError(404, 'Visible message not found.');
+    const anchor = list[index];
+    const rows = list.slice(Math.max(0, index - before), index + after + 1);
+    const raw = rows.map(row => {
+      const label = `${row.role} [${row.id}]${row === anchor ? ' (anchor)' : ''}`;
+      return `${label}: ${row.text ?? ''}${row.card ? ' ' + JSON.stringify(row.card) : ''}`;
+    }).join('\n\n');
+    if (cursor > raw.length) throw new HttpError(400, 'Cursor outside this excerpt.');
+    let end = Math.min(raw.length, cursor + 2400);
+    if (end < raw.length && /[\uD800-\uDBFF]/.test(raw[end - 1])) end--;
+    const hit = { assistant_id: owner, assistant_name: assistant.name, message_id: anchor.id,
+      role: anchor.role, at: minute(anchor.at), excerpt: raw.slice(cursor, end) };
+    return { hits: [hit], ...(end < raw.length ? { next_cursor: end } : {}) };
   }
 
   // Every conversation of the user with the Ambient assistants, oldest first. A name of an Assistant that matches
@@ -113,6 +162,8 @@ export function createAmbientSearch({ assistants, messages }) {
     const { test, at } = matcher(query, args.regex === true, args.case_sensitive === true);
     const limit = args.limit === undefined ? defaultLimit : args.limit;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > maxLimit) throw new HttpError(400, 'Choose a limit of 1 to ' + maxLimit + '.');
+    const { cursor = 0 } = args;
+    if (!Number.isSafeInteger(cursor) || cursor < 0) throw new HttpError(400, 'Invalid search cursor.');
     const after = date(args.after, 'after');
     const before = date(args.before, 'before');
     const inRange = at => (after === undefined || Date.parse(at) >= after) && (before === undefined || Date.parse(at) < before);
@@ -120,6 +171,23 @@ export function createAmbientSearch({ assistants, messages }) {
     const list = assistants();
     if (wanted && !list.some(item => item.id === wanted)) throw new HttpError(404, 'Assistant not found.');
     const hits = [];
+    let total = 0, size = 0, full = false;
+    // Count matches, but materialize windows only on the requested page. Leave room for
+    // the envelope below the tool result limit, even with long, escaped context.
+    function collect(entries, index, found, assistant, title = false) {
+      if (total++ < cursor || full || hits.length >= limit) return;
+      let item = hit(entries, index, found, assistant, title);
+      size += JSON.stringify(item).length;
+      if (size > 100_000) {
+        full = true;
+        if (hits.length) return;
+        item = hit(entries, index, found, assistant, title, true);
+      }
+      hits.push(item);
+      references.delete(item.ref);
+      references.set(item.ref, { assistant_id: assistant.id, message_id: item.message_id });
+      if (references.size > 4096) references.delete(references.keys().next().value);
+    }
     for (const assistant of list) {
       if (wanted && assistant.id !== wanted) continue;
       const entries = conversation(assistant.id);
@@ -127,16 +195,17 @@ export function createAmbientSearch({ assistants, messages }) {
         if (entry.text === undefined || !inRange(entry.at)) return;
         const found = at(entry.text);
         if (found === undefined || found < 0) return;
-        hits.push(hit(entries, index, found, assistant));
+        collect(entries, index, found, assistant);
       });
       if (test(assistant.name ?? '')) {
         for (let index = entries.length - 1; index >= 0; index--) {
-          if (entries[index].text !== undefined && inRange(entries[index].at)) { hits.push(hit(entries, index, 0, assistant, true)); break; }
+          if (entries[index].text !== undefined && inRange(entries[index].at)) { collect(entries, index, 0, assistant, true); break; }
         }
       }
     }
-    return { hits: hits.slice(0, limit), ...(hits.length > limit ? { truncated: true, total: hits.length } : {}) };
+    const next = cursor + hits.length;
+    return { hits, ...(next < total ? { truncated: true, total, next_cursor: next } : {}) };
   }
 
-  return { search };
+  return { search, readExcerpt };
 }

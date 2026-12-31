@@ -44,6 +44,37 @@ test('Chat connector tools use a scoped endpoint and expose only enabled source 
   assert.equal(calls.length, 1);
 });
 
+test('one mail tool keeps inbox browsing and filtered searches on their own cursor scopes', async () => {
+  const run = { writable: false, sources: [gmail] };
+  const calls = [];
+  const plugin = createConnectorTools('http://connector.example.test', 'x'.repeat(32), () => run, async (_url, options) => {
+    const { action, sourceId, input } = JSON.parse(options.body);
+    calls.push({ action, sourceId, input });
+    return Response.json({ result: { messages: [], next_cursor: input.cursor ? null : 'next' } });
+  });
+  const tool = name => plugin.tools.find(entry => entry.definition.name === name)?.definition;
+  assert.equal(tool('connector_list_recent_mail'), undefined);
+  const search = tool('connector_search_mail');
+  await assert.rejects(search.execute({}, exec), /missing required property "source_id"/);
+  await assert.rejects(tool('connector_read_mail_attachment').execute({ source_id: gmail.id, attachment_id: 'file' }, exec),
+    /missing required property "message_id"/);
+  for (const [action, filters] of [
+    ['list_recent_mail', {}], ['list_recent_mail', { limit: 2 }],
+    ['search_mail', { unread: false }], ['search_mail', { has_attachment: false }],
+    ['search_mail', { after: '2026-12-01T00:00:00Z' }], ['search_mail', { folder: 'drafts' }],
+    ['search_mail', { query: 'report', from: gmail.email, subject: 'work', folder: 'inbox', limit: 3 }],
+  ]) {
+    const args = { source_id: gmail.id, ...filters };
+    const { next_cursor } = JSON.parse(await search.execute(args, exec));
+    assert.equal(next_cursor, 'next');
+    await search.execute({ ...args, cursor: next_cursor }, exec);
+    assert.deepEqual(calls.splice(0), [
+      { action, sourceId: gmail.id, input: filters },
+      { action, sourceId: gmail.id, input: { ...filters, cursor: next_cursor } },
+    ]);
+  }
+});
+
 test('Chat sends email directly while calendar writes still ask for confirmation', async () => {
   let approved = false;
   const prompts = [];

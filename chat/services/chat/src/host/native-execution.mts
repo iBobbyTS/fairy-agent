@@ -1,4 +1,5 @@
-import { artifactItems, checkOutputs, outputDeclarations, outputItems, reference, resourceByRevision,
+import { containerParameters, nativeBatch, nativeReceipt, outputGuidance, renderDelivery } from '../../../../packages/runtime/execution-files.mjs';
+import { artifactItems, checkOutputs, outputDeclarations, resourceByRevision,
   type Output, type PublishedFile } from './execution-files.mjs';
 import { addAbortListener } from 'node:events';
 import { defineTool } from '../../../../packages/runtime/tools.mjs';
@@ -221,29 +222,19 @@ export function createNativeExecution(options: {
       'Check the system context for the active network mode. Do not send private inputs or conversation data externally unless the user authorized the transfer.',
       'Check the system context for the workspace lifetime. Use exact input revision IDs from this chat or the shared Fairy library, mapped to the ASCII aliases under /input.',
       '/out starts empty on every call. Keep drafts and verification files in /work. Copy final files to /out and list them in outputs in that same call.',
-      'Declared DOCX/XLSX/PDF outputs are rendered separately before publication. For exact pagination set outputs[].min_pages = max_pages; use the returned pageCount, not manual estimates or renderer probes. For new Chinese layouts Noto Sans CJK SC is available. Allow space for font differences; verified pagination applies only to that renderer. On rejection fix the reported issue and retain the limits.',
+      outputGuidance,
+      'For new Chinese layouts Noto Sans CJK SC is available. Allow space for font differences; verified pagination applies only to that renderer.',
       'Every published output is visible to the user. Do not publish intermediate previews as deliverables. Refer to the returned files, never sandbox: or internal filesystem links.',
       'For persistent workspaces, use recreate=true after a destroyed-workspace notice. Turn-scoped VMs start clean automatically. Use run_python for small standard-library calculations when available.',
     ].join(' '),
-    parameters: {
-      command: { type: 'string', required: true, description: 'Nonempty shell command up to 64 KiB.' },
-      inputs: { type: 'array', description: 'Optional file revision IDs and ASCII filenames to mount under /input.', items: {
-        type: 'object', properties: {
-          revision_id: { type: 'string', required: true },
-          alias: { type: 'string', required: true },
-        }, additionalProperties: false,
-      } },
-      outputs: { type: 'array', description: 'Only these files under /out are published.', items: outputItems },
-      timeout_seconds: { type: 'integer', description: 'Command time limit, 1–600 seconds. Defaults to 120.' },
-      recreate: { type: 'boolean', description: 'Set true only after receiving a destroyed-workspace notice.' },
-    },
+    parameters: containerParameters,
     output: {
       schema: { type: 'object', properties: {
         text: { type: 'string', required: true },
         artifacts: { type: 'array', items: artifactItems, required: true },
         fileIds: { type: 'array', items: { type: 'string' }, required: true },
       }, additionalProperties: false },
-      render: (_args, result) => [{ type: 'text', text: result.artifacts.length ? result.text + '\n' + JSON.stringify({ artifacts: result.artifacts }) : result.text }],
+      render: renderDelivery,
       presentationMeta: (_args, result) => result.fileIds.length ? {
         kind: NATIVE_DELIVERY, fileIds: result.fileIds, resourceByRevision: resourceByRevision(result.artifacts),
       } : null,
@@ -264,7 +255,7 @@ export function createNativeExecution(options: {
           new Set(outputs.map(item => item.name)).size !== outputs.length) {
         throw new Error('Choose up to six available input files and six outputs with unique ASCII basenames.');
       }
-      const declarations = outputDeclarations(outputs, { checks: true });
+      const declarations = outputDeclarations(outputs);
       const session = agent.id;
       if (suspended(session)) throw new Error('Native execution paused for this turn. Do not retry; report the unconfirmed result.');
       const scope = scopeId(session);
@@ -375,10 +366,7 @@ export function createNativeExecution(options: {
             throw new Error(`Native execution ${result.status}${result.exitCode === null ? '' : ' with exit code ' + result.exitCode}.${output ? '\n' + output : ''}`);
           }
           // The outputs are read from the operation, so its lease is held until they are published.
-          if (deliveries.length !== declarations.length) throw new Error('Missing declared output. No files published.');
-          const pendingFiles = deliveries.map(delivery => ({
-            ...delivery, declaration: declarations.find(item => item.name === delivery.name)!,
-          }));
+          const pendingFiles = nativeBatch(declarations, deliveries);
           if (pendingFiles.length) await authorize();
           const checks = await checkOutputs(pendingFiles.map(file => ({
             ...file, title: options.outputTitle?.(file.declaration) ?? file.declaration.title ?? file.name,
@@ -387,11 +375,7 @@ export function createNativeExecution(options: {
           const saved = await options.publish(session, pendingFiles, authorize, operationSignal);
           const entry = tracked.get(scope);
           if (entry?.operation?.admitted === outcome.generation) confirmations.set(entry, outcome.generation);
-          return {
-            text: [output, ...checks, ...saved.map(file => `Delivered ${file.name} (revision ${file.id}).`)].filter(Boolean).join('\n') ||
-              'Command completed without output.',
-            fileIds: saved.map(file => file.id), artifacts: saved.map(reference),
-          };
+          return nativeReceipt(output, checks, saved);
         } finally {
           // The lease ends with the result. A failed command would otherwise leave it renewing in the background,
           // holding the workspace slot after the failure. done() is idempotent, so a published run ends it too.

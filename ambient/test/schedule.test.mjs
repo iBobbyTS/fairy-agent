@@ -6,6 +6,19 @@ const at = Date.parse;
 const list = (options, after, count = 3) => occurrences(options, at(after), count).map(value => new Date(value).toISOString());
 const edmonton = { startDate: '2026-12-02', time: '09:30', timeZone: 'America/Denver' };
 
+test('a one-time occurrence is never replayed; a missing interval is one in every unit', () => {
+  const start = '2026-12-02T16:30:00.000Z';
+  const once = { ...edmonton, unit: 'once' };
+  assert.deepEqual(list(once, '2026-12-01T00:00Z'), [start]);
+  assert.deepEqual(list(once, start), []);
+  for (const unit of ['minute', 'hour', 'day', 'week', 'month', 'year']) {
+    const cadence = { ...edmonton, unit, weekdays: [3], day: 2, month: 12 };
+    assert.deepEqual(list(cadence, start), list({ ...cadence, interval: 1 }, start));
+    assert.throws(() => list({ ...cadence, interval: 0 }, start), /interval/);
+  }
+  for (const timeZone of ['', '+08:00', 'Not/AZone']) assert.throws(() => list({ ...once, timeZone }, start), /time zone/);
+});
+
 test('elapsed intervals and biweekly multiple weekdays keep their anchor', () => {
   assert.deepEqual(list({ ...edmonton, unit: 'minute', interval: 30 }, '2026-12-02T16:31Z'),
     ['2026-12-02T17:00:00.000Z', '2026-12-02T17:30:00.000Z', '2026-12-02T18:00:00.000Z']);

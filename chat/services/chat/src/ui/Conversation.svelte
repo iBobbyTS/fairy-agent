@@ -1,6 +1,7 @@
 <script lang="ts">
   import { language, t } from './i18n';
   import TimeText from '@agent/ui/TimeText.svelte';
+  import { handoffState } from './handoff';
   import { chatText } from './locale-text';
   import { flushSync, onDestroy, tick, untrack, type Snippet } from 'svelte';
   import {
@@ -839,6 +840,17 @@
             <AssistantNotice text={$t(chatText.memoryForgotten)}
               action={onMemoryPreferences ? { label: $t(chatText.editMemoryPreferences), run: onMemoryPreferences } : undefined} />
           </li>
+        {:else if row.role === 'handoffs'}
+          <li class="ac-message ac-assistant" data-message={row.id}>
+            {#each row.tasks as task (task.requestId)}
+              <div class="ac-file ac-handoff">
+                <strong>{task.module === 'code' ? 'Code' : 'Ambient'}</strong>
+                <span>{task.title}</span>
+                <small>{handoffState(task.state, $language)}</small>
+                {#if task.href}<a href={task.href}>{$language === 'zh-CN' ? '打开任务' : 'Open task'} ↗</a>{/if}
+              </div>
+            {/each}
+          </li>
         {:else if row.role === 'scheduled'}
           <li class="ac-message ac-assistant" data-message={row.id}>
             <ScheduleCard task={row.task} apiBase={apiBase} />
@@ -1061,6 +1073,10 @@
 </div>
 
 <style>
+  .ac-handoff { display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem .75rem; }
+  .ac-handoff span { flex: 1 1 14rem; overflow-wrap: anywhere; }
+  .ac-handoff small { opacity: .8; }
+  .ac-handoff a { color: inherit; }
   .ac-log-frame { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; }
   .ac-resizable { --ac-content: min(var(--ac-preferred-width, 48rem), var(--ac-max-width)); }
   .ac-resizable .ac-log { scrollbar-gutter: stable both-edges; }

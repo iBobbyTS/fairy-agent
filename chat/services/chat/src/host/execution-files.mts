@@ -1,66 +1,27 @@
+import { isOutputDigest, isSafeFilename, isTransferBytes } from '../../executor/client.mjs';
+import { Readable } from 'node:stream';
+import type { FileAttachmentRef } from '../../../../packages/runtime/attachments.mjs';
 import { extname } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { verifyDocument } from './documents.mjs';
-import { fileIdPattern, type ChatFile, type createFiles } from './files.mjs';
+import { reference, validateOutputs, type Output } from '../../../../packages/runtime/execution-files.mjs';
+import type { ChatFile, createFiles } from './files.mjs';
 import { HttpError } from './http.mjs';
 import type { createResourceLibrary } from './resource-library.mjs';
 import type { Producer } from './resource-catalog.mjs';
 
-export type Output = { name: string; title?: string; base_revision_id?: string; allow_empty?: boolean; min_pages?: number; max_pages?: number };
+export { artifactItems, type Output } from '../../../../packages/runtime/execution-files.mjs';
 export type PublishedFile = ChatFile & { version: number };
-export const outputItems = {
-  type: 'object', additionalProperties: false, properties: {
-    name: { type: 'string', required: true, description: 'ASCII basename in the execution directory.' },
-    title: { type: 'string', description: 'Display filename with extension. Defaults to the previous filename or name.' },
-    base_revision_id: { type: 'string', description: 'Current file revision to update. Omit to create a separate file. A stale base is refused.' },
-    allow_empty: { type: 'boolean', description: 'Only for user-requested lists that may be empty. Name and title must both use .txt, .log or .jsonl.' },
-    min_pages: { type: 'integer', description: 'Minimum rendered pages (DOCX, XLSX or PDF). For an exact count set both page limits.' },
-    max_pages: { type: 'integer', description: 'Maximum rendered pages (DOCX, XLSX or PDF). Set when the user requests a page limit.' },
-  },
-} as const;
 
-export const artifactItems = {
-  type: 'object', additionalProperties: false, properties: {
-    resource_id: { type: 'string', required: true }, revision_id: { type: 'string', required: true },
-    title: { type: 'string', required: true }, version: { type: 'integer', required: true }, bytes: { type: 'integer', required: true },
-  },
-} as const;
-
-export function reference(file: PublishedFile) {
-  return { resource_id: file.resourceId, revision_id: file.id, title: file.name, version: file.version, bytes: file.bytes };
-}
+export { reference };
 
 // Keep UI delivery order in fileIds; only host-published revisions can identify a resource for compaction.
 export function resourceByRevision(artifacts: readonly ReturnType<typeof reference>[]) {
   return Object.fromEntries(artifacts.map(item => [item.revision_id, item.resource_id]));
 }
 
-export function outputDeclarations(items: Output[], { checks = false } = {}) {
-  const fields = ['name', 'title', 'base_revision_id'];
-  if (checks) fields.push('allow_empty', 'min_pages', 'max_pages');
-  const names = new Set<string>();
-  const bases = new Set<string>();
-  return items.map(output => {
-    if (!output || typeof output.name !== 'string' || !output.name || names.has(output.name) ||
-        Object.keys(output).some(key => !fields.includes(key))) {
-      throw new HttpError(400, 'Declare each output filename once.');
-    }
-    const { min_pages: min, max_pages: max } = output;
-    if ([min, max].some(n => n !== undefined && (!Number.isSafeInteger(n) || n < 1 || n > 1000)) ||
-        (min !== undefined && max !== undefined && min > max)) {
-      throw new HttpError(400, 'Choose ordered page limits between 1 and 1000.');
-    }
-    const { title, base_revision_id: base } = output;
-    if (title !== undefined && (typeof title !== 'string' || !title.trim() || title.length > 240 || /[\x00-\x1f/\\]/.test(title) || title === '.' || title === '..')) {
-      throw new HttpError(400, 'Use a valid output title.');
-    }
-    if (base !== undefined && (typeof base !== 'string' || !fileIdPattern.test(base) || bases.has(base))) {
-      throw new HttpError(400, 'Choose a distinct current revision for each output.');
-    }
-    names.add(output.name);
-    if (base) bases.add(base);
-    return output;
-  });
+export function outputDeclarations(items: Output[]) {
+  return validateOutputs(items, message => new HttpError(400, message));
 }
 
 interface Candidate {
@@ -124,9 +85,49 @@ async function checkOutput({ declaration: output, bytes, open }: Candidate, exte
     return `Nonempty file: ${name} (${bytes} bytes).`;
   } catch (error) {
     signal.throwIfAborted();
-    throw new Error(`Output check failed for ${name}: ${error instanceof Error ? error.message : 'Unknown error.'} ` +
+    throw new HttpError(400, `Output check failed for ${name}: ${error instanceof Error ? error.message : 'Unknown error.'} ` +
       'No files published. Correct the output and retry with the requested limits.');
   }
+}
+
+export interface PythonOutput { declaration: Output; data: Buffer }
+type StagedOutput = { declaration: Output; ref: FileAttachmentRef };
+
+// The manifest is bounded by six safe basenames, digests and display titles. Stream the concatenated
+// file bodies into the immutable attachment store, without buffering large deliveries in memory.
+export async function stageExecutionBatch(files: ReturnType<typeof createFiles>, encoded: string,
+  data: AsyncIterable<Buffer>, signal: AbortSignal): Promise<StagedOutput[]> {
+  const invalid = () => new HttpError(400, 'Invalid execution batch. No files published.');
+  let manifest;
+  try { manifest = JSON.parse(Buffer.from(encoded, 'base64url').toString()); } catch { throw invalid(); }
+  if (!Array.isArray(manifest) || !manifest.length || manifest.length > 6 || manifest.some(item =>
+    !isSafeFilename(item?.declaration?.name) || !isTransferBytes(item.bytes) || !isOutputDigest(item.sha256))) throw invalid();
+  const declarations = outputDeclarations(manifest.map(item => item.declaration));
+  const source = data[Symbol.asyncIterator]();
+  let pending: Buffer = Buffer.alloc(0);
+  async function* take(bytes: number) {
+    while (bytes) {
+      signal.throwIfAborted();
+      if (!pending.length) {
+        const next = await source.next();
+        if (next.done) throw invalid();
+        pending = next.value;
+      }
+      const chunk = pending.subarray(0, bytes);
+      pending = pending.subarray(chunk.length);
+      bytes -= chunk.length;
+      yield chunk;
+    }
+  }
+  const staged = [];
+  for (const [index, declaration] of declarations.entries()) {
+    const { bytes, sha256 } = manifest[index];
+    const ref = await files.stageOutput(declaration.name, take(bytes), signal);
+    if (ref.bytes !== bytes || ref.attachmentId !== 'sha256:' + sha256) throw invalid();
+    staged.push({ ref, declaration });
+  }
+  if (pending.length || !(await source.next()).done) throw invalid();
+  return staged;
 }
 
 // Staging may take minutes. Check the base after staging, synchronously with the catalog write.
@@ -139,12 +140,31 @@ export function executionPublisher(files: ReturnType<typeof createFiles>, librar
     if (base) library.replaceable(base);
     return outputTitle(output);
   }
-  return {
-    outputTitle,
-    title,
-    publish(ref: Parameters<typeof files.saveOutput>[0], output: Output, actor: 'chat' | 'ambient', producer: Producer, id?: string) {
-      const file = files.saveOutput(ref, id, output.base_revision_id, actor, producer, title(output));
-      return { ...file, version: library.revisions(file.resourceId).files.length };
-    },
-  };
+  function publish(ref: FileAttachmentRef, output: Output, actor: 'chat' | 'ambient', producer: Producer, id?: string) {
+    const file = files.saveOutput(ref, id, output.base_revision_id, actor, producer, title(output));
+    return { ...file, version: library.revisions(file.resourceId).files.length };
+  }
+  function publishBatch(staged: StagedOutput[], actor: 'chat' | 'ambient', producer: Producer, signal: AbortSignal) {
+    signal.throwIfAborted();
+    // No await between validating every base and registering the batch: a late conflict must not
+    // publish earlier members. Never trust a title resolved before staging or rendering.
+    for (const item of staged) title(item.declaration);
+    return staged.map(({ ref, declaration }) => publish(ref, declaration, actor, producer));
+  }
+  async function publishPython(outputs: PythonOutput[], actor: 'chat' | 'ambient', signal: AbortSignal) {
+    const staged = [];
+    for (const { declaration, data } of outputs) {
+      const ref = await files.stageOutput(declaration.name, Readable.from([data]), signal);
+      staged.push({ ref, declaration });
+    }
+    return publishBatch(staged, actor, 'run_python', signal);
+  }
+  async function deliverNative(staged: StagedOutput[], signal: AbortSignal) {
+    const checks = await checkOutputs(staged.map(({ declaration, ref }) => ({
+      declaration, title: title(declaration), bytes: ref.bytes, open: async () => files.readStaged(ref, signal),
+    })), signal, process.env.CHAT_DOCUMENT_SOCKET);
+    const saved = publishBatch(staged, 'ambient', 'run_container', signal);
+    return { checks, saved };
+  }
+  return { outputTitle, title, publish, publishPython, deliverNative };
 }

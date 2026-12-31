@@ -1,0 +1,11 @@
+export type ReplyMode = 'none' | 'status' | 'summary' | 'resume';
+export type HandoffState = 'queued' | 'accepted' | 'running' | 'waiting_input' | 'completed' | 'failed' | 'cancelled';
+export function replyMode(from: string, to: string, settings?: string): ReplyMode;
+export function handoffRequest<S extends {module:string}, T extends {module:string}>(source:S, target:T, requestId:string, instruction:string, settings?:string): {source:S; target:T; requestId:string; instruction:string; replyMode:ReplyMode};
+type Request = {requestId:string; target:{module:string}; replyMode?:ReplyMode};
+type Receipt = {requestId:string; state:HandoffState; href?:string; summary?:string; finalAnswer?:string; error?:string};
+export function handoffReceipt(request:Request, value:unknown):Receipt;
+export function exchangeHandoff<T extends Request>(request:T, tracking:boolean, remote:(path:string,body?:T)=>Promise<unknown>):Promise<Receipt>;
+type Tool<P> = {name:string; description:string; parameters:P};
+type Text = {type:'string'};
+export function handoffTools(from:'chat'): [Tool<{}>, Tool<{device_id:Text}>, Tool<{module:Text & {enum:['ambient','code']; required:true}; instruction:Text & {required:true}; assistant_id:Text; device_id:Text; workspace_id:Text; session_id:Text}>, Tool<{request_id:Text & {required:true}}>, Tool<{}>];

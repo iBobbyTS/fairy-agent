@@ -57,7 +57,7 @@ class MemoryHandler(BaseHTTPRequestHandler):
         if not (operation in dream_api.COMMON or
                 role == "chat" and operation in dream_api.MANAGEMENT or
                 role == "code" and operation in dream_api.PROJECT or
-                operation == "preferences" and role in ("chat", "ambient")):
+                (operation == "preferences" or operation in dream_api.VISIBLE) and role in ("chat", "ambient")):
             raise RequestError(HTTPStatus.FORBIDDEN, "Unavailable operation")
         data = self.read_json(operation)
         try:

@@ -9,7 +9,7 @@ import { ThreadStore } from '../dist/host/store.mjs';
 const event = (seq, type, data) => ({ seq, time: seq, type, data });
 const id = 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5';
 const task = { id, action: 'created', name: 'Briefing', prompt: 'Give me an update.', target: { kind: 'new_chat', title: 'Morning brief', organization: 'none', collectionId: null },
-  schedule: { frequency: 'daily', timeZone: 'UTC', time: '10:01' }, nextRunAt: '2026-11-26T10:01:00.000Z', enabled: true };
+  schedule: { unit: 'day', startDate: '2026-11-26', timeZone: 'UTC', time: '10:01' }, nextRunAt: '2026-11-26T10:01:00.000Z', enabled: true };
 const call = event(2, 'tool/call', { callId: 'card', name: 'create_scheduled_task', arguments: '{}' });
 const result = (meta, isError = false, callId = 'card') =>
   event(3, 'tool/result', { meta, message: { source: { callId }, isError, content: [{ type: 'text', text: 'PRIVATE_OUTPUT' }] } });
@@ -22,7 +22,7 @@ test('a scheduled task tool result becomes a card that keeps only its display fi
   const meta = { kind: 'chat-scheduled-task', task: { ...task, target: { ...task.target, secret: 'PRIVATE' },
     schedule: { ...task.schedule, internal: 'PRIVATE' } } };
   const expected = { id, action: 'created', name: 'Briefing', prompt: 'Give me an update.',
-    target: task.target, schedule: task.schedule,
+    target: task.target, schedule: { unit: 'day', interval: 1, startDate: '2026-11-26', time: '10:01', timeZone: 'UTC' },
     nextRunAt: '2026-11-26T10:01:00.000Z', enabled: true };
   const rows = view([call, result(meta)]);
   assert.deepEqual(rows.filter(row => row.role === 'scheduled'), [{ id: 3, role: 'scheduled', task: expected }]);

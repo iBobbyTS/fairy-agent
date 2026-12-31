@@ -9,7 +9,6 @@ import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { parseEnv } from "node:util";
 import { buffer } from "node:stream/consumers";
-import { Readable } from "node:stream";
 
 const [mode, arm] = process.argv.slice(2);
 const paid = mode === "--live-deepseek-high";
@@ -74,11 +73,13 @@ const published = [];
 const tool = pythonTool("./sandbox.sock", {
   validateOutput: publisher.title,
   async input() { throw Error("This run has no mounted inputs."); },
-  async export(output, data, signal) {
-    const ref = await files.stageOutput(output.name, Readable.from([data]), signal);
-    const file = publisher.publish(ref, output, "chat", "run_python");
-    published.push({ ...file, output, sha256: sha(data) });
-    return file;
+  async exportBatch(outputs, signal) {
+    const saved = await publisher.publishPython(outputs, "chat", signal);
+    for (const [index, file] of saved.entries()) {
+      const { declaration: output, data } = outputs[index];
+      published.push({ ...file, output, sha256: sha(data) });
+    }
+    return saved;
   },
 });
 const sandboxTrace = [];

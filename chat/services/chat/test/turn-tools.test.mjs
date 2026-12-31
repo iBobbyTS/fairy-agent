@@ -145,7 +145,7 @@ test('an Agent sees only authorized turn tools and cannot inherit them from a pr
   turn.set(first, { connectorRun });
   assert.deepEqual(visible(first), []);
   connectorRun.writable = true;
-  turn.set(first, { connectorRun, nativeReady: true, delegationAllowed: true });
+  turn.set(first, { connectorRun, nativeReady: true, delegationAllowed: 'all' });
   assert.deepEqual(visible(first), [...names].sort());
   assert.deepEqual(visible(other), []);
   for (const name of names) assert.ok(ctx.tools.get(name, first).parameters.required.includes('description'));

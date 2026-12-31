@@ -21,6 +21,8 @@ import type { AiSearchStep } from './ai-search.mjs';
 import type { PublicThread, ThreadStore } from './store.mjs';
 import type { DisplayTable } from './display-table.mjs';
 import { ScheduledTaskError, type ScheduledTasksService } from './scheduled-tasks.mjs';
+import { chatSchedules } from './scheduled-task-tools.mjs';
+import { schedulePath } from '../../../../packages/runtime/schedule-tools.mjs';
 import { createAccessIdentity } from './access-identity.mjs';
 import { type createResourceUploads, uploadTarget } from './resource-upload-http.mjs';
 import { UploadError } from './resumable-uploads.mjs';
@@ -66,6 +68,7 @@ interface ChatRoutes {
   execution?: {
     // A library file as a native workspace reads it. The stream is opened only once the reader asks for it.
     input(id: string): { file: ChatFile; open: () => Promise<AsyncIterable<Buffer>> } | undefined;
+    deliverBatch(manifest: string, data: AsyncIterable<Buffer>, signal: AbortSignal): Promise<{ checks: string[]; saved: ChatFile[] }>;
     deliver(name: string, data: AsyncIterable<Buffer>, producer: 'imagegen' | 'run_container', signal: AbortSignal, output: Output): Promise<ChatFile>;
   };
   // The Python sandbox, for a product that reaches it through Chat instead of its socket. It is unset without one.
@@ -110,6 +113,13 @@ export class HttpError extends Error {
 
 export function widgetVersion(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value ?? null)).digest('base64url');
+}
+
+// The originating run can disappear while Chat is staging bytes or rendering documents.
+function executionSignal(res: ServerResponse, timeout: number) {
+  const controller = new AbortController();
+  res.once('close', () => controller.abort());
+  return AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)]);
 }
 
 function json(res: ServerResponse, status: number, value: unknown) {
@@ -264,6 +274,10 @@ export function startHttp(ctx: FairyRuntime, chat: ChatRoutes) {
   if (chat.resourceUploads && !access && process.env.CHAT_ALLOW_LOCAL_UPLOADS !== '1') {
     throw new Error('Resumable uploads require Chat Access credentials or explicit local testing mode.');
   }
+  const schedules = chatSchedules(chat.scheduledTasks, async (path, request, signal) => {
+    if (!chat.delegations?.ambient) throw new ScheduledTaskError(503, 'Ambient is not configured.');
+    return chat.delegations.remote('ambient', path, request, signal);
+  });
   async function handle(req: IncomingMessage, res: ServerResponse) {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -295,11 +309,19 @@ export function startHttp(ctx: FairyRuntime, chat: ChatRoutes) {
           'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
         return await pipeline(await access.open(), res);
       }
-      if (chat.execution && req.url === '/internal/v1/execution/deliver') {
+      if (chat.execution && (req.url === '/internal/v1/execution/deliver' || req.url === '/internal/v1/execution/batch')) {
         if (req.headers.origin || !internalAuthorized(req.headers.authorization, process.env.FAIRY_INTEROP_TOKEN)) {
           throw new HttpError(403, 'Fairy service authorization is required.');
         }
         if (method !== 'POST') throw new HttpError(405, 'Use POST to deliver a file.');
+        if (req.url === '/internal/v1/execution/batch') {
+          const manifest = req.headers['x-fairy-outputs'];
+          if (typeof manifest !== 'string' || req.headers['x-fairy-file-producer'] !== 'run_container') {
+            throw new HttpError(400, 'Declare the native execution batch.');
+          }
+          const signal = executionSignal(res, 10 * 60_000);
+          return json(res, 200, await chat.execution.deliverBatch(manifest, req, signal));
+        }
         // The trusted producer identifies the tool separately from the file declaration.
         const name = req.headers['x-fairy-file-name'];
         const producer = req.headers['x-fairy-file-producer'];
@@ -311,7 +333,7 @@ export function startHttp(ctx: FairyRuntime, chat: ChatRoutes) {
         catch { throw new HttpError(400, 'Invalid output declaration.'); }
         if (output?.name !== name) throw new HttpError(400, 'Output name mismatch.');
         const [declaration] = outputDeclarations([output]);
-        const saved = await chat.execution.deliver(name, req, producer, AbortSignal.timeout(10 * 60_000), declaration);
+        const saved = await chat.execution.deliver(name, req, producer, executionSignal(res, 10 * 60_000), declaration);
         return json(res, 200, saved);
       }
       // The personalization of the user is one setting for Chat and Ambient. Ambient reads the prompt text Chat applies.
@@ -324,7 +346,14 @@ export function startHttp(ctx: FairyRuntime, chat: ChatRoutes) {
         if (!Array.isArray(input.inputs) || input.inputs.length > 6 || !Array.isArray(input.outputs) || input.outputs.length > 6) {
           throw new HttpError(400, 'Select up to six input and six output files.');
         }
-        return json(res, 200, await chat.python.run(input.code, input.inputs, input.outputs, AbortSignal.timeout(60_000)));
+        return json(res, 200, await chat.python.run(input.code, input.inputs, input.outputs, executionSignal(res, 7 * 60_000)));
+      }
+      if (req.url === schedulePath) {
+        if (req.headers.origin || !internalAuthorized(req.headers.authorization, process.env.FAIRY_INTEROP_TOKEN)) {
+          throw new HttpError(403, 'Fairy service authorization is required.');
+        }
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed.');
+        return json(res, 200, schedules.perform(await body(req)));
       }
       if (chat.personalization && req.url === '/internal/v1/personalization') {
         if (req.headers.origin || !internalAuthorized(req.headers.authorization, process.env.FAIRY_INTEROP_TOKEN)) {
@@ -505,6 +534,8 @@ export function startHttp(ctx: FairyRuntime, chat: ChatRoutes) {
         const result = await lookup(new Request('http://localhost' + req.url));
         return json(res, result.status, await result.json());
       }
+      const managed = /^\/api\/chat\/tasks\/((?:all|preview|chat|ambient)(?:\/[\w-]+)?)$/.exec(path);
+      if (managed) return json(res, 200, await schedules.http(method, managed[1], () => body(req)));
       if (path === '/api/chat/tasks') {
         if (method === 'GET') return json(res, 200, chat.scheduledTasks.list());
         if (method === 'POST') return json(res, 201, chat.scheduledTasks.create(await body(req)));

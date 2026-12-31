@@ -1,25 +1,25 @@
 # 邮件服务商接入规范
 
-Fairy Connector 负责接入邮箱、选择账号、校验权限并调用服务商 API。新增邮件服务商时，Chat 和 Ambient 继续使用同一套 `connector_*` 工具名、描述和字段语义。服务商的 OAuth、搜索语法、邮件和草稿 ID、MIME、线程处理都在 Connector 内适配。工具是否可用由本次运行和账号权限决定。给共用工具修改描述时，同步更新 Chat 和 Ambient 两处目录并核对内容一致。
+Fairy Connector 负责接入邮箱、选择账号、校验权限并调用服务商 API。新增邮件服务商时，Chat 和 Ambient 继续使用同一套 `connector_*` 工具名、描述和字段语义。服务商的 OAuth、搜索语法、邮件和草稿 ID、MIME、线程处理都在 Connector 内适配。工具是否可用由本次运行和账号权限决定。工具定义、参数和动作映射统一维护在 `chat/packages/runtime/connector.mjs`。两端各自管理凭据、授权和来源绑定。
 
 ## Agent 工具契约
 
 | 操作 | 共用工具 | 契约 |
 | --- | --- | --- |
-| 选择账号 | `connector_sources` | 返回账号的 `source_id` 和本次运行可用的操作。后续请求使用该账号的 ID。仅在运行已绑定来源或只有一个可用来源且运行支持推断时，可以省略账号。账号有歧义时询问用户。 |
-| 列近期邮件 | `connector_list_recent_mail` | 默认收件箱，最新在前，返回摘要、有用的 ID 和可用的分页游标。 |
-| 找邮件 | `connector_search_mail` | 默认搜索邮箱。统一支持关键词、发件人、主题、文件夹、时间、未读和有附件等条件。服务端翻译成服务商查询。 |
+| 选择账号 | `connector_sources` | 返回账号的 `id` 和本次运行可用的操作。Chat 后续请求必须把该 ID 作为 `source_id` 传回。Ambient 已绑定来源或能从权限推断唯一邮箱时可以省略；账号有歧义时询问用户。 |
+| 列近期邮件或搜索 | `connector_search_mail` | 无筛选条件（仅指定账号、`limit` 或 `cursor`）时，按时间倒序列出收件箱邮件。传入关键词、发件人、主题、时间、未读或附件条件（包括 `false`）时默认搜索全邮箱。显式指定 `folder` 可限定范围，例如用 `folder=inbox` 和 `unread=true` 查收件箱未读邮件，用 `folder=drafts` 找可编辑的草稿。 |
 | 读正文 | `connector_read_mail` | 每次最多读四条邮件。接到 `nextBodyOffset` 后，用同一个 `message_id` 和新偏移继续读取。 |
 | 读线程 | `connector_read_mail_thread` | 使用结果里的 `threadId`。先取最近一页，页内按时间正序，向旧消息翻页。 |
 | 读附件 | `connector_read_mail_attachment` | 使用所属邮件 ID 和该邮件返回的附件 ID。按文件类型返回可读内容或明确说明当前读取限制。 |
 | 建草稿 | `connector_create_email_draft` | 接受 `new`、`reply`、`reply_all`、`forward`，保存到邮箱草稿箱并返回稳定的 `draftId`。 |
-| 改草稿 | `connector_update_email_draft` | 使用 `draftId`，只修改明确提供的字段。 |
+| 读草稿 | `connector_read_email_draft` | 使用 `draft_id` 打开未发送的草稿，编辑前读取完整正文和版本。 |
+| 改草稿 | `connector_update_email_draft` | 使用 `draft_id` 和读取时的 `version`，只修改明确提供的字段。 |
 | 发信 | `connector_send_email` | 根据本次运行开放的模式直接发送。新信提供收件人、主题和正文。回复和回复全部使用原邮件 ID 和回复正文。转发使用原邮件 ID、指定收件人和可选附言。 |
-| 发草稿 | `connector_send_email_draft` | 使用原账号和 `draftId`，提交现有草稿发送。 |
+| 发草稿 | `connector_send_email_draft` | 使用原账号和 `draft_id`，提交现有草稿发送。 |
 
 服务端把来源 ID 解析到具体账号及服务商。消息 ID、线程 ID 和草稿 ID 按各自类型传递，视为不透明值。返回 `draftId` 时，即使底层草稿编辑会让邮件 ID 变化，也须确保该 ID 能继续编辑和发送草稿。服务商缺少某项能力时，按能力开放工具或给出明确的操作错误。
 
-列表和线程游标绑定账号、操作和原筛选条件。客户端使用 `next_cursor` 重复原请求。即使一页因本地筛选而为空，只要仍有游标就可以继续。时间条件使用带时区的 ISO 8601，区间起点包含、终点排除。服务商只支持粗粒度时间筛选时，先取得候选，再按原区间过滤。
+列表和线程游标绑定账号、操作和原筛选条件。翻页时保留原账号和全部筛选条件，把返回的 `next_cursor` 作为 `cursor` 传回。邮件列表还须保留原 `limit`（默认 10，范围 1–20）；线程不接受该参数。即使一页因本地筛选而为空，只要仍有游标就可以继续。时间条件使用带时区的 ISO 8601，区间起点包含、终点排除。服务商只支持粗粒度时间筛选时，先取得候选，再按原区间过滤。
 
 ## 服务商适配规则
 

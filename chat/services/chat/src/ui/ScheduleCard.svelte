@@ -1,6 +1,7 @@
 <script lang="ts">
   import TimeText from '@agent/ui/TimeText.svelte';
   import { language, t } from './i18n';
+  import { describeSchedule } from '@agent/ui/schedule.ts';
   import Icon from './Icon.svelte';
   import type { ScheduleCard } from './api';
   import { chatTitle, collectionNames } from './chat-places';
@@ -27,25 +28,12 @@
     }
   });
 
-  const locale = $derived($language === 'zh-CN' ? 'zh-CN' : 'en');
   const zh = $derived($language === 'zh-CN');
   const heading = $derived(task.action === 'created' ? (zh ? '已创建定时任务' : 'Scheduled task created')
     : task.action === 'edited' ? (zh ? '已更新定时任务' : 'Scheduled task updated')
     : (zh ? '已删除定时任务' : 'Scheduled task deleted'));
-  const target = $derived(describeTaskTarget(task.target, $t, undefined, place).text);
-  const cadence = $derived.by(() => {
-    const schedule = task.schedule;
-    if (schedule.frequency === 'once') {
-      return zh ? `${schedule.date ?? ''} ${schedule.time} 运行一次` : `Once on ${schedule.date ?? ''} at ${schedule.time}`;
-    }
-    if (schedule.frequency === 'weekly') {
-      const names = new Intl.DateTimeFormat(locale, { weekday: 'short', timeZone: 'UTC' });
-      // January 4, 2026 was a Sunday, which is weekday 0.
-      const days = (schedule.weekdays ?? []).map(day => names.format(new Date(Date.UTC(2026, 0, 4 + day)))).join(zh ? '、' : ', ');
-      return zh ? `每周${days} ${schedule.time}` : `Weekly on ${days} at ${schedule.time}`;
-    }
-    return zh ? `每天 ${schedule.time}` : `Daily at ${schedule.time}`;
-  });
+  const destination = $derived(describeTaskTarget(task.target, $t, undefined, place));
+  const owner = $derived('owner' in task && task.owner === 'ambient' ? 'Ambient' : 'Chat');
   const next = $derived.by(() => {
     if (task.action === 'deleted') return zh ? '任务已删除，不会再运行' : 'This task no longer runs';
     if (!task.enabled) return zh ? '已暂停' : 'Paused';
@@ -58,9 +46,9 @@
   <span class="ac-file-symbol"><Icon name="queued" /></span>
   <span class="ac-file-info">
     <strong>{heading}：{task.name}</strong>
-    <small>{target}</small>
-    <small>{cadence}</small>
-    <small>{#if next}{next}{:else}{zh ? '下次运行：' : 'Next run: '}<TimeText value={task.nextRunAt} timeZone={task.schedule.timeZone} locale={$language} /> ({task.schedule.timeZone}){/if}</small>
+    <small>{owner} · {destination.text}{#if destination.assistantName} · {destination.assistantName}{/if}</small>
+    <small>{describeSchedule($language, task.schedule)}</small>
+    <small>{#if next}{next}{:else}{zh ? '下次运行：' : 'Next run: '}<TimeText value={task.nextRunAt} timeZone={task.schedule.timeZone} locale={$language} />{/if}</small>
     <span class="ac-schedule-prompt">{task.prompt}</span>
   </span>
 </div>

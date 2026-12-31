@@ -107,7 +107,7 @@ test('cards, questions and errors stay in the context, and the user message of a
     ['user', 'The marketing one', { replyTo: 'm2' }],
     ['assistant', 'Could not open it.', { error: true }],
     ['assistant', '', { schedule: { action: 'created', name: 'Weekly review' } }],
-    ['user', 'Plan the review', { source: { module: 'ambient', taskName: 'Weekly review' } }],
+    ['user', 'Plan the review', { source: { module: 'ambient', taskName: 'Weekly review', internal: 'not visible' } }],
   ]);
   const [hit] = search({ a: messages }).search({ query: 'marketing' }).hits;
   assert.deepEqual(hit.context.map(item => [item.role, item.text, item.card, item.kind, item.error, item.reply_to, item.source]),
@@ -120,7 +120,7 @@ test('cards, questions and errors stay in the context, and the user message of a
   assert.equal(hit.context[3].reply_to, 'm2');
   assert.equal(hit.context[3].hit, true);
   assert.equal(hit.context[4].error, true);
-  assert.deepEqual(hit.context[6].source, { module: 'ambient', taskName: 'Weekly review' });
+  assert.deepEqual(JSON.parse(JSON.stringify(hit.context[6].source)), { module: 'ambient', taskName: 'Weekly review' });
 });
 
 test('regex, case, assistants, dates and limits narrow the search; the limit reports what it cut', () => {
@@ -145,4 +145,68 @@ test('regex, case, assistants, dates and limits narrow the search; the limit rep
   assert.throws(() => s.search({ query: 'x'.repeat(181) }), { status: 400 });
   assert.throws(() => s.search({ query: '(', regex: true }), { status: 400 });
   assert.throws(() => s.search({ query: 'budget', after: 'soon' }), { status: 400 });
+});
+
+test('search and excerpt cursors recover long original text without exposing hidden records or attachment bodies', () => {
+  const text = 'needle ' + '📖'.repeat(3400) + ' last';
+  const messages = conversation([
+    ['user', 'needle first'], ['assistant', 'needle draft', { pending: true }],
+    ['system', 'needle secret'], ['assistant', 'needle private', { hidden: true }],
+    ['assistant', text, { reasoning: 'secret', artifacts: [{ title: 'Plan', body: 'private' }] }],
+    ['user', 'needle last'],
+  ]);
+  const s = search({ a: messages });
+  const query = { query: 'needle', limit: 1 };
+  const first = s.search(query);
+  assert.equal(first.total, 3);
+  const second = s.search({ ...query, cursor: first.next_cursor });
+  assert.equal(second.hits[0].message_id, 'm4');
+  const last = s.search({ ...query, cursor: second.next_cursor });
+  assert.equal(last.hits[0].message_id, 'm5');
+  assert.equal(last.next_cursor, undefined);
+  assert.doesNotMatch(JSON.stringify(second), /draft|private|secret/);
+  const args = { ref: second.hits[0].ref, before: 0, after: 0 };
+  let cursor, original = '';
+  do {
+    const page = s.readExcerpt({ ...args, cursor });
+    assert.ok(page.hits[0].excerpt.length <= 2400 && page.hits[0].excerpt.isWellFormed());
+    original += page.hits[0].excerpt;
+    cursor = page.next_cursor;
+  } while (cursor !== undefined);
+  assert.equal(original, `assistant [m4] (anchor): ${text} {"kind":"artifact","count":1,"title":"Plan"}`);
+  const known = s.readExcerpt({ assistant_id: 'a', message_id: 'm4', before: 1 });
+  assert.ok(known.hits[0].excerpt.startsWith('user [m0]: needle first\n\nassistant [m4] (anchor): needle'));
+  assert.equal(s.readExcerpt({ assistant_id: 'a', before: 0 }).hits[0].message_id, 'm5');
+});
+
+test('references and explicit IDs recheck the current assistant and visible messages on each page', () => {
+  const conversations = { a: conversation([['user', 'hello'], ['assistant', 'hidden', { pending: true }]]),
+    b: conversation([['user', 'different user message']]) };
+  const s = search(conversations);
+  const { ref } = s.search({ query: 'hello' }).hits[0];
+  for (const args of [{ ref: 'unknown' }, { ref, assistant_id: 'b' }, { ref, message_id: 'm1' },
+    { assistant_id: 'a', message_id: 'm1' }, { assistant_id: 'gone' }]) {
+    assert.throws(() => s.readExcerpt(args), { status: 404 });
+  }
+  for (const args of [{}, { message_id: 'm0' }, { ref, before: 11 }, { ref, after: -1 }, { ref, cursor: 0.5 }, { ref, cursor: 999 }]) {
+    assert.throws(() => s.readExcerpt(args), { status: 400 });
+  }
+  assert.throws(() => s.search({ query: 'hello', cursor: -1 }), { status: 400 });
+  conversations.a[0].pending = true;
+  assert.throws(() => s.readExcerpt({ ref }), { status: 404 });
+  delete conversations.a;
+  assert.throws(() => s.readExcerpt({ ref }), { status: 404 });
+});
+
+test('search caps serialized context while allowing every hit to be paged', () => {
+  const s = search({ a: conversation(Array.from({ length: 30 }, () => ['assistant', 'match ' + 'x'.repeat(800)])) });
+  const ids = [];
+  let cursor;
+  do {
+    const page = s.search({ query: 'match', limit: 20, cursor });
+    assert.ok(JSON.stringify(page).length <= 120_000);
+    ids.push(...page.hits.map(item => item.message_id));
+    cursor = page.next_cursor;
+  } while (cursor !== undefined);
+  assert.deepEqual(ids, Array.from({ length: 30 }, (_, index) => 'm' + index));
 });

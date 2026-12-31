@@ -25,6 +25,62 @@ import {createArtifactStore} from "../chat/services/chat/dist/host/artifact-stor
 import {documentHistory} from "../web-frontend/tests/fixtures/document-history.mjs";
 import {modelCatalog, searchProviders} from "../web-frontend/tests/fixtures/settings-panels.mjs";
 
+test("the Ambient model sees the same operations as Chat, with explicit host-specific grants", async t => {
+  const {createAmbientDriver} = await import("../ambient/src/driver.mjs");
+  const {createConnectorTools} = await import("../chat/services/chat/dist/host/connector-tools.mjs");
+  const {scheduledTaskTools} = await import("../chat/services/chat/dist/host/scheduled-task-tools.mjs");
+  const {ambientMessageSearch, ambientMessageExcerpt, delegationTools} = await import("../chat/services/chat/dist/host/delegation-tools.mjs");
+  const {artifactTools} = await import("../chat/services/chat/dist/host/artifacts.mjs");
+  const {calculateTool} = await import("../chat/services/chat/dist/host/calculate.mjs");
+  const {convertTimeTool} = await import("../chat/services/chat/dist/host/convert-time.mjs");
+  const home = mkdtempSync(join(tmpdir(), "tool-contract-"));
+  const previous = process.env;
+  process.env = {PATH: previous.PATH, AMBIENT_MODEL_PROVIDER: "synthetic", AMBIENT_MODEL: "local"};
+  const runtime = createRuntime({home, env: {}});
+  const driver = createAmbientDriver(runtime);
+  t.after(async () => { process.env = previous; await driver.close(); await runtime.dispose(); rmSync(home, {recursive: true}); });
+  const requests = [];
+  runtime.llm.registerAdapter(["synthetic"], {async *stream(request) {
+    if (request.purpose === "agent-loop") requests.push(request);
+    yield {type: "text-delta", index: 0, text: request.purpose === "agent-loop" ? "Done" : '{"authorized":true}'};
+    yield {type: "finish", reason: {kind: "stop"}};
+  }});
+  const sources = [
+    {id: "mail", provider: "outlook", kind: "mail", readEnabled: true, draftEnabled: true, allowAutoReply: true},
+    {id: "calendar", provider: "outlook", kind: "calendar", readEnabled: true, calendarWrite: true},
+    {id: "chat", provider: "google-chat", kind: "chat", readEnabled: true},
+  ];
+  await driver.run({assistant: {id: "owner", name: "Owner", preset: "code_manager"}, instruction: "Create an appointment",
+    signal: new AbortController().signal, run: {kind: "message"}, availableSources: sources,
+    delegate() {}, codeTargets() {}, searchAmbientMessages() {}, readAmbientExcerpt() {}});
+  const actual = new Map(requests[0].tools.map(tool => [tool.name, tool.parameters]));
+  const connectors = createConnectorTools("https://connector.invalid", "x".repeat(32), () => undefined).tools;
+  const library = artifactTools({});
+  const shared = [calculateTool, convertTimeTool, library.create, library.read, library.edit,
+    ambientMessageSearch({}), ambientMessageExcerpt({}), ...scheduledTaskTools({}, () => "branch"),
+    ...delegationTools({}, () => ({}), () => true), ...connectors.map(item => item.definition)];
+  assert.equal(connectors.length, 19);
+  assert.equal(actual.has("connector_list_recent_mail"), false);
+  for (const {name, parameters} of shared) {
+    const expected = structuredClone(parameters);
+    const seen = structuredClone(actual.get(name));
+    assert.ok(seen, name);
+    if (name.startsWith("connector_") && name !== "connector_sources") {
+      assert.ok(expected.required.includes("source_id"));
+      expected.required = expected.required.filter(k => k !== "source_id" && !(name === "connector_read_mail_attachment" && k === "message_id"));
+      if (!expected.required.length) delete expected.required;
+    }
+    if (name === "artifact_edit") delete expected.properties.create_revision;
+    if (name === "delegate_task") {
+      assert.deepEqual(expected.properties.module.enum, ["ambient", "code"]);
+      assert.deepEqual(seen.properties.module.enum, ["chat", "code"]);
+      delete expected.properties.assistant_id; delete expected.properties.module;
+      delete seen.properties.thread_id; delete seen.properties.branch_id; delete seen.properties.module;
+    }
+    assert.deepEqual(seen, expected, name);
+  }
+});
+
 test("Portal settings fixtures can be applied by the model service", t => {
   const dir = mkdtempSync(join(tmpdir(), "fairy-model-access-"));
   t.after(() => rmSync(dir, {recursive: true, force: true}));

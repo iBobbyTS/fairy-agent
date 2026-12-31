@@ -1,9 +1,89 @@
 // Generated from delegations.ts by npm run build:plugin.
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 export const pluginPath = '/api/fairy-internal/delegation';
 const idPattern = /^[A-Za-z0-9_-]{1,160}$/;
+function answerText(event) {
+    const message = event.data?.message;
+    if (event.surfaceOp !== 'append' || event.sourceEventSeqs?.length || event.data?.interrupted ||
+        message?.role !== 'assistant' || message.source?.kind !== 'model' || !Array.isArray(message.content) ||
+        message.content.some(block => block.type === 'tool-call') ||
+        event.data?.stream?.some(({ chunk }) => chunk?.type === 'finish' && chunk.reason?.kind !== 'stop'))
+        return;
+    // Preserve the exact public text, not the provider stream, reasoning or replay state.
+    return message.content.map(block => block.type === 'text' && typeof block.text === 'string' ? block.text : '').join('');
+}
+// Use the same correlation rules for live events and replay after an interrupted receipt write.
+function observe(entry, tracking, event) {
+    const { type, data } = event;
+    if (type === 'turn/start') {
+        if (tracking.seen)
+            return { ...entry, state: 'failed', detail: 'DSH did not confirm the delegated turn.' };
+        tracking.turn = data?.turn;
+        tracking.mixed = false;
+    }
+    if (type === 'user/message' && (!event.surfaceOp || event.surfaceOp === 'append') && !event.sourceEventSeqs?.length) {
+        if (data?.id === entry.messageId) {
+            tracking.seen = true;
+            return { ...entry, state: 'running' };
+        }
+        // A human can steer or join this turn. Runtime context is not a new user prompt.
+        if (!data?.source || data.source.kind === 'user')
+            tracking.mixed = true;
+    }
+    if (!tracking.seen || (tracking.turn !== undefined && data?.turn !== undefined && data.turn !== tracking.turn))
+        return;
+    if (type === 'step/start')
+        tracking.answer = undefined;
+    if (type === 'assistant/message' && entry.replyMode === 'resume') {
+        tracking.turn ??= data?.turn;
+        tracking.answer = answerText(event);
+    }
+    if (type !== 'turn/end')
+        return;
+    if (data?.reason?.kind !== 'completed')
+        return { ...entry, state: 'failed', detail: 'Open the DSH session for the turn outcome.' };
+    if (entry.replyMode !== 'resume')
+        return { ...entry, state: 'completed' };
+    if (tracking.mixed || !tracking.answer?.trim()) {
+        return { ...entry, state: 'failed', detail: 'Open the DSH session: no unambiguous final answer was available.' };
+    }
+    return { ...entry, state: 'completed', finalAnswer: tracking.answer };
+}
+async function catalog(ctx, workspaces, archived) {
+    const titles = new Map();
+    try {
+        // DSH list reads cached projections for cold sessions, without starting an agent.
+        const rows = await ctx.get?.('sessionController')?.list?.({}, AbortSignal.timeout(5000));
+        for (const row of rows?.items ?? []) {
+            const title = row.projections?.values.title;
+            if (title)
+                titles.set(row.sessionId, title);
+        }
+    }
+    catch { /* Registry IDs remain available if the title service is unavailable. */ }
+    const hidden = new Set(archived);
+    return workspaces.map(({ id, title, sessionIds }) => ({
+        id, label: title,
+        sessions: sessionIds.filter(key => idPattern.test(key) && !hidden.has(key)).map(key => {
+            let label = titles.get(key);
+            if (!label) {
+                const session = ctx.sessions?.get(key);
+                try {
+                    if (session)
+                        label = ctx.get?.('sessionTitle')?.get?.(session)?.title;
+                }
+                catch { /* use the ID */ }
+            }
+            return { id: key, label: label || key };
+        }),
+    }));
+}
+function writePrivate(path, value) {
+    writeFileSync(path + '.new', JSON.stringify(value), { mode: 0o600, flush: true });
+    renameSync(path + '.new', path);
+}
 function matches(given, expected) {
     if (!given)
         return false;
@@ -43,32 +123,88 @@ export function installDelegations(ctx, path, key) {
     }
     const active = new Map();
     const pending = new Set();
+    let dirty = false;
+    const answers = path + '.answers';
+    const answerFile = (id) => join(answers, createHash('sha256').update(id).digest('hex') + '.json');
+    function persist(next) {
+        // Commit the answer before its receipt. Do not load or rewrite all historical
+        // answers for every status change in an unrelated session.
+        for (const entry of Object.values(next)) {
+            if (entry.finalAnswer === undefined)
+                continue;
+            mkdirSync(answers, { recursive: true, mode: 0o700 });
+            writePrivate(answerFile(entry.requestId), entry.finalAnswer);
+            next[entry.requestId] = { ...entry, finalAnswer: undefined };
+        }
+        writePrivate(path, next);
+        dirty = false;
+    }
     function save(entry) {
         const next = { ...entries, [entry.requestId]: entry };
-        writeFileSync(path + '.new', JSON.stringify(next), { mode: 0o600, flush: true });
-        renameSync(path + '.new', path);
+        // Admission must be durable before followup. A transient error after admission
+        // must not break the DSH turn: retain its result and retry on the next poll.
+        if (entry.state === 'accepted')
+            persist(next);
+        else {
+            try {
+                persist(next);
+            }
+            catch {
+                dirty = true;
+            }
+        }
         entries = next;
     }
-    for (const entry of Object.values(entries)) {
-        if (['accepted', 'running', 'waiting_input'].includes(entry.state)) {
-            save({ ...entry, state: 'failed', detail: 'DSH stopped during execution. Inspect the original session before retrying.' });
+    async function receipt(response, entry, status = 200) {
+        const { requestId, sessionId } = entry;
+        try {
+            if (entry.state !== 'completed' && entry.state !== 'failed' && active.get(sessionId)?.id !== requestId) {
+                // An old in-flight receipt may have missed its final write on shutdown.
+                // Recover from the exact committed input, never submit the instruction again.
+                const query = ctx.get?.('sessionQuery');
+                const tracking = { id: requestId };
+                let recovered = entry;
+                if (query) {
+                    const { events } = await query.readSession(sessionId).catch(error => {
+                        if (error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND')
+                            return { events: [] };
+                        throw error;
+                    });
+                    for (const event of events) {
+                        recovered = observe(recovered, tracking, event) ?? recovered;
+                        if (recovered.state === 'completed' || recovered.state === 'failed')
+                            break;
+                    }
+                }
+                if (recovered.state !== 'completed' && recovered.state !== 'failed') {
+                    if (ctx.agents?.get(sessionId)?.status === 'running')
+                        return reply(response, 503, { error: 'dispatch_pending' });
+                    recovered = { ...entry, state: 'failed', detail: 'DSH stopped during execution. Inspect the original session before retrying.' };
+                }
+                if (entries[requestId] === entry)
+                    save(recovered);
+            }
+            if (dirty)
+                persist(entries);
+            const { state, detail, replyMode } = entries[requestId];
+            const answer = state === 'completed' && replyMode === 'resume'
+                ? { replyMode, finalAnswer: JSON.parse(readFileSync(answerFile(requestId), 'utf8')) } : undefined;
+            return reply(response, status, { requestId, state, sessionId, detail, ...answer });
+        }
+        catch {
+            return reply(response, 503, { error: 'receipt_unavailable' });
         }
     }
     ctx.on('session/event', (session, event) => {
         const tracking = active.get(session.id);
         if (!tracking)
             return;
-        const entry = entries[tracking.id];
-        if (event.type === 'user/message' && event.data?.id === entry.messageId) {
-            tracking.seen = true;
-            save({ ...entry, state: 'running' });
-        }
-        if (event.type === 'turn/end' && tracking.seen) {
-            const completed = event.data?.reason?.kind === 'completed';
-            save({ ...entry, state: completed ? 'completed' : 'failed',
-                ...(!completed && { detail: 'Open the DSH session for the turn outcome.' }) });
+        const next = observe(entries[tracking.id], tracking, event);
+        if (!next)
+            return;
+        save(next);
+        if (next.state === 'completed' || next.state === 'failed')
             active.delete(session.id);
-        }
     });
     for (const name of ['approval/request', 'user-questions/request'])
         ctx.on(name, async (request, next) => {
@@ -76,14 +212,17 @@ export function installDelegations(ctx, path, key) {
             const tracking = id && active.get(id);
             if (!tracking || !tracking.seen)
                 return next();
-            const entry = entries[tracking.id];
-            save({ ...entry, state: 'waiting_input' });
+            tracking.waiting = (tracking.waiting ?? 0) + 1;
+            if (tracking.waiting === 1)
+                save({ ...entries[tracking.id], state: 'waiting_input' });
             try {
                 return await next();
             }
             finally {
-                if (entries[tracking.id].state === 'waiting_input')
+                tracking.waiting--;
+                if (tracking.waiting === 0 && entries[tracking.id].state === 'waiting_input') {
                     save({ ...entries[tracking.id], state: 'running' });
+                }
             }
         }, { prepend: true });
     const register = ctx.webServer.register.bind(ctx.webServer);
@@ -95,11 +234,10 @@ export function installDelegations(ctx, path, key) {
             if (request.method === 'GET') {
                 const requestId = query.get('requestId');
                 if (!requestId)
-                    return reply(response, 200, { workspaces: workspaces.list().map(({ id, title }) => ({ id, label: title })) });
+                    return reply(response, 200, { workspaces: await catalog(ctx, workspaces.list(), workspaces.archivedSessionIds) });
                 if (!idPattern.test(requestId) || !Object.hasOwn(entries, requestId))
                     return reply(response, 404, { error: 'not_found' });
-                const { state, sessionId, detail } = entries[requestId];
-                return reply(response, 200, { requestId, state, sessionId, detail });
+                return receipt(response, entries[requestId]);
             }
             if (request.method !== 'POST' || request.headers['content-type']?.split(';')[0] !== 'application/json') {
                 return reply(response, 405, { error: 'method_not_allowed' });
@@ -111,19 +249,21 @@ export function installDelegations(ctx, path, key) {
             catch {
                 return reply(response, 400, { error: 'bad_request' });
             }
-            const { requestId, source, target, instruction } = body ?? {};
+            const { requestId, source, target, instruction, replyMode = 'none' } = body ?? {};
             const workspaceId = target?.workspaceId;
             const originId = source?.module === 'chat' ? source.threadId : source?.module === 'ambient' ? source.assistantId : undefined;
             if (typeof requestId !== 'string' || !idPattern.test(requestId) || typeof originId !== 'string' || !idPattern.test(originId) ||
+                (replyMode !== 'none' && replyMode !== 'status' && !(replyMode === 'resume' && source.module === 'ambient')) ||
                 target?.module !== 'code' || Object.hasOwn(target, 'workspace') || typeof workspaceId !== 'string' || !idPattern.test(workspaceId) ||
                 (target.sessionId !== undefined && (typeof target.sessionId !== 'string' || !idPattern.test(target.sessionId))) ||
                 typeof instruction !== 'string' || !instruction.trim() || instruction.length > 12000)
                 return reply(response, 400, { error: 'bad_request' });
             const fingerprint = createHash('sha256').update(JSON.stringify([source.module, originId, source.branchId, source.runId,
-                workspaceId, target.sessionId, instruction])).digest('hex');
+                workspaceId, target.sessionId, instruction,
+                ...(replyMode === 'none' ? [] : [replyMode, target.deviceId])])).digest('hex');
             if (Object.hasOwn(entries, requestId)) {
-                const { fingerprint: previous, state, sessionId, detail } = entries[requestId];
-                return previous === fingerprint ? reply(response, 200, { requestId, state, sessionId, detail }) : reply(response, 409, { error: 'request_id_conflict' });
+                return entries[requestId].fingerprint === fingerprint ? receipt(response, entries[requestId])
+                    : reply(response, 409, { error: 'request_id_conflict' });
             }
             if (pending.has(requestId))
                 return reply(response, 503, { error: 'dispatch_pending' });
@@ -140,10 +280,10 @@ export function installDelegations(ctx, path, key) {
                 const agent = 'error' in result ? undefined : 'agent' in result ? result.agent : result;
                 if (!agent || agent.status === 'running' || active.has(sessionId))
                     return reply(response, 503, { error: 'session_unavailable' });
-                if (workspaces.archivedSessionIds.includes(sessionId))
+                if (!workspaces.get(workspaceId)?.sessionIds.includes(sessionId) || workspaces.archivedSessionIds.includes(sessionId))
                     return reply(response, 404, { error: 'target_not_found' });
                 const messageId = randomUUID();
-                const entry = { requestId, fingerprint, messageId, sessionId, state: 'accepted' };
+                const entry = { requestId, fingerprint, messageId, sessionId, replyMode, state: 'accepted' };
                 save(entry);
                 active.set(sessionId, { id: requestId, seen: false });
                 try {
@@ -161,7 +301,7 @@ export function installDelegations(ctx, path, key) {
                     active.delete(sessionId);
                 };
                 void agent.whenIdle?.().then(finishWithoutEvent, finishWithoutEvent).catch(() => { });
-                return reply(response, 202, { requestId, state: entries[requestId].state, sessionId });
+                return receipt(response, entries[requestId], 202);
             }
             catch {
                 return reply(response, 503, { error: 'session_unavailable' });

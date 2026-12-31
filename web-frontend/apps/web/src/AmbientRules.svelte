@@ -2,23 +2,42 @@
   import {onMount, tick} from 'svelte';
   import TimeText from '@agent/ui/TimeText.svelte';
   import Icon from './Icon.svelte';
-  import AmbientScheduleFields from './AmbientScheduleFields.svelte';
-  import AmbientScheduleTarget from './AmbientScheduleTarget.svelte';
+  import ScheduleFields from '@agent/ui/ScheduleFields.svelte';
+  import ScheduleTargetFields from '@agent/ui/ScheduleTarget.svelte';
+  import {formTarget, newSchedule, ownerLabel, scheduleInput, taskKey, taskTarget,
+    type ManagedTask, type TaskList} from '@agent/ui/schedule.ts';
   import SettingsActions from './settings/SettingsActions.svelte';
   import SettingsField from './settings/SettingsField.svelte';
   import SettingsSection from './settings/SettingsSection.svelte';
-  import {editableTarget, errorText, requestJson, routeId} from './ambient-api.ts';
+  import {errorText, requestJson, routeId} from './ambient-api.ts';
   import {language, type Language} from './i18n/index.ts';
   import {ambientErrorMessage, ambientSourceLabel, ambientStatus, ambientTranslator, describeSchedule} from './i18n/ambient.ts';
   import {ambientScheduleTranslator} from './i18n/ambient-schedule.ts';
   import {chatCollections, chatTitle, placeName} from './task-places.ts';
-  import type {ChatScope, ConnectorConversation, Rule, RuleInput, RuleRun, Schedule, ScheduleTarget, Source} from './ambient-api.ts';
+  import type {ChatScope, ConnectorConversation, EventRule, Rule, RuleInput, RuleRun, Schedule, ScheduleTarget, Source} from './ambient-api.ts';
 
   let {assistantId, editing = $bindable()}: {assistantId: string; editing: string | null} = $props();
   const t = $derived(ambientTranslator($language));
   const st = $derived(ambientScheduleTranslator($language));
   const path = $derived('/api/ambient/assistants/' + routeId(assistantId) + '/rules');
+  const schedules = '/api/ambient/schedules';
   let rules = $state<Rule[]>([]);
+  let unavailable = $state<TaskList['unavailable']>();
+  let taskName = $state('');
+  let editedTask = $state<ManagedTask>();
+
+  function ruleKey(rule: Rule) {
+    return rule.type === 'schedule' ? taskKey(rule) : rule.id;
+  }
+
+  function rulePath(rule: Rule) {
+    return rule.type === 'schedule' ? schedules + '/' + taskKey(rule) : path + '/' + routeId(rule.id);
+  }
+
+  function owner(task: ManagedTask) {
+    return ownerLabel(task, assistants.find(item => item.id === task.assistantId)?.name);
+  }
+
   let sources = $state<Source[]>([]);
   let assistants = $state<{id: string; name: string}[]>([]);
   let loading = $state(true);
@@ -41,6 +60,7 @@
   // Where a scheduled task runs.
   let target = $state<ScheduleTarget>({module: 'ambient'});
   let targetComplete = $state(true);
+  const incompleteSchedule = $derived(kind === 'schedule' && (!targetComplete || (schedule.unit === 'week' && !schedule.weekdays?.length)));
   const sourceChoices = $derived(sources.filter(source => source.readEnabled === true &&
     !rules.some(rule => rule.type === 'connector' && rule.sourceId === source.id && rule.id !== editing)));
   const missingSource = $derived(Boolean(connectorRule.sourceId && !sourceChoices.some(source => source.id === connectorRule.sourceId)));
@@ -48,8 +68,8 @@
   // apart once they are read; a name that cannot be read leaves the ID in place of the name.
   type Places = {collections: Record<string, string> | null; titles: Record<string, string | null>};
   let names = $state.raw<Places>({collections: null, titles: {}});
-  const chatTargets = $derived(rules.flatMap(rule => rule.type === 'schedule' && rule.target.module === 'chat'
-    ? [editableTarget(rule.target)] : []));
+  const chatTargets = $derived(rules.flatMap(rule => rule.type === 'schedule' && rule.target.kind !== 'ambient'
+    ? [formTarget(rule.target)] : []));
   let lookedUp = '';
   $effect(() => {
     const targets = chatTargets;
@@ -131,26 +151,19 @@
     selectedIds = checked ? [...selectedIds, id] : selectedIds.filter(selected => selected !== id);
   }
 
-  function newSchedule(): Schedule {
-    const now = new Date();
-    const date = new Date(now.valueOf() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-    return {
-      unit: 'day', interval: 1, startDate: date, time: '09:00',
-      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, weekdays: [],
-      monthMode: 'day', day: now.getDate(), month: now.getMonth() + 1, ordinal: 1, weekday: 1,
-    };
-  }
-
   function describeRule(locale: Language, rule: Rule) {
-    if (rule.type === 'schedule') return describeSchedule(locale, rule.schedule);
+    if (rule.type === 'schedule') return rule.name || rule.prompt.slice(0, 60);
     const source = sources.find(item => item.id === rule.sourceId);
     return source ? ambientSourceLabel(locale, source) : ambientTranslator(locale)('disconnectedSource');
   }
 
   async function refreshRules() {
-    const result = await requestJson<{rules: Rule[]}>(path);
-    for (const rule of result.rules) if (rule.type === 'schedule') editableTarget(rule.target);
-    rules = result.rules;
+    const result = await requestJson<TaskList & {events: EventRule[]}>(schedules + '/all');
+    unavailable = result.unavailable;
+    rules = [
+      ...result.tasks.map(task => ({...task, type: 'schedule' as const})),
+      ...result.events.filter(rule => rule.assistantId === assistantId),
+    ];
   }
 
   async function refreshSources() {
@@ -191,11 +204,13 @@
     resetConversations();
     if (scopeMode === 'selected') void loadConversations();
     schedule = rule?.type === 'schedule' ? {...newSchedule(), ...rule.schedule} : newSchedule();
-    target = rule?.type === 'schedule' ? editableTarget(rule.target) : {module: 'ambient'};
+    editedTask = rule?.type === 'schedule' ? rule : undefined;
+    taskName = editedTask?.name ?? '';
+    target = editedTask ? formTarget(editedTask.target) : {module: 'ambient'};
     targetComplete = true;
-    task = rule?.type === 'schedule' ? rule.task : '';
+    task = editedTask?.prompt ?? '';
     viewHistory = '';
-    editing = rule?.id ?? '';
+    editing = rule ? ruleKey(rule) : '';
   }
 
   export async function addTrigger() {
@@ -222,11 +237,7 @@
   function save(event: SubmitEvent) {
     event.preventDefault();
     const id = editing;
-    if (id === null) return;
-    if (kind === 'schedule' && schedule.unit === 'week' && !schedule.weekdays?.length) {
-      error = 'Choose at least one weekday.';
-      return;
-    }
+    if (id === null || incompleteSchedule) return;
     if (kind === 'connector' && (missingSource || !connectorRule.sourceId || (isChatSource && !scopeMode))) return;
     const chatScope: ChatScope | undefined = isChatSource && scopeMode
       ? scopeMode === 'selected' ? {
@@ -237,10 +248,16 @@
         })),
       } : {mode: scopeMode}
       : undefined;
-    const body: RuleInput = kind === 'schedule' ? {type: kind, schedule, task: task.trim(), enabled, target}
-      : {type: kind, ...connectorRule, enabled, chatScope};
     void change(async () => {
-      await requestJson(id ? path + '/' + routeId(id) : path, id ? 'PATCH' : 'POST', body);
+      if (kind === 'schedule') {
+        const body = {name: taskName.trim() || task.trim().slice(0, 60), prompt: task.trim(), enabled,
+          schedule: scheduleInput(schedule), target: taskTarget(target, editedTask?.assistantId ?? assistantId)};
+        if (editedTask) await requestJson(schedules + '/' + taskKey(editedTask), 'PATCH', body);
+        else await requestJson(schedules + '/ambient', 'POST', {...body, assistantId});
+      } else {
+        await requestJson(id ? path + '/' + routeId(id) : path, id ? 'PATCH' : 'POST',
+          {type: kind, ...connectorRule, enabled, chatScope});
+      }
       editing = null;
     });
   }
@@ -267,10 +284,15 @@
   }
 
   function remove(rule: Rule) {
-    if (confirm(t('confirmTriggerRemoval'))) void change(() => requestJson(path + '/' + routeId(rule.id), 'DELETE'));
+    if (!confirm(t('confirmTriggerRemoval'))) return;
+    void change(async () => {
+      await requestJson(rulePath(rule), 'DELETE');
+      if (viewHistory === ruleKey(rule)) viewHistory = '';
+    });
   }
 
-  async function history(ruleId: string) {
+  async function history(rule: Rule) {
+    const ruleId = ruleKey(rule);
     if (viewHistory === ruleId) {
       viewHistory = '';
       return;
@@ -283,8 +305,15 @@
 
   async function refreshHistory(ruleId: string) {
     try {
-      const response = await requestJson<{runs: RuleRun[]}>(path + '/' + routeId(ruleId) + '/runs');
-      if (viewHistory === ruleId) runs = response.runs;
+      const rule = rules.find(item => ruleKey(item) === ruleId);
+      if (!rule) return;
+      if (rule.type === 'schedule') {
+        const task = await requestJson<ManagedTask>(rulePath(rule));
+        if (viewHistory === ruleId) runs = task.runs.map(run => ({...run, scheduledAt: run.dueAt, result: run.detail}));
+      } else {
+        const response = await requestJson<{runs: RuleRun[]}>(rulePath(rule) + '/runs');
+        if (viewHistory === ruleId) runs = response.runs;
+      }
     } catch (failure) {
       if (viewHistory === ruleId) error = errorText(failure);
     } finally {
@@ -303,6 +332,7 @@
 </script>
 
 <SettingsSection title={editing === null ? undefined : editing ? t('editTrigger') : t('newTrigger')}>
+  {#if unavailable}<p role="status" class="setting-hint">{st(unavailable === 'chat' ? 'chatUnavailable' : 'ambientUnavailable')}</p>{/if}
   {#if error && editing === null}<p role="alert" class="setting-feedback">{ambientErrorMessage($language, error)}</p>{/if}
   {#if editing !== null}
     <form class="setting-form" onsubmit={save} aria-label={editing ? t('editTrigger') : t('newTrigger')}>
@@ -312,9 +342,12 @@
         </select>
       </SettingsField>
       {#if kind === 'schedule'}
-        <AmbientScheduleFields bind:schedule />
-        <AmbientScheduleTarget bind:target assistantId={assistantId}
-          assistants={assistants} oncomplete={value => { targetComplete = value; }} />
+        {#if editedTask}<p class="setting-hint">{st('owner')} · {owner(editedTask)}</p>{/if}
+        <SettingsField label={st('taskName')}><input type="text" maxlength="120" bind:value={taskName} /></SettingsField>
+        <ScheduleFields bind:schedule locale={$language}
+          preview={schedule => requestJson(schedules + '/preview', 'POST', {schedule})} />
+        <ScheduleTargetFields bind:target assistantId={editedTask && editedTask.assistantId !== assistantId ? undefined : assistantId}
+          locale={$language} chatBase="/api/chat" read={requestJson} {assistants} oncomplete={value => { targetComplete = value; }} />
         <SettingsField label={t('task')}><textarea rows="4" bind:value={task} required maxlength="8000"></textarea></SettingsField>
       {:else}
         <SettingsField label={t('source')}>
@@ -421,7 +454,7 @@
       <SettingsField label={t('enabled')} inline><input type="checkbox" bind:checked={enabled} /></SettingsField>
       {#if error}<p role="alert" class="setting-feedback">{ambientErrorMessage($language, error)}</p>{/if}
       <SettingsActions placement="sticky">
-        <button type="submit" class="setting-button" disabled={pending || (kind === 'schedule' && !targetComplete) || (kind === 'connector' && (!connectorRule.sourceId || missingSource || (isChatSource && (!scopeMode || (scopeMode === 'selected' && !selectedIds.length)))))}>{t('save')}</button>
+        <button type="submit" class="setting-button" disabled={pending || incompleteSchedule || (kind === 'connector' && (!connectorRule.sourceId || missingSource || (isChatSource && (!scopeMode || (scopeMode === 'selected' && !selectedIds.length)))))}>{t('save')}</button>
         <button type="button" class="setting-button secondary" disabled={pending} onclick={() => { editing = null; error = ''; }}>{t('cancel')}</button>
       </SettingsActions>
     </form>
@@ -432,11 +465,12 @@
   {/if}
 
   {#if editing === null}
-    {#each rules as rule (rule.id)}
+    {#each rules as rule (ruleKey(rule))}
       <SettingsSection title={describeRule($language, rule)} surface>
         {#if rule.type === 'schedule'}
-          <p class="rule-description">{rule.task}</p>
-          <p class="setting-hint">{targetLabel(editableTarget(rule.target))}</p>
+          <p class="setting-hint">{owner(rule)} · {describeSchedule($language, rule.schedule)}</p>
+          <p class="rule-description">{rule.prompt}</p>
+          <p class="setting-hint">{targetLabel(formTarget(rule.target))}</p>
           {#if rule.enabled && rule.nextRunAt}
             <p class="setting-hint">{t('nextRun')} · <TimeText value={rule.nextRunAt} timeZone={rule.schedule.timeZone} locale={$language} /></p>
           {/if}
@@ -445,18 +479,18 @@
         <SettingsActions>
           <button type="button" class="setting-button secondary" disabled={pending} onclick={() => edit(rule)}>{t('edit')}</button>
           <button type="button" class="setting-button secondary" disabled={pending} onclick={() => void change(() =>
-            requestJson(path + '/' + routeId(rule.id), 'PATCH', {enabled: !rule.enabled}))}>{rule.enabled ? t('pause') : t('resume')}</button>
-          {#if rule.type === 'schedule'}
+            requestJson(rulePath(rule), 'PATCH', {enabled: !rule.enabled}))}>{rule.enabled ? t('pause') : t('resume')}</button>
+          {#if rule.type === 'schedule' && rule.owner === 'ambient' && rule.assistantId}
             <button type="button" class="setting-button secondary" disabled={pending} onclick={() => void change(async () => {
-              await requestJson(path + '/' + routeId(rule.id) + '/run', 'POST', {});
+              await requestJson('/api/ambient/assistants/' + routeId(rule.assistantId!) + '/rules/' + routeId(rule.id) + '/run', 'POST', {});
               viewHistory = '';
-              await history(rule.id);
+              await history(rule);
             })}>{t('runNow')}</button>
           {/if}
-          <button type="button" class="setting-button secondary" aria-expanded={viewHistory === rule.id} onclick={() => void history(rule.id)}>{t('runHistory')}</button>
+          <button type="button" class="setting-button secondary" aria-expanded={viewHistory === ruleKey(rule)} onclick={() => void history(rule)}>{t('runHistory')}</button>
           <button type="button" class="setting-button danger" disabled={pending} onclick={() => remove(rule)}>{t('delete')}</button>
         </SettingsActions>
-        {#if viewHistory === rule.id}
+        {#if viewHistory === ruleKey(rule)}
           {#if runLoading}<p role="status">{t('loadingHistory')}</p>
           {:else if !runs.length}<p class="setting-hint">{t('noRuns')}</p>
           {:else}
@@ -464,7 +498,9 @@
               {#each runs as run (run.id)}
                 <li>
                   <span>{ambientStatus($language, run.status)}</span>
-                  <TimeText value={run.startedAt ?? run.scheduledAt ?? run.createdAt} locale={$language} />
+                  <TimeText value={run.startedAt ?? run.scheduledAt ?? run.createdAt} locale={$language}
+                    timeZone={rule.type === 'schedule' ? rule.schedule.timeZone : undefined} />
+                  {#if run.threadId}<a href={'#chat/' + routeId(run.threadId)}>{st('openResult')}</a>{/if}
                   {#if run.error || run.result}<p>{run.error ? ambientErrorMessage($language, run.error) : ambientErrorMessage($language, run.result ?? '')}</p>{/if}
                 </li>
               {/each}

@@ -1,3 +1,4 @@
+import type { EditReceipt } from '../../../../packages/runtime/artifact-tools.mjs';
 import { fileIdPattern } from './files.mjs';
 import { HttpError } from './http.mjs';
 import { markdownOf, mergeDocument, titleOf, type ArtifactDocument, type DocumentSave, type createArtifactStore } from './artifact-store.mjs';
@@ -6,10 +7,7 @@ import { markdownOf, mergeDocument, titleOf, type ArtifactDocument, type Documen
 export interface ArtifactReplacement { oldString: string; newString: string; replaceAll: boolean }
 export interface ArtifactChange { old_string?: unknown; new_string?: unknown; replace_all?: unknown; text?: unknown; title?: unknown }
 export type ArtifactWorking = { baseRevisionId: string; title: string; markdown: string };
-export interface ArtifactEdit {
-  id: string; kind: 'document'; title: string; revisionId: string; uncommitted: boolean; replaced: number;
-  versionId?: string; changed?: boolean;
-}
+export type ArtifactEdit = EditReceipt;
 export interface UnsavedEdit { id: string; title: string; revisionId: string; reason: string }
 
 // Session events for the versions saved when a turn ends: the cards of saved documents, and the changes not saved.

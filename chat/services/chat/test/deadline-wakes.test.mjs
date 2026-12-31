@@ -45,7 +45,7 @@ test('an immediate completion notice does not jump ahead of an already queued se
   const trace = [];
   const adapter = createDelegations(time.home, {
     async notice() { trace.push('notice'); },
-  }, { FAIRY_INTEROP_TOKEN: 'test', FAIRY_AMBIENT_URL: 'https://ambient.invalid' }, async (_, { body }) => {
+  }, { FAIRY_HANDOFF_REPLIES: '{"chat:ambient":"status"}', FAIRY_INTEROP_TOKEN: 'test', FAIRY_AMBIENT_URL: 'https://ambient.invalid' }, async (_, { body }) => {
     const { requestId, instruction } = JSON.parse(body);
     trace.push(instruction);
     return Response.json({ requestId, state: 'completed' });
@@ -209,12 +209,12 @@ test('scheduled tasks rearm on edits, avoid timer overflow and interrupt the act
   });
   const stop = tasks.start();
   time.idle();
-  const schedule = { frequency: 'once', timeZone: 'UTC', time: '00:01', date: '2026-03-01' };
+  const schedule = { unit: 'once', timeZone: 'UTC', time: '00:01', startDate: '2026-03-01' };
   const target = { kind: 'new_chat', title: 'Reminder', organization: 'none' };
   const late = tasks.create({ name: 'later', prompt: 'later', schedule, target });
   await time.fire(2_147_483_647);
   assert.deepEqual(runs, []);
-  const early = tasks.create({ name: 'early', prompt: 'early', target, schedule: { ...schedule, date: '2026-01-26' } });
+  const early = tasks.create({ name: 'early', prompt: 'early', target, schedule: { ...schedule, startDate: '2026-01-26' } });
   tasks.remove(late.id);
   await time.fire(early.nextRunAt - Date.now());
   assert.deepEqual(runs, [early.id]);

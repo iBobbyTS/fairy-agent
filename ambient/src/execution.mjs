@@ -1,7 +1,8 @@
+import { containerParameters, executionFiles, nativeBatch, nativeReceipt, outputGuidance, pythonParameters, validateOutputs } from '../../chat/packages/runtime/execution-files.mjs';
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import {
-  createBrokerClient, hash, isOutputDigest, isSafeFilename, isTransferBytes, readScope, runInWorkspace,
+  createBrokerClient, hash, isSafeFilename, isTransferBytes, readScope, runInWorkspace,
 } from '../executor/client.mjs';
 
 // Native execution for an Ambient Assistant. The protocol is the one Chat uses; what differs is the workspace and
@@ -9,26 +10,10 @@ import {
 // for the file store Ambient does not have: an input is a library file, a delivered file becomes one.
 export const NATIVE_TOOL = 'run_container';
 const fileIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-const transferFileLimit = 10 * 1024 ** 3;
 
 function expected(message) {
   return Object.assign(new Error(message), { expected: true });
 }
-
-const executionFiles = {
-  inputs: { type: 'array', description: 'Library revisions to read under unique ASCII basenames.', items: {
-    type: 'object', additionalProperties: false, properties: {
-      revision_id: { type: 'string', required: true }, alias: { type: 'string', required: true },
-    },
-  } },
-  outputs: { type: 'array', description: 'Only these files are published. Omit base_revision_id for a new file.', items: {
-    type: 'object', additionalProperties: false, properties: {
-      name: { type: 'string', required: true, description: 'ASCII output basename.' },
-      title: { type: 'string', description: 'Display filename with extension. Defaults to the previous filename or name.' },
-      base_revision_id: { type: 'string', description: 'Current file revision to update. A stale base is refused.' },
-    },
-  } },
-};
 
 const revision = value => typeof value === 'string' && fileIdPattern.test(value);
 const declared = (item, fields) => item && typeof item === 'object' && !Array.isArray(item) &&
@@ -43,16 +28,21 @@ function transfers({ inputs = [], outputs = [] }) {
         (item.base_revision_id !== undefined && !revision(item.base_revision_id)))) {
     throw expected('Choose up to six library files as inputs and six outputs with unique ASCII basenames and distinct revision targets.');
   }
-  const bases = outputs.flatMap(item => item.base_revision_id === undefined ? [] : [item.base_revision_id]);
-  if (new Set(inputs.map(item => item.alias)).size !== inputs.length ||
-      new Set(outputs.map(item => item.name)).size !== outputs.length || new Set(bases).size !== bases.length) {
-    throw expected('Use unique input aliases, output names and revision targets.');
-  }
-  return { inputs: inputs.map(({ revision_id, alias }) => ({ id: revision_id, alias })), outputs };
+  if (new Set(inputs.map(item => item.alias)).size !== inputs.length) throw expected('Use unique input aliases.');
+  return { inputs: inputs.map(({ revision_id, alias }) => ({ id: revision_id, alias })), outputs: validateOutputs(outputs, expected) };
+}
+
+async function deliveryError(response, fallback) {
+  if (response.status === 409) return expected('The file changed. Read its current revision before retrying with a new base_revision_id.');
+  const reason = await response.json().catch(() => null);
+  return expected(typeof reason?.error === 'string' ? reason.error : fallback);
 }
 
 export async function deliveredFile(response) {
-  const file = await response.json();
+  return validateFile(await response.json());
+}
+
+function validateFile(file) {
   if (!revision(file?.revisionId) || !revision(file.resourceId) || !Number.isSafeInteger(file.version) || file.version < 1) {
     throw new Error('The shared library returned an invalid file.');
   }
@@ -107,11 +97,8 @@ export function createAmbientExecution({ env = process.env, chat }) {
     // its files. Each call is a fresh run with no network, as it is in Chat.
     python: {
       name: 'run_python',
-      description: 'Run Python 3 in a WASI sandbox for calculations and in-memory data analysis. Each call is fresh, with only the Python standard library, a temporary /work directory, and no network. Inputs and outputs are limited to 2 MiB each. Print short results to stdout. To read files of the shared Fairy library, pass their IDs with the ASCII names they enter /work under. To deliver files, write them under /work and list their basenames in outputs; each delivered file joins the shared library with a card in this conversation. Use run_container for python-docx, python-pptx, openpyxl, Pillow, ffmpeg or other installed packages.',
-      parameters: {
-        code: { type: 'string', required: true, description: 'Python source to execute, up to 32 KiB.' },
-        ...executionFiles,
-      },
+      description: 'Run Python 3 in a WASI sandbox for calculations and in-memory data analysis. Each call is fresh, with only the Python standard library, a temporary /work directory, and no network. Inputs and outputs are limited to 2 MiB each. Print short results to stdout. To read files of the shared Fairy library, pass their IDs with the ASCII names they enter /work under. To deliver files, write them under /work and list their basenames in outputs; each delivered file joins the shared library with a card in this conversation. Use run_container for python-docx, python-pptx, openpyxl, Pillow, ffmpeg or other installed packages. ' + outputGuidance,
+      parameters: pythonParameters,
       // Runs the step for one run of an Assistant. It answers the text and the IDs of the files it delivered.
       async run(args, signal) {
         if (Object.keys(args).some(key => !['code', 'inputs', 'outputs'].includes(key))) {
@@ -124,14 +111,14 @@ export function createAmbientExecution({ env = process.env, chat }) {
           headers: { ...headers(), 'content-type': 'application/json' },
           body: JSON.stringify({ code, inputs: inputs.map(({ id, alias }) => ({ id, name: alias })), outputs }),
           redirect: 'error',
-          signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(7 * 60_000)]),
         });
-        if (!response.ok) {
-          const reason = await response.json().catch(() => null);
-          throw expected(typeof reason?.error === 'string' ? reason.error : 'Python could not run.');
-        }
+        if (!response.ok) throw await deliveryError(response, 'Python could not run.');
         const result = await response.json();
-        if (!Array.isArray(result?.fileIds) || !Array.isArray(result.artifacts)) throw expected('Invalid Python result.');
+        if (!Array.isArray(result?.fileIds) || !Array.isArray(result.artifacts) || result.fileIds.length !== outputs.length ||
+            result.artifacts.length !== outputs.length || result.fileIds.some((id, i) => !revision(id) || result.artifacts[i]?.revision_id !== id)) {
+          throw expected('Invalid Python result.');
+        }
         return result;
       },
     },
@@ -143,14 +130,10 @@ export function createAmbientExecution({ env = process.env, chat }) {
         'The workspace has python-docx for DOCX, python-pptx for PPTX, openpyxl for XLSX, Pillow for images, and ffmpeg/ffprobe for audio and video, and can read or write plain text and source code files of every kind. Preserve the formatting of existing documents, and keep versions: read a current revision and pass it as base_revision_id when delivering an update rather than overwriting it.',
         'Read /opt/chat-executor/file-guide.md for working examples of reading and writing Office, text, PDF, image, audio and video files. run_python is a WASI sandbox with only the Python standard library; use run_container for python-docx, python-pptx, openpyxl, Pillow and ffmpeg work.',
         'Use exact file IDs from the shared Fairy library, mapped to the ASCII aliases under /input. Write deliverables under /out and list each filename in outputs; each delivered file joins the shared library with a card in this conversation.',
+        outputGuidance,
         'In public IPv4 mode, install missing dependencies with python3 -m pip install into the workspace virtual environment. Do not send private inputs or conversation data externally unless the user authorized the transfer.',
       ].join(' '),
-      parameters: {
-        command: { type: 'string', required: true, description: 'Nonempty shell command up to 64 KiB.' },
-        ...executionFiles,
-        timeout_seconds: { type: 'integer', description: 'Command time limit, 1–600 seconds. Defaults to 120.' },
-        recreate: { type: 'boolean', description: 'Set true only after a destroyed-workspace notice.' },
-      },
+      parameters: containerParameters,
       // The caller names the run: the Assistant whose workspace this is, how it reads a library file, and a check
       // that the run is still the one in progress.
       async execute(args, exec, turn) {
@@ -203,43 +186,35 @@ export function createAmbientExecution({ env = process.env, chat }) {
           },
         });
         const { result, outputs: deliveries } = outcome;
-        let saved;
         try {
           const output = [result.stdout, result.stderr && 'stderr:\n' + result.stderr].filter(Boolean).join('\n');
           if (result.status !== 'exited' || result.exitCode !== 0) {
             throw new Error(`Native execution ${result.status}${result.exitCode === null ? '' : ' with exit code ' + result.exitCode}.${output ? '\n' + output : ''}`);
           }
-          if (result.outputs.length > outputs.length) throw new Error('Invalid native execution result.');
-          saved = [];
-          for (const delivery of deliveries) {
-            const declaration = outputs.find(item => item.name === delivery.name);
-            if (!declaration || !isOutputDigest(delivery.sha256) || !isTransferBytes(delivery.bytes)) {
-              throw new Error('The execution service returned an unexpected output.');
+          const batch = nativeBatch(outputs, deliveries);
+          if (!batch.length) return nativeReceipt(output, [], []);
+          const manifest = batch.map(({ declaration, bytes, sha256 }) => ({ declaration, bytes, sha256 }));
+          async function* content() {
+            for (const delivery of deliveries) {
+              if (!turn.live()) throw expected('The run that asked for this command has ended.');
+              yield* await delivery.open();
             }
-            const response = await fetch(chat('/internal/v1/execution/deliver'), {
-              method: 'POST',
-              headers: {
-                ...headers(),
-                'content-type': 'application/octet-stream',
-                'x-fairy-file-name': delivery.name,
-                'x-fairy-output': encodeURIComponent(JSON.stringify(declaration)),
-                'x-fairy-file-producer': NATIVE_TOOL,
-              },
-              body: Readable.toWeb(Readable.from(await delivery.open())),
-              duplex: 'half',
-              redirect: 'error',
-              signal: AbortSignal.any([exec.signal, AbortSignal.timeout(10 * 60_000)]),
-            });
-            if (response.status === 409) throw expected('The file changed. Read its current revision before retrying with a new base_revision_id.');
-            if (!response.ok) throw new Error('A delivered file could not be stored in the shared library.');
-            saved.push(await deliveredFile(response));
           }
-          const text = [output, ...saved.map(file => `Delivered ${file.name} (ID ${file.revisionId}).`)].filter(Boolean).join('\n') ||
-            'Command completed without output.';
-          const artifacts = saved.map(file => ({
-            resource_id: file.resourceId, revision_id: file.revisionId, title: file.name, version: file.version, bytes: file.bytes,
-          }));
-          return { text, fileIds: saved.map(file => file.revisionId), artifacts };
+          const response = await fetch(chat('/internal/v1/execution/batch'), {
+            method: 'POST', headers: { ...headers(), 'content-type': 'application/octet-stream',
+              'x-fairy-outputs': Buffer.from(JSON.stringify(manifest)).toString('base64url'),
+              'x-fairy-file-producer': NATIVE_TOOL },
+            body: content(), duplex: 'half', redirect: 'error',
+            signal: AbortSignal.any([exec.signal, AbortSignal.timeout(10 * 60_000)]),
+          });
+          if (!response.ok) throw await deliveryError(response, 'The batch could not be stored in the shared library.');
+          const { saved, checks } = await response.json();
+          if (!Array.isArray(saved) || saved.length !== deliveries.length || !Array.isArray(checks) ||
+              checks.length !== saved.length || checks.some(check => typeof check !== 'string')) {
+            throw expected('Invalid native execution receipt.');
+          }
+          saved.forEach(validateFile);
+          return nativeReceipt(output, checks, saved);
         } finally {
           await outcome.done();
         }

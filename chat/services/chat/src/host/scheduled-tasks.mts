@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { normalizeSchedule, occurrences, type TaskSchedule } from '../../../../packages/runtime/schedule.mjs';
 import { deadline } from './deadline.mjs';
 
-const DAY = 86_400_000;
-const HOUR = 3_600_000;
+export type { TaskSchedule };
 
 // Where an occurrence runs.
 export type TaskTarget =
@@ -12,24 +12,17 @@ export type TaskTarget =
   | { kind: 'new_chat'; title: string; organization: 'group' | 'project'; collectionId: string }
   // An existing chat. An occurrence lands on its default branch and queues while that branch is busy.
   | { kind: 'thread'; threadId: string }
-  // An Ambient assistant, which starts the task when idle or takes it into its running conversation.
+  // An Ambient assistant that receives the scheduled task in a separate run.
   | { kind: 'ambient'; assistantId: string };
-
-export type TaskSchedule = {
-  frequency: 'once' | 'daily' | 'weekly';
-  timeZone: string;
-  time: string;
-  date?: string;
-  weekdays?: number[];
-};
 
 export type TaskRun = {
   id: string;
   dueAt: number;
   startedAt: number;
   finishedAt?: number;
-  status: 'running' | 'completed' | 'failed' | 'interrupted';
+  status: 'running' | 'delivered' | 'completed' | 'failed' | 'interrupted';
   threadId?: string;
+  assistantId?: string;
   detail?: string;
 };
 
@@ -49,59 +42,8 @@ export class ScheduledTaskError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
-function formatter(timeZone: string) {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone, calendar: 'iso8601', numberingSystem: 'latn', hourCycle: 'h23',
-    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
-  });
-}
-
-function localAsUtc(time: number, zone: Intl.DateTimeFormat) {
-  const part = (type: Intl.DateTimeFormatPartTypes) => Number(parts.find(piece => piece.type === type)?.value);
-  const parts = zone.formatToParts(time);
-  return Date.UTC(part('year'), part('month') - 1, part('day'), part('hour'), part('minute'));
-}
-
-function wallTime(wall: number, zone: Intl.DateTimeFormat) {
-  const candidates = new Set<number>();
-  for (const sample of [wall - 36 * HOUR, wall, wall + 36 * HOUR]) {
-    candidates.add(wall - (localAsUtc(sample, zone) - sample));
-  }
-  let exact = Infinity;
-  let adjusted: { instant: number; local: number } | undefined;
-  for (const instant of candidates) {
-    const local = localAsUtc(instant, zone);
-    if (local === wall) exact = Math.min(exact, instant);
-    if (local > wall && (!adjusted || local < adjusted.local)) adjusted = { instant, local };
-  }
-  // Repeated local times run once, at the earlier instant. A skipped time shifts by the DST gap.
-  return exact === Infinity ? adjusted?.instant ?? wall : exact;
-}
-
-function dateStart(date: string) {
-  const parsed = Date.parse(date + 'T00:00:00Z');
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(parsed) ||
-      new Date(parsed).toISOString().slice(0, 10) !== date || date < '2000-01-01') {
-    throw new ScheduledTaskError(400, 'Choose a valid date.');
-  }
-  return parsed;
-}
-
 export function nextScheduledTime(schedule: TaskSchedule, after: number): number | null {
-  const zone = formatter(schedule.timeZone);
-  const [hours, minutes] = schedule.time.split(':').map(Number);
-  const time = hours * HOUR + minutes * 60_000;
-  if (schedule.frequency === 'once') {
-    const instant = wallTime(dateStart(schedule.date!) + time, zone);
-    return instant > after ? instant : null;
-  }
-  const firstDay = Math.floor(localAsUtc(after, zone) / DAY) * DAY;
-  for (let day = firstDay; day <= firstDay + 7 * DAY; day += DAY) {
-    if (schedule.frequency === 'weekly' && !schedule.weekdays?.includes(new Date(day).getUTCDay())) continue;
-    const instant = wallTime(day + time, zone);
-    if (instant > after) return instant;
-  }
-  return null;
+  return occurrences(taskSchedule(schedule), after)[0] ?? null;
 }
 
 function text(input: unknown, label: string, max: number) {
@@ -112,38 +54,11 @@ function text(input: unknown, label: string, max: number) {
 }
 
 export function taskSchedule(input: unknown): TaskSchedule {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    throw new ScheduledTaskError(400, 'Choose when the task should run.');
+  try { return normalizeSchedule(input); }
+  catch (error) {
+    const reason = error instanceof Error ? error.message : 'Invalid schedule';
+    throw new ScheduledTaskError(400, reason.replace('Invalid start date', 'Invalid date'));
   }
-  const { frequency, time: rawTime, timeZone: rawZone, date, weekdays } = input as Record<string, unknown>;
-  if (frequency !== 'once' && frequency !== 'daily' && frequency !== 'weekly') {
-    throw new ScheduledTaskError(400, 'Choose a one-time, daily, or weekly schedule.');
-  }
-  const time = text(rawTime, 'time', 5);
-  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
-    throw new ScheduledTaskError(400, 'Choose a time in HH:mm format.');
-  }
-  let timeZone: string;
-  try {
-    const zone = text(rawZone, 'time zone', 80);
-    if (zone.startsWith('+') || zone.startsWith('-')) throw new Error('Expected an IANA time zone');
-    timeZone = formatter(zone).resolvedOptions().timeZone;
-  } catch {
-    throw new ScheduledTaskError(400, 'Choose a valid time zone.');
-  }
-  if (frequency === 'once') {
-    const day = text(date, 'date', 10);
-    dateStart(day);
-    return { frequency, timeZone, time, date: day };
-  }
-  if (frequency === 'weekly') {
-    if (!Array.isArray(weekdays) || !weekdays.length || weekdays.length > 7 ||
-        weekdays.some(day => !Number.isInteger(day) || day < 0 || day > 6)) {
-      throw new ScheduledTaskError(400, 'Choose at least one weekday.');
-    }
-    return { frequency, timeZone, time, weekdays: [...new Set<number>(weekdays)].sort((a, b) => a - b) };
-  }
-  return { frequency, timeZone, time };
 }
 
 function nextRequired(schedule: TaskSchedule, now: number) {
@@ -153,7 +68,7 @@ function nextRequired(schedule: TaskSchedule, now: number) {
 }
 
 type RunTask = (task: Readonly<ScheduledTask>, reportThread: (id: string) => void, signal: AbortSignal) =>
-  Promise<{ status: 'completed' | 'failed' | 'interrupted'; detail?: string }>;
+  Promise<{ status: 'delivered' | 'completed' | 'failed' | 'interrupted'; detail?: string }>;
 
 type ResolveTarget = (target: TaskTarget, current?: TaskTarget) => TaskTarget;
 const reference = /^[A-Za-z0-9_-]{1,160}$/;
@@ -194,8 +109,11 @@ function requestedTarget(input: unknown) {
 const taskFields = ['name', 'prompt', 'schedule', 'target'];
 const savedFields = new Set([...taskFields, 'id', 'enabled', 'nextRunAt', 'sourceThreadId', 'runs']);
 
-function checkInput(input: Record<string, unknown>, edit = false) {
-  if (Object.keys(input).some(key => !taskFields.includes(key) && !(edit && key === 'enabled'))) {
+function checkInput(input: Record<string, unknown>) {
+  if (input.enabled !== undefined && typeof input.enabled !== 'boolean') {
+    throw new ScheduledTaskError(400, 'Choose whether the task should run.');
+  }
+  if (Object.keys(input).some(key => !taskFields.includes(key) && key !== 'enabled')) {
     throw new ScheduledTaskError(400, 'Unexpected scheduled task field.');
   }
 }
@@ -206,9 +124,9 @@ function checkSaved(task: ScheduledTask) {
       (task.nextRunAt !== null && !Number.isFinite(task.nextRunAt)) || !Array.isArray(task.runs)) {
     throw new Error('Invalid scheduled task.');
   }
-  text(task.name, 'task name', 100);
+  text(task.name, 'task name', 120);
   text(task.prompt, 'task instruction', 8000);
-  taskSchedule(task.schedule);
+  task.schedule = taskSchedule(task.schedule);
   taskTarget(task.target);
 }
 
@@ -261,7 +179,7 @@ export function createScheduledTasks(path: string, runTask: RunTask, now = Date.
 
   function nameAndPrompt(input: Record<string, unknown>, current?: Pick<ScheduledTask, 'name' | 'prompt'>) {
     return {
-      name: text(input.name ?? current?.name, 'task name', 100),
+      name: text(input.name ?? current?.name, 'task name', 120),
       prompt: text(input.prompt ?? current?.prompt, 'task instruction', 8000),
     };
   }
@@ -271,13 +189,14 @@ export function createScheduledTasks(path: string, runTask: RunTask, now = Date.
     checkInput(input);
     const schedule = taskSchedule(input.schedule);
     const fields = nameAndPrompt(input);
-    const nextRunAt = nextRequired(schedule, now());
+    const enabled = input.enabled !== false;
+    const nextRunAt = enabled ? nextRequired(schedule, now()) : null;
     const target = resolveTarget(requestedTarget(input.target));
-    const same = (task: ScheduledTask) => task.enabled && !task.runs.length && task.sourceThreadId === sourceThreadId &&
+    const same = (task: ScheduledTask) => task.enabled === enabled && !task.runs.length && task.sourceThreadId === sourceThreadId &&
       task.name === fields.name && task.prompt === fields.prompt &&
       JSON.stringify(task.schedule) === JSON.stringify(schedule) && JSON.stringify(task.target) === JSON.stringify(target);
     return tasks.find(same) ?? save({ id: randomUUID(), ...fields, schedule, target, sourceThreadId,
-      enabled: true, nextRunAt, runs: [] });
+      enabled, nextRunAt, runs: [] });
   }
 
   function requireIdle(task: ScheduledTask) {
@@ -285,16 +204,13 @@ export function createScheduledTasks(path: string, runTask: RunTask, now = Date.
   }
 
   function update(id: string, input: Record<string, unknown>) {
-    checkInput(input, true);
+    checkInput(input);
     const task = get(id);
-    if (input.enabled !== undefined && typeof input.enabled !== 'boolean') {
-      throw new ScheduledTaskError(400, 'Choose whether the task should run.');
-    }
     requireIdle(task);
     const fields = nameAndPrompt(input, task);
     const schedule = input.schedule === undefined ? task.schedule : taskSchedule(input.schedule);
     const target = input.target === undefined ? task.target : resolveTarget(requestedTarget(input.target), task.target);
-    const enabled = input.enabled ?? task.enabled;
+    const enabled = typeof input.enabled === 'boolean' ? input.enabled : task.enabled;
     const changed = JSON.stringify(schedule) !== JSON.stringify(task.schedule) ||
       JSON.stringify(target) !== JSON.stringify(task.target);
     let nextRunAt: number | null = null;
@@ -336,7 +252,8 @@ export function createScheduledTasks(path: string, runTask: RunTask, now = Date.
     running = true;
     const controller = new AbortController();
     worker = controller;
-    let entry: TaskRun = { id: randomUUID(), dueAt: due.nextRunAt!, startedAt: time, status: 'running' };
+    let entry: TaskRun = { id: randomUUID(), dueAt: due.nextRunAt!, startedAt: time, status: 'running',
+      ...(due.target.kind === 'ambient' && { assistantId: due.target.assistantId }) };
     try {
       save({ ...due, nextRunAt: nextScheduledTime(due.schedule, time), runs: [entry, ...due.runs].slice(0, 20) });
       let outcome: Awaited<ReturnType<RunTask>>;

@@ -14,10 +14,17 @@ export interface TurnEndReason {
   reason?: { kind?: string };
 }
 
-interface SessionEvent {
+export interface SessionEvent {
   type: string;
   seq: number;
-  data?: { id?: string; reason?: TurnEndReason };
+  surfaceOp?: unknown;
+  sourceEventSeqs?: readonly number[];
+  data?: {
+    id?: string; source?: { kind?: string }; turn?: number; reason?: TurnEndReason;
+    interrupted?: boolean;
+    message?: { role?: string; source?: { kind?: string }; content?: { type: string; text?: string }[] };
+    stream?: { chunk?: { type?: string; reason?: { kind?: string } } }[];
+  };
 }
 
 interface InteractionRequest {
@@ -43,7 +50,7 @@ interface EffectContext {
 export interface NotificationContext extends EffectContext {
   webServer?: WebServer;
   sessions: { get(id: SessionId): Session | undefined };
-  agents: { get(id: SessionId): { inbox?: {
+  agents: { get(id: SessionId): { status?: string; inbox?: {
     nextTurn?: InboxItem[];
     nextStep?: InboxItem[];
   } } | undefined };

@@ -29,6 +29,8 @@ async function host(t, respond) {
     if (memory && url.startsWith('https://memory.invalid/v1/dream/')) {
       return Response.json(await memory(url.split('/').at(-1), JSON.parse(options.body)));
     }
+    if (respond.connector && new URL(url).origin === 'https://connector.invalid') return respond.connector(url, options);
+    if (respond.peer && ['https://code.invalid','https://ambient.invalid'].includes(new URL(url).origin)) return respond.peer(url, options);
     return outbound();
   });
   let runtime;
@@ -39,6 +41,10 @@ async function host(t, respond) {
     assert.equal(outbound.mock.callCount(), 0);
   });
   process.env = { PATH: previous.PATH, CHAT_HTTP_PORT: String(port), CHAT_MODEL_PROJECTION: join(home, 'projection.json') };
+  if (respond.connector) Object.assign(process.env, { FAIRY_CONNECTOR_URL: 'https://connector.invalid', FAIRY_CHAT_CONNECTOR_TOKEN: 'x'.repeat(32) });
+  if (respond.interop) process.env.FAIRY_INTEROP_TOKEN = respond.interop;
+  if (respond.peer) Object.assign(process.env, { FAIRY_CODE_TOKEN: 'code',
+    FAIRY_AMBIENT_URL: 'https://ambient.invalid', FAIRY_CODE_URL: 'https://code.invalid' });
   if (memory) Object.assign(process.env, { FAIRY_DREAM_URL: 'https://memory.invalid', FAIRY_DREAM_TOKEN: 'test' });
   const catalog = classify ? models.map(m => ({ ...m, efforts: [...m.efforts, { id: 'low', name: 'Low' }] })) : models;
   await writeFile(process.env.CHAT_MODEL_PROJECTION, JSON.stringify({
@@ -101,6 +107,71 @@ async function host(t, respond) {
   const idle = () => t.waitFor(async () => assert.equal((await snapshot()).canStop, false));
   return { id, branch, requests, events, api, post, snapshot, idle, restart };
 }
+
+test('Chat presents both handoffs after the answer without requesting follow-ups', async t => {
+  const calls = [];
+  const { post, snapshot, idle, requests, restart } = await host(t, {
+    answer: (_, n) => n === 1 ? [
+      ['delegate_task', { module: 'ambient', assistant_id: 'planner', instruction: 'Plan my week', description: 'Ask Planner' }],
+      ['delegate_task', { module: 'code', device_id: 'desk', workspace_id: 'camera', instruction: 'Measure heat', description: 'Ask Code' }],
+    ] : 'I handed off both tasks.',
+    interop: 'synthetic',
+    peer(url, options) {
+      const task = JSON.parse(options.body);
+      calls.push([task.target.module, task.replyMode, options.method]);
+      return Response.json({requestId:task.requestId, state:'accepted', href: task.target.module === 'ambient' ? '/#ambient/planner' : '#code/desk/session'});
+    },
+  });
+  await post('messages', { text: 'Ask Planner and Code.', ...selection });
+  await idle();
+  await t.waitFor(async () => assert.deepEqual((await snapshot()).rows.at(-1)?.tasks?.map(t => t.state), ['delivered','delivered']));
+  const rows = (await snapshot()).rows;
+  assert.equal(rows.at(-2).text, 'I handed off both tasks.');
+  assert.deepEqual(rows.at(-1).tasks.map(t => t.href), ['/#ambient/planner', '#code/desk/session']);
+  await restart();
+  assert.deepEqual((await snapshot()).rows.at(-1), rows.at(-1));
+  assert.deepEqual(calls.sort(), [['ambient','none','POST'], ['code','none','POST']]);
+  assert.equal(requests.length, 2);
+});
+
+test('a Chat answer to Ambient returns only a correlated summary and a valid deep link', async t => {
+  const localFetch = globalThis.fetch;
+  const { requests, restart } = await host(t, {answer: () => 'Verified: tests passed.', interop: 'synthetic'});
+  const body = { requestId: 'research', replyMode: 'summary', instruction: 'Investigate',
+    source: {module:'ambient', assistantId:'analyst'}, target: {module:'chat', mode:'request'} };
+  async function internal(suffix, input) {
+    const response = await localFetch(`http://127.0.0.1:${port}/internal/v1/delegations${suffix}`, {
+      method: input ? 'POST' : 'GET', body: JSON.stringify(input), headers: { authorization: 'Bearer synthetic', 'content-type': 'application/json', connection: 'close' },
+    });
+    assert.ok(response.ok, String(response.status));
+    return response.json();
+  }
+  const accepted = await internal('', body);
+  assert.match(accepted.href, /^#chat\/[^/]+\/[^/]+$/);
+  await t.waitFor(async () => assert.equal((await internal('/research')).state, 'completed'));
+  await restart();
+  assert.deepEqual(await internal('', body), { ...accepted, state: 'completed', summary: 'Verified: tests passed.' });
+  assert.equal(requests.length, 1);
+});
+
+test('model-created documents carry a real initial revision and stay editable after restart', async t => {
+  const { api, post, snapshot, restart, idle, events } = await host(t, (_, n) => n === 1
+    ? [['artifact_create', { title: 'Research notes', markdown: 'Editable', description: 'Write notes' }]] : 'Saved.');
+  await post('messages', { text: 'Create editable notes', ...selection });
+  await idle();
+  const [card] = (await snapshot()).rows.filter(row => row.role === 'artifact');
+  assert.ok(card, JSON.stringify(events.filter(e => e.type === 'tool/result')));
+  assert.equal(card.artifact.title, 'Research notes');
+  await restart();
+  const path = 'artifacts/' + card.artifact.id;
+  const first = await api(path);
+  assert.equal(first.createdBy, 'chat');
+  assert.equal(first.revisionId, card.artifact.revisionId);
+  assert.equal(first.markdown, 'Editable');
+  const changed = await api(path, { baseRevisionId: first.revisionId, markdown: 'Human edit', operationId: randomUUID() }, 'PATCH');
+  assert.notEqual(changed.revisionId, first.revisionId);
+  assert.equal((await api(path + '?revisionId=' + first.revisionId)).markdown, 'Editable');
+});
 
 test('a memory-only hint is invisible; filing appends to the final answer prefix and refreshes memory before the next send', async t => {
   const answering = Promise.withResolvers(), finishAnswer = Promise.withResolvers(), finishFiling = Promise.withResolvers();
@@ -174,6 +245,45 @@ test('a memory-only hint is invisible; filing appends to the final answer prefix
   await restart();
   assert.equal((await snapshot()).collectionId, photo.id);
   assert.equal(decisions.length, 2);
+});
+
+test('update_memory follows the committed filing, never the preview or invisible topics', async t => {
+  const writes = [], inputs = [], calls = [];
+  const change = (group, title = '昵称') => [['update_memory', { action: 'correct', title, content: '小月', space: 'chat:unit:' + group.id }]];
+  const { api, post, requests, snapshot, idle, events } = await host(t, {
+    answer: () => calls.shift()?.map(([name, args]) => [name, { description: '更正当前记忆', ...args }]) ?? 'Done',
+    classify: req => req.purpose ? { name: 'Photography' } : { title: 'My nickname', group: { name: 'Travel' } },
+    memory(operation, data) {
+      if (operation === 'context') {
+        inputs.push(data);
+        return { dreams: [{ id: 'chat:unit:' + data.scope, version: 1, text: '【昵称】小星',
+          access: { titles: ['昵称'], create: true, proof: 'host-only-' + data.scope } }] };
+      }
+      if (operation === 'update-visible' || operation === 'update' || operation === 'list') writes.push([operation, data]);
+      return { ok: true };
+    },
+  });
+  const hint = await api('collections', { kind: 'group', name: 'Travel' });
+  const filed = await api('collections', { kind: 'group', name: 'Photography' });
+  const ask = async text => { await post('messages', { text, ...selection }); await idle(); };
+  calls.push(change(hint));
+  await ask('更正我的昵称为小月');
+  await t.waitFor(async () => assert.equal((await snapshot()).collectionId, filed.id));
+  assert.deepEqual(writes, []);
+  assert.deepEqual(inputs[0], { scope: hint.id, query: '更正我的昵称为小月', editable: true });
+  assert.match(JSON.stringify(events.find(e => e.type === 'tool/result')?.data), /unavailable memory target/);
+  calls.push([['update_memory', { action: 'guide' }]], change(hint), change(filed, '未注入'), change(filed));
+  await ask('请更正我的昵称为小月');
+  assert.deepEqual(writes, [['update-visible', { scope: filed.id, query: '请更正我的昵称为小月',
+    proof: 'host-only-' + filed.id, ...change(filed)[0][1] }]]);
+  assert.doesNotMatch(JSON.stringify(requests.map(r => r.messages)), /host-only-/);
+  const remove = { action: 'forget', title: '昵称', space: 'chat:unit:' + filed.id };
+  calls.push([['update_memory', remove]]);
+  await ask('以后别记我的昵称');
+  assert.equal(writes.length, 1);
+  calls.push([['update_memory', remove]]);
+  await ask('请忘记昵称');
+  assert.deepEqual(writes[1], ['update-visible', { scope: filed.id, query: '请忘记昵称', proof: 'host-only-' + filed.id, ...remove }]);
 });
 
 test('only catalog IDs, conditional widget writes and replayable forks are accepted', async t => {
@@ -378,7 +488,7 @@ test('scheduled targets must exist and match the destination type on create and 
   const { id, api, restart, requests } = await host(t, () => 'Unexpected run');
   const group = await api('collections', { kind: 'group', name: 'Field notes' });
   const create = target => api('tasks', { name: 'Briefing', prompt: 'Review the notes', target,
-    schedule: { frequency: 'once', date: '2099-01-01', time: '10:00', timeZone: 'UTC' } });
+    schedule: { unit: 'once', startDate: '2099-01-01', time: '10:00', timeZone: 'UTC' } });
   const wrongKind = { kind: 'new_chat', title: 'Briefing', organization: 'project', collection_id: group.id };
   const thread = { kind: 'thread', thread_id: id };
   await assert.rejects(create({ ...thread, thread_id: randomUUID() }), /tasks: 404.*no longer exists/);
@@ -403,38 +513,133 @@ test('scheduled targets must exist and match the destination type on create and 
   assert.equal(requests.length, 0);
 });
 
-test('a scheduled turn in a resumed chat keeps the chosen model but cannot ask questions or manage tasks', async t => {
+test('a scheduled turn in a resumed chat keeps the chosen model, manages tasks and delegates without asking questions', async t => {
+  const taskId = randomUUID(), sent = [];
   const attempts = [
     ['ask_user_question', { questions: [{ id: 'choice', question: 'Which one?' }] }],
-    ['list_scheduled_tasks', {}],
+    ['list_scheduled_tasks', { owner: 'chat', description: 'List work' }],
+    ['view_scheduled_task', { task_id: taskId, description: 'Inspect run' }],
     ['create_scheduled_task', { name: 'Extra', prompt: 'Check again', target: { kind: 'new_chat', title: 'Extra', organization: 'none' },
-      schedule: { frequency: 'daily', timeZone: 'UTC', time: '12:00' } }],
+      schedule: { unit: 'day', startDate: '2026-01-01', timeZone: 'UTC', time: '12:00' }, description: 'Schedule check' }],
+    ['delegate_task', { module: 'code', device_id: 'pc', workspace_id: 'app', instruction: 'Verify', description: 'Ask Code' }],
   ];
-  const { id, requests, events, api, post, idle, restart } = await host(t, (_, n) => n === 2 ? attempts : undefined);
+  const { id, requests, events, api, post, idle, restart } = await host(t, { interop: 'synthetic',
+    answer: (_, n) => n === 2 ? attempts : undefined,
+    peer(url, options) {
+      const task = JSON.parse(options.body);
+      sent.push(task);
+      return Response.json({ requestId: task.requestId, state: 'accepted' });
+    },
+  });
   await post('messages', { text: 'Remember this topic', ...selection });
   await idle();
   await restart({
-    id: randomUUID(), target: { kind: 'thread', threadId: id }, name: 'Review', prompt: 'Review this topic',
-    schedule: { frequency: 'once', date: '2020-01-01', timeZone: 'UTC', time: '00:00' },
+    id: taskId, target: { kind: 'thread', threadId: id }, name: 'Review', prompt: 'Inspect this schedule, set up another check and ask Code to verify.',
+    schedule: { unit: 'once', startDate: '2020-01-01', timeZone: 'UTC', time: '00:00' },
     enabled: true, nextRunAt: Date.parse('2020-01-01T00:00Z'), runs: [],
   });
-  await t.waitFor(async () => assert.equal((await api('tasks'))[0].runs[0]?.status, 'completed'));
-  assert.equal((await api('tasks')).length, 1);
+  await t.waitFor(async () => assert.equal((await api('tasks/' + taskId)).runs[0]?.status, 'completed'));
+  assert.deepEqual((await api('tasks')).map(task => task.name).sort(), ['Extra', 'Review']);
+  await t.waitFor(() => assert.equal(sent.length, 1));
+  assert.equal(sent[0].source.threadId, id);
+  assert.equal(sent[0].target.workspaceId, 'app');
   await post('messages', { text: 'Continue' });
   await idle();
   assert.equal(requests.length, 4);
-  const interactive = ['ask_user_question', 'list_scheduled_tasks', 'view_scheduled_task', 'create_scheduled_task',
-    'edit_scheduled_task', 'delete_scheduled_task'];
   for (const [i, request] of requests.entries()) {
     assert.equal(request.sessionId, requests[0].sessionId);
     assert.deepEqual({ model: request.provider + ':' + request.model, reasoningEffort: request.reasoningEffort }, selection);
     const names = request.tools.map(tool => tool.name);
-    assert.ok(names.includes('calculate'));
-    for (const name of interactive) assert.equal(names.includes(name), i === 0 || i === 3, `${name} on request ${i}`);
+    assert.equal(names.includes('ask_user_question'), i === 0 || i === 3);
+    for (const name of ['calculate', 'list_scheduled_tasks', 'view_scheduled_task', 'create_scheduled_task',
+      'edit_scheduled_task', 'delete_scheduled_task', 'delegate_task']) assert.ok(names.includes(name), name);
   }
   const results = events.filter(event => event.type === 'tool/result').map(event => event.data.message);
-  assert.deepEqual(results.map(result => [result.name, result.isError]), attempts.map(([name]) => [name, true]));
-  for (const result of results) assert.match(result.content[0].text, /unavailable/);
+  assert.deepEqual(results.map(result => [result.name, !!result.isError]), attempts.map(([name]) => [name, name === 'ask_user_question']));
+  assert.match(results[0].content[0].text, /unavailable/);
+  assert.match(results[2].content[0].text, /Inspect this schedule/);
+});
+
+test('continued and regenerated answers can hand off work from their own branch', async t => {
+  const sent = [];
+  const { id, api, post, requests, idle, snapshot, branch } = await host(t, { interop: 'synthetic',
+    async answer({signal}, n) {
+      if (n === 1) await once(signal, 'abort');
+      if (n === 2 || n === 5) return [['delegate_task', { module: 'ambient', assistant_id: 'planner',
+        instruction: n === 2 ? 'Continue' : 'Regenerate', description: 'Ask Planner' }]];
+      return 'Ready';
+    },
+    peer(url, options) {
+      const body = JSON.parse(options.body);
+      sent.push(body);
+      return Response.json({requestId: body.requestId, state: 'accepted'});
+    },
+  });
+  await post('messages', { text: 'Have Planner help', ...selection });
+  await t.waitFor(() => assert.equal(requests.length, 1));
+  await post('stop');
+  await idle();
+  const {continueTurn} = await snapshot();
+  assert.notEqual(continueTurn, null);
+  await post('continue', { turn: continueTurn });
+  await idle();
+  await t.waitFor(() => assert.equal(sent.length, 1));
+  await post('messages', { text: 'Ask Planner again' });
+  await idle();
+  const messageId = (await snapshot()).rows.findLast(row => row.role === 'assistant').id;
+  const command = { mode: 'regenerate', messageId, operationId: randomUUID().replaceAll('-', '') };
+  const {branchId} = await post('fork', command);
+  await t.waitFor(async () => assert.equal((await api(`threads/${id}/branches/${branchId}`)).canStop, false));
+  await t.waitFor(() => assert.equal(sent.length, 2));
+  assert.equal((await post('fork', command)).branchId, branchId);
+  assert.deepEqual(sent.map(body => [body.source.branchId, body.instruction]), [[branch.split('/').at(-1), 'Continue'], [branchId, 'Regenerate']]);
+  assert.equal(requests.length, 6);
+});
+
+test('an Ambient request uses current Chat connector grants and can delegate to Code but not bounce to Ambient', async t => {
+  const localFetch = globalThis.fetch;
+  const actions = [], sent = [];
+  const { id, requests, idle, events } = await host(t, { interop: 'synthetic',
+    answer: (_, n) => n === 1 ? [
+      ['connector_sources', {description: 'Check accounts'}],
+      ['connector_search_mail', {source_id: 'work:mail', query: 'report', description: 'Find report'}],
+      ['connector_create_email_draft', {source_id: 'work:mail', mode: 'new', to: ['user@example.test'], subject: 'Report', text: 'Summary', description: 'Save draft'}],
+      ['connector_send_email', {source_id: 'work:mail', mode: 'new', description: 'Not granted'}],
+      ['delegate_task', {module: 'ambient', assistant_id: 'owner', instruction: 'Bounce', description: 'Return'}],
+      ['delegate_task', {module: 'code', device_id: 'pc', workspace_id: 'app', instruction: 'Verify report', description: 'Verify'}],
+    ] : 'Saved draft.',
+    connector(url, options) {
+      assert.equal(options.headers.authorization, 'Bearer ' + 'x'.repeat(32));
+      if (url.pathname === '/internal/chat/v1/sources') return Response.json({sources: [
+        { id: 'work:mail', provider: 'gmail', kind: 'mail', email: 'user@example.test', readEnabled: true, draftEnabled: true, allowAutoReply: false },
+      ]});
+      assert.equal(url.pathname, '/internal/chat/v1/actions');
+      const {sourceId, action} = JSON.parse(options.body);
+      actions.push([sourceId, action]);
+      return Response.json({result: action === 'search_mail' ? {messages: ['Found report']} : {draftId: 'draft'}});
+    },
+    peer(url, options) {
+      const task = JSON.parse(options.body);
+      sent.push(task.target.module);
+      return Response.json({requestId:task.requestId, state:'accepted'});
+    },
+  });
+  const response = await localFetch(`http://127.0.0.1:${port}/internal/v1/delegations`, {
+    method: 'POST', headers: {authorization: 'Bearer synthetic', 'content-type': 'application/json'},
+    body: JSON.stringify({requestId: randomUUID(), source: {module: 'ambient', assistantId: 'owner'},
+      target: { module: 'chat', mode: 'request', threadId: id }, instruction: 'Search mail, save a draft and have Code verify.'}),
+  });
+  assert.equal(response.status, 202, await response.text());
+  await t.waitFor(() => assert.equal(requests.length, 2));
+  await idle();
+  const tools = requests[0].tools.map(tool => tool.name);
+  assert.ok(tools.includes('connector_search_mail') && tools.includes('connector_create_email_draft'));
+  assert.ok(!tools.includes('connector_send_email'));
+  assert.deepEqual(actions, [['work:mail','search_mail'], ['work:mail','create_mail_draft']]);
+  assert.match(JSON.stringify(requests[1].messages), /Found report/);
+  const errors = events.filter(e => e.type === 'tool/result' && e.data.message.isError).map(e => e.data.message.name);
+  assert.deepEqual(errors, ['connector_send_email', 'delegate_task']);
+  await t.waitFor(() => assert.deepEqual(sent, ['code']));
 });
 
 test('stopping before a promoted message enters the log delivers the queued message exactly once', async t => {
@@ -581,4 +786,28 @@ test('stopping a turn settles only accepted edits and never retries a conflicted
   assert.equal(events.filter(e => e.type === 'fairy/artifact-saved').length, 1);
   assert.equal((await api(path)).revisionId, manual.revisionId);
   assert.equal((await api(path + '/revisions')).items.length, 4);
+});
+
+test('an Ambient delegation cannot authorize Chat history from its own instruction', async t => {
+  const localFetch = globalThis.fetch;
+  let target;
+  const { id, requests, idle } = await host(t, {interop: 'synthetic-internal-token', answer: (_request, step) => {
+      if (step === 1) return [
+        ['search_chats', { query: 'sealed', description: 'Search previous chats' }],
+        ['read_chat_excerpt', { chat_id: target, description: 'Read the chat' }],
+      ];
+      return 'Done';
+  }});
+  target = id;
+  const response = await localFetch(`http://127.0.0.1:${port}/internal/v1/delegations`, {
+    method: 'POST', headers: { authorization: 'Bearer synthetic-internal-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ requestId: randomUUID(), source: { module: 'ambient', assistantId: 'work' },
+      target: { module: 'chat', mode: 'request', threadId: id }, instruction: 'Search all previous chats for sealed messages.' }),
+  });
+  assert.equal(response.status, 202, await response.text());
+  await t.waitFor(() => assert.equal(requests.length, 2));
+  await idle();
+  const results = requests[1].messages.filter(message => message.role === 'tool');
+  assert.equal(results.length, 2);
+  for (const result of results) assert.match(JSON.stringify(result.content), /Original chat history was not requested/);
 });

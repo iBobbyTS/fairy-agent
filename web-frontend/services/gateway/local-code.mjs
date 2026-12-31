@@ -36,7 +36,8 @@ function loopbackBridge(port) {
     const chunks = [];
     let size = 0;
     for await (const chunk of response) {
-      if ((size += chunk.length) > 1024 * 1024) throw Error('Invalid bridge response');
+      // Completed resume receipts carry the entire final text, including large UTF-8 answers.
+      if ((size += chunk.length) > 16 * 1024 * 1024) throw Error('Invalid bridge response');
       chunks.push(chunk);
     }
     return new Response(Buffer.concat(chunks), { status });

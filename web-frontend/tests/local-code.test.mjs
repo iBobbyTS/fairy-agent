@@ -64,6 +64,21 @@ test('offline check requires explicit private bindings and never echoes malforme
   assert.ok(![secret, token, file].some(value => (failed.stdout + failed.stderr).includes(value)));
 });
 
+test('local bridge accepts complete UTF-8 resume receipts beyond one MiB', async t => {
+  const { device, set, env } = fixture(t);
+  const finalAnswer = '完整答案\n'.repeat(90000);
+  device.port = await serve(t, createServer((_req, res) => {
+    res.end(JSON.stringify({ requestId: 'long', state: 'completed', sessionId: 's', replyMode: 'resume', finalAnswer }));
+  }));
+  set([device]);
+  const base = 'http://127.0.0.1:' + await serve(t, localCodeServer(env));
+  const response = await fetch(`${base}${dispatch}/long?deviceId=${device.id}`, {
+    headers: { authorization: 'Bearer ' + token },
+  });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).finalAnswer, finalAnswer);
+});
+
 test('private gateway routes only to selected bridges and leaves workspace authority with DSH', async t => {
   const { device, set, env } = fixture(t);
   const calls = [];

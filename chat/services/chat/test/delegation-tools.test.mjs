@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ambientMessageSearch, delegationTools, listedAssistants } from '../dist/host/delegation-tools.mjs';
+import { ambientMessageExcerpt, ambientMessageSearch, delegationTools, listedAssistants } from '../dist/host/delegation-tools.mjs';
 
 test('delegation tools carry no product name and find a target before delegating', async () => {
   const calls = [];
@@ -18,7 +18,7 @@ test('delegation tools carry no product name and find a target before delegating
     get(id) { return id === 'r1' ? { requestId: id, state: 'running' } : undefined; },
   };
   const tools = delegationTools(delegations, id => ({ threadId: 't', branchId: id }), id => id === 'yes');
-  assert.deepEqual(tools.map(tool => tool.name), ['list_ambient_assistants', 'list_code_computers', 'delegate_task', 'delegation_status']);
+  assert.deepEqual(tools.map(tool => tool.name), ['list_ambient_assistants', 'list_code_computers', 'delegate_task', 'delegation_status', 'list_delegations']);
   for (const tool of tools) assert.doesNotMatch(tool.name + tool.description, /fairy/i);
   const [ambient, code, delegate, status] = tools;
 
@@ -54,7 +54,20 @@ test('search_ambient_message asks Ambient for the context of every hit', async (
   assert.equal(search.name, 'search_ambient_message');
   assert.doesNotMatch(search.name + search.description, /fairy/i);
   assert.match(search.description, /up to 4 visible messages before and after/);
-  assert.deepEqual(Object.keys(search.parameters.properties), ['query', 'regex', 'case_sensitive', 'assistant_id', 'after', 'before', 'limit']);
+  assert.deepEqual(Object.keys(search.parameters.properties), ['query', 'regex', 'case_sensitive', 'assistant_id', 'after', 'before', 'limit', 'cursor']);
   assert.deepEqual(JSON.parse(await search.execute({ query: 'budget', assistant_id: 'work' }, {})), { hits });
   assert.deepEqual(calls, [['ambient', '/internal/v1/messages/search', { query: 'budget', assistant_id: 'work' }]]);
+});
+
+test('read_ambient_excerpt forwards the exact anchor, bounds, cursor and cancellation signal', async () => {
+  const calls = [];
+  const args = { ref: 'A-1a2b3c4d', before: 2, after: 1, cursor: 2400 };
+  const { signal } = new AbortController();
+  const page = { hits: [{ message_id: 'm', excerpt: 'original' }], next_cursor: 4800 };
+  const tool = ambientMessageExcerpt({ async remote(...params) { calls.push(params); return page; } });
+  assert.equal(tool.name, 'read_ambient_excerpt');
+  assert.deepEqual(JSON.parse(await tool.execute(args, { signal })), page);
+  await assert.rejects(tool.execute({ ...args, after: 11 }, { signal }), /Invalid arguments/);
+  await assert.rejects(tool.execute({ chat_id: 'private' }, { signal }), /unexpected property/);
+  assert.deepEqual(calls, [['ambient', '/internal/v1/messages/excerpt', args, signal]]);
 });

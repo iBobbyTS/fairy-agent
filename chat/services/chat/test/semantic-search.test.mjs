@@ -119,7 +119,7 @@ async function host(t, { history, files, dream = false, select = visible }) {
 test('Dream tools use title and content without replacing original history search', async t => {
   const { tools } = await host(t, { dream: true });
   const fields = name => Object.keys(tools.get(name).parameters.properties).sort();
-  assert.deepEqual(fields('update_memory'), ['action', 'content', 'title']);
+  assert.deepEqual(fields('update_memory'), ['action', 'content', 'space', 'title']);
   assert.deepEqual(tools.get('update_memory').parameters.properties.action.enum, ['guide', 'save', 'correct', 'forget']);
   assert.equal(tools.has('search_memory'), false);
   assert.equal(tools.has('search_chat_history'), false);

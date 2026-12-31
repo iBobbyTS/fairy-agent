@@ -51,6 +51,15 @@ export async function codeDelegations(request: Request, url: URL, env: WorkerEnv
   });
 }
 
+interface Choice { id: string; label: string }
+interface Workspace extends Choice { sessions?: Choice[] }
+
+// Do not expose provider metadata, paths or any session contents in the catalog.
+function choice({id, label}: Choice) {
+  if (typeof id !== 'string' || !identifier.test(id) || typeof label !== 'string') throw Error('Invalid Code target');
+  return {id, label};
+}
+
 interface CodeEndpoint {
   id: string;
   label: string;
@@ -73,13 +82,20 @@ export async function routeCodeRequest(request: Request, url: URL, token: string
   }
   let deviceId;
   let requestId;
+  let expectedSession;
   let body;
+  let resume = false;
   if (dispatch && request.method === 'POST' && url.pathname === dispatchPath) {
     try {
       const {payload, decoded} = await boundedPayload(request);
       if (payload?.target?.module !== 'code' || !['chat', 'ambient'].includes(payload?.source?.module) ||
           typeof payload.requestId !== 'string' || !identifier.test(payload.requestId)) return json(400, {error: 'bad_request'});
+      resume = payload.replyMode === 'resume' && payload.source.module === 'ambient';
+      if (!resume && payload.replyMode !== undefined && !['none', 'status'].includes(payload.replyMode)) {
+        return json(400, {error: 'bad_request'});
+      }
       deviceId = payload.target.deviceId;
+      expectedSession = payload.target.sessionId;
       requestId = payload.requestId;
       body = decoded;
     } catch { return json(400, {error: 'bad_request'}); }
@@ -101,15 +117,21 @@ export async function routeCodeRequest(request: Request, url: URL, token: string
       'x-dsh-bridge-key': key, ...(body && {'content-type': 'application/json'}),
     }, signal: AbortSignal.any([request.signal, AbortSignal.timeout(9000)]), redirect: 'error'});
     if (!result.ok) return json(result.status === 403 ? 503 : result.status, {error: 'device_dispatch_unavailable'});
-    const value = await result.json<{requestId?: string; state?: string; sessionId?: string; detail?: string; workspaces?: unknown[]}>();
+    const value = await result.json<{requestId?: string; state?: string; sessionId?: string; detail?: string;
+      replyMode?: string; finalAnswer?: string; workspaces?: Workspace[]}>();
     if (targets) {
       if (!Array.isArray(value.workspaces)) return json(502, {error: 'invalid_device_receipt'});
-      return json(200, {workspaces: value.workspaces});
+      return json(200, {workspaces: value.workspaces.map(workspace => ({...choice(workspace),
+        ...(Array.isArray(workspace.sessions) && {sessions: workspace.sessions.map(choice)})}))});
     }
-    if (value.requestId !== requestId || !value.state || !states.has(value.state) || !value.sessionId || !identifier.test(value.sessionId)) {
+    if (value.requestId !== requestId || !value.state || !states.has(value.state) ||
+        typeof value.sessionId !== 'string' || !identifier.test(value.sessionId) ||
+        (expectedSession !== undefined && value.sessionId !== expectedSession)) {
       return json(502, {error: 'invalid_device_receipt'});
     }
     return json(result.status, {requestId, state: value.state, href: '#code/' + device.id + '/' + value.sessionId,
+      ...(value.state === 'completed' && value.replyMode === 'resume' && (!body || resume) &&
+        typeof value.finalAnswer === 'string' && {finalAnswer: value.finalAnswer}),
       ...(typeof value.detail === 'string' && {detail: value.detail.slice(0, 500)})});
   } catch { return json(503, {error: 'device_offline'}); }
 }

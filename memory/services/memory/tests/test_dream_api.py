@@ -77,6 +77,110 @@ class DreamBoundaryTest(unittest.TestCase):
         self.assertIn("view.py", str(store.request("code", "context", {"scope": scope})))
         store.generate.assert_not_called()
 
+    def test_view_writes_are_bound_to_the_actual_selected_projection(self):
+        store = DreamStore(self.folder / "views", Mock(side_effect=AssertionError))
+        self.engine.request.side_effect = store.request
+        space = "chat:global"
+        for title, content in (("main", "主篇\n【隐藏】看似另一篇"), ("摄影", "使用定焦镜头"), ("隐藏", "未注入")):
+            store.request("chat", "update", dict(space=space, title=title, action="save", content=content))
+        request = dict(scope="bot", query="请更正记忆：摄影", editable=True)
+        status, data = self.send("context", "ambient", request)
+        self.assertEqual(status, 200)
+        view = next(d for d in data["dreams"] if d["id"] == space)
+        self.assertEqual(view["access"]["titles"], ["main", "摄影"])
+        self.assertFalse(view["access"]["create"])
+        self.assertNotIn("未注入", str(data))
+        body = dict(scope="bot", query=request["query"], space=space, proof=view["access"]["proof"],
+                    action="correct", title="摄影", content="现在用变焦镜头")
+        def change(role="ambient", **fields):
+            return self.send("update-visible", role, body | fields)[0]
+        self.assertEqual(change("code"), 403)
+        self.assertEqual(self.send("context", "code", request)[0], 400)
+        self.assertEqual(self.send("context", "ambient", request | {"editable": "yes"})[0], 400)
+        self.assertEqual(change("chat"), 400)
+        for fields in (dict(scope="b"), dict(space="ambient:unit:bot"), dict(query="隐藏"), dict(title="隐藏"),
+                       dict(proof="fake"), dict(title="新建", action="save"), dict(id="guessed"),
+                       dict(space="chat:unit:bot"), dict(title=" main "), dict(content="password: secret")):
+            self.assertEqual(change(**fields), 400, fields)
+        self.assertEqual(change(), 200)
+        self.assertEqual(change(content="stale"), 400)
+        listing = store.request("chat", "list", dict(space=space, query=""))["items"]
+        self.assertEqual({r["title"]: r["content"] for r in listing},
+                         {"main": "主篇\n【隐藏】看似另一篇", "摄影": "现在用变焦镜头", "隐藏": "未注入"})
+        self.assertEqual(self.send("update", "ambient", body)[0], 403)
+        self.assertEqual(self.send("list", "ambient", dict(space=space, query=""))[0], 403)
+        store.generate.assert_not_called()
+
+    def test_ambient_other_view_cannot_change_the_source_assistant_or_a_hidden_page(self):
+        generator = Mock(return_value={"items": {"main": "其他助手概述", "相机": "一台相机", "收藏": "邮票"}})
+        store = DreamStore(self.folder / "assistants", generator)
+        self.engine.request.side_effect = store.request
+        own = "ambient:unit:other"
+        store.request("chat", "update", dict(space=own, action="save", title="main", content="其他助手原文"))
+        request = dict(scope="owner", query="忘掉相机", editable=True)
+        status, data = self.send("context", "ambient", request)
+        self.assertEqual(status, 200)
+        view = next(d for d in data["dreams"] if d["id"] == "ambient:other:owner")
+        self.assertEqual(view["access"]["titles"], ["main", "相机"])
+        self.assertNotIn("收藏", str(data))
+        self.assertNotIn("原文", str(data))
+        change = dict(scope="owner", query=request["query"], space=view["id"], title="相机",
+                      action="forget", proof=view["access"]["proof"])
+        for extra in (dict(space=own, title="main"), dict(title="收藏"), dict(space="ambient:other:other")):
+            self.assertEqual(self.send("update-visible", "ambient", change | extra)[0], 400)
+        self.assertEqual(self.send("update-visible", "ambient", change), (200, {"ok": True}))
+        remaining = store.request("chat", "list", dict(space=view["id"], query=""))["items"]
+        self.assertEqual({r["title"] for r in remaining}, {"main", "收藏"})
+        self.assertIn("其他助手原文", str(store.request("chat", "list", dict(space=own, query=""))))
+
+    def test_only_the_current_complete_local_notebook_can_create_then_forget(self):
+        for role, scope, space in (("chat", "one", "chat:unit:one"), ("chat", "unfiled", "chat:global"),
+                                   ("ambient", "bot", "ambient:unit:bot")):
+            store = DreamStore(self.folder / scope, Mock(side_effect=AssertionError))
+            self.engine.request.side_effect = store.request
+            def grant():
+                status, result = self.send("context", role, dict(scope=scope, editable=True, query="昵称"))
+                self.assertEqual(status, 200)
+                view, = result["dreams"]
+                self.assertEqual(view["id"], space)
+                self.assertTrue(view["access"]["create"])
+                return view["access"]["proof"]
+            write = dict(space=space, scope=scope, query="昵称", title="昵称", proof=grant())
+            self.assertEqual(self.send("update-visible", role, dict(write, action="correct", content="月"))[0], 400)
+            self.assertEqual(self.send("update-visible", role, dict(write, action="save", content="月"))[0], 200)
+            self.assertEqual(self.send("update-visible", role, dict(write, action="forget"))[0], 400)
+            write["proof"] = grant()
+            self.assertEqual(self.send("update-visible", role, dict(write, action="forget"))[0], 200)
+            self.assertEqual(self.send("context", role, dict(scope=scope, query="昵称"))[1], {"dreams": []})
+            self.assertFalse(store.request("chat", "list", dict(space="chat:unit:unfiled", query=""))["items"])
+
+    def test_public_code_correction_never_grants_private_navigation_or_retargeted_projects(self):
+        store = DreamStore(self.folder / "projects-visible", Mock(side_effect=AssertionError))
+        self.engine.request.side_effect = store.request
+        def publish(scope, overview):
+            who = dict(scope=scope, device="a" * 36)
+            task = store.request("code", "project-claim", who)["task"]
+            store.request("code", "project-complete", dict(who, task=task, overview=overview, navigation="入口 src/hidden.py"))
+        publish("private", "甲项目")
+        status, result = self.send("context", "ambient", dict(scope="bot", editable=True))
+        self.assertEqual(status, 200)
+        self.assertNotIn("private", str(result))
+        self.assertNotIn("hidden.py", str(result))
+        grant = next(d["access"] for d in result["dreams"] if d["id"] == "code:global")
+        body = dict(scope="bot", space="code:global", proof=grant["proof"], action="correct",
+                    title="项目1 · 项目简介", content="甲更正")
+        for fields in (dict(title="项目1 · 目录导航"), dict(title="项目1 · 近期时间线"), dict(space="code:unit:private"),
+                       dict(content="src/hidden.py")):
+            self.assertEqual(self.send("update-visible", "ambient", body | fields)[0], 400)
+        self.assertEqual(self.send("update-visible", "ambient", body)[0], 200)
+        self.assertIn("甲更正", str(store.request("code", "context", dict(scope="private"))))
+        view = self.send("context", "ambient", dict(scope="bot", editable=True))[1]["dreams"]
+        body["proof"] = next(d["access"]["proof"] for d in view if d["id"] == "code:global")
+        publish("another", "乙项目")
+        self.assertEqual(self.send("update-visible", "ambient", body)[0], 400)
+        self.assertIn("乙项目", str(store.request("code", "context", dict(scope="another"))))
+        self.assertIn("hidden.py", str(store.request("code", "context", dict(scope="private"))))
+
     def test_summary_is_chat_only_and_never_accepts_a_route_or_arbitrary_prompt(self):
         data = {"assistant": "A. B."}
         for role in ("ambient", "code"):

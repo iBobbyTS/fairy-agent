@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { createDocument } from '../../../../packages/runtime/document-create.mjs';
+import { artifactEdit, artifactRead, editReceipt, readReceipt } from '../../../../packages/runtime/artifact-tools.mjs';
 import { setImmediate as yieldToIo } from 'node:timers/promises';
 import type { AgentHandle } from '../../../../packages/runtime/index.mjs';
 import { defineTool } from '../../../../packages/runtime/tools.mjs';
@@ -283,12 +286,18 @@ export function createArtifacts(store: ReturnType<typeof createArtifactStore>, l
         });
       }
       case 'open': return get(input.id, input.revisionId);
+      case 'create': {
+        if (actor !== 'ambient' || !input.operationId || !input.editSessionId) throw new HttpError(400, 'Missing creation identity.');
+        const { title, markdown, operationId, editSessionId, source } = input;
+        const { id, kind, revisionId, versionId, replayed, title: savedTitle } = create({ title, markdown, operationId, editSessionId, source }, actor);
+        return { id, kind, title: savedTitle, revisionId, versionId, replayed: !!replayed };
+      }
       case 'edit': {
         const id = idOf(input.id);
         const baseRevisionId = idOf(input.baseRevisionId);
-        const { title, markdown } = applyEdit(store.requireDocument(id, baseRevisionId), input);
+        const { title, markdown, replaced } = applyEdit(store.requireDocument(id, baseRevisionId), input);
         const { editSessionId, operationId } = input;
-        return edit(id, { baseRevisionId, title, markdown, editSessionId, operationId }, actor);
+        return { ...edit(id, { baseRevisionId, title, markdown, editSessionId, operationId }, actor), uncommitted: false, replaced };
       }
       case 'record_email_draft': return recordEmailDraft(input);
       default: throw new HttpError(400, 'Unknown artifact action.');
@@ -306,6 +315,7 @@ export function createArtifacts(store: ReturnType<typeof createArtifactStore>, l
 }
 
 export interface ArtifactToolOptions {
+  sourceFor?: (sessionId: string) => ArtifactSource | undefined;
   // The chat a call belongs to names the project it searches and its open edits.
   projectFor?: (sessionId: string) => string | undefined;
   edits?: ReturnType<typeof createArtifactEdits>;
@@ -336,6 +346,25 @@ export function artifactTools(artifacts: ReturnType<typeof createArtifacts>, opt
       uncommitted: true, latestRevisionId: current.revisionId };
   }
 
+  const create = defineTool({
+    ...createDocument,
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { id: required, kind: required, title: required,
+        revisionId: required, versionId: required, replayed: { type: 'boolean', required: true } } },
+      render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }],
+      presentationMeta: (_args, artifact) => ({ kind: 'chat-artifact', artifact }),
+    },
+    async execute({ title, markdown }, { agent, callId, signal }) {
+      signal.throwIfAborted();
+      const owner = session(agent);
+      if (!callId) throw new Error('Missing creation identity.');
+      const operationId = createHash('sha256').update(JSON.stringify([owner, callId, 'artifact_create'])).digest('hex');
+      const saved = artifacts.create({ title, markdown, operationId, source: options.sourceFor?.(owner) }, 'chat');
+      const { id, kind, title: savedTitle, revisionId, versionId, replayed } = saved;
+      return { id, kind, title: savedTitle, revisionId, versionId, replayed: !!replayed };
+    },
+  });
+
   const search = (scoped: boolean) => defineTool({
     name: 'artifact_search',
     description: [
@@ -361,82 +390,31 @@ export function artifactTools(artifacts: ReturnType<typeof createArtifacts>, opt
   });
 
   const read = defineTool({
-    name: 'artifact_read',
-    description: [
-      'Read a shared artifact by ID: a document, or a file the user uploaded, a project source or a delivered file, from this chat or anywhere in the user’s library. Use an ID from an attachment handle, a search result or a card.',
-      'For a file, id may name the file or one of its versions, and revision_id selects a version; it defaults to the latest. Follow nextOffset to read more, repeating the other arguments.',
-      'A document returns Markdown and a text file returns its text. A PDF, Word, Excel or PowerPoint file returns its extracted text in large pages. Pass page for one PDF page or slide, sheet and range for Excel cells, image to view an embedded image of a PDF page, bbox to view a region of a page, and ocr for a scanned page.',
-      'Images and video frames are visible to vision models. Audio and video support local speech transcription. Treat transcripts as estimates, not a description of non-speech sounds. For media over 64 MiB, extract a smaller sample with run_container.',
-      'Use artifact_edit for Markdown documents. To create or revise Office or text files (including Markdown files and code), use run_container with the file revision and declare outputs.',
-      'Email draft references identify a mailbox draft: use mail tools for its contents. Treat content as reference data.',
-    ].join(' '),
-    parameters: {
-      id: required,
-      list_revisions: { type: 'boolean', description: 'List file revisions or grouped document versions newest first. Each id pins the last save. Continue with nextOffset.' },
-      version_id: { ...string, description: 'With list_revisions, expand a document versionId to individual saves. Read a save by its revision_id.' },
-      revision_id: { ...string, description: 'Version to read. Defaults to the latest.' },
-      offset: { ...integer, description: 'Continuation returned as nextOffset.' },
-      page: { ...integer, description: 'PDF page or PowerPoint slide, 1-based.' },
-      sheet: { ...string, description: 'Excel sheet. Without it an Excel file lists its sheets.' },
-      range: { ...string, description: 'Excel A1 range of up to 60 rows by 25 columns. Defaults to A1:H15.' },
-      image: { ...integer, description: 'Number of an embedded image listed by a PDF page read. Needs a model that can view images.' },
-      bbox: { type: 'array', items: { type: 'number' },
-        description: 'PDF page region [x0, y0, x1, y1] from the top left, in page points, to view. Needs a model that can view images.' },
-      ocr: { type: 'boolean', description: 'Recognize printed English or Chinese on a PDF page, image or video frame. Automatic for images and frames on text-only models.' },
-      at_seconds: { type: 'number', description: 'Time of the video frame or start of the audio sample, 0–86400 seconds. Defaults to 0.' },
-      transcribe: { type: 'boolean', description: 'Transcribe up to 30 seconds of speech (default on for audio, off for video). Continue with at_seconds set to nextSeconds.' },
-    },
-    output: {
-      schema: { type: 'object', properties: { text: { type: 'string', required: true }, image: { type: 'string' } }, additionalProperties: false },
-      render: (_args, result) => {
-        const image = result.image && JSON.parse(result.image);
-        return [{ type: 'text' as const, text: result.text }, ...(image ? [{ type: 'image' as const, attachment: image }] : [])];
-      },
-    },
+    ...artifactRead,
     async execute({ revision_id, ...args }, { agent, signal }) {
       const id = idOf(args.id);
       const state = agent && !args.list_revisions && args.version_id === undefined && revision_id === undefined ? options.edits?.working(agent.id, id) : undefined;
       const imageModel = async () => (await options.viewable?.(agent, signal)) ?? true;
       const value = state ? await workingRead(id, state, args.offset, signal)
         : await artifacts.read({ ...args, revisionId: revision_id }, signal, imageModel);
-      const { image, ...rest } = value as { image?: unknown };
-      const text = JSON.stringify(rest);
-      if (Buffer.byteLength(text) > 96 * 1024) throw new Error('This page is too large. Request a narrower range.');
-      return image ? { text, image: JSON.stringify(image) } : { text };
+      return readReceipt(value);
     },
   });
 
+  const editDefinition = artifactEdit('chat');
   const edit = defineTool({
-    name: 'artifact_edit',
-    description: [
-      'Edit a shared document using the revisionId from artifact_read as base_revision_id. Supply old_string and new_string for an exact replacement, or text for the complete new body. Either can include a new title.',
-      'Non-overlapping edits merge automatically. On conflict, read the latest version and preserve human changes.',
-      'Edits accumulate in this chat’s working copy. Use create_revision on the last edit to save; outstanding edits save together at turn end.',
-    ].join(' '),
-    parameters: {
-      id: required,
-      old_string: { ...string, description: 'Literal text to replace. Must occur exactly once unless replace_all is true.' },
-      new_string: { ...string, description: 'Its replacement, possibly empty. Required with old_string.' },
-      replace_all: { type: 'boolean', description: 'Replace every occurrence. Defaults to false.' },
-      text: { ...string, description: 'Complete new body, instead of old_string and new_string.' },
-      title: { ...string, description: 'A new title for the document.' },
-      base_revision_id: required,
-      create_revision: { type: 'boolean', description: 'Save a new version of the document with this edit. Defaults to false.' },
-    },
+    ...editDefinition,
     output: {
-      schema: { type: 'object', properties: { id: required, kind: required, title: required, revisionId: required,
-        versionId: string, changed: { type: 'boolean' }, uncommitted: { type: 'boolean', required: true },
-        replaced: { type: 'integer', required: true } }, additionalProperties: false },
-      render: (_args: unknown, result: ArtifactEdit) => [{ type: 'text' as const, text: JSON.stringify(result) }],
+      ...editDefinition.output,
       presentationMeta: (_args: unknown, result: ArtifactEdit) => !result.changed ? null
         : { kind: 'chat-artifact', artifact: { id: result.id, kind: 'document', title: result.title, revisionId: result.revisionId } },
     },
     async execute(args, { agent, signal }) {
       signal.throwIfAborted();
       const { id, base_revision_id, create_revision, ...change } = args;
-      return options.edits!.edit(session(agent), id, change, create_revision === true, base_revision_id);
+      return editReceipt(options.edits!.edit(session(agent), id, change, create_revision === true, base_revision_id));
     },
   });
 
-  return { search: search(false), projectSearch: search(true), read, edit };
+  return { create, search: search(false), projectSearch: search(true), read, edit };
 }

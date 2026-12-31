@@ -108,7 +108,7 @@ test('Chat queues both destinations, acknowledges completion in the origin, and 
   const callbacks = { point: () => source, deliver: async () => 'completed',
     async notice(ref, requestId, text) { notices.push({ ref, requestId, text }); } };
   const adapter = createDelegations(path, callbacks,
-    { FAIRY_INTEROP_TOKEN: 'secret', FAIRY_AMBIENT_URL: 'http://ambient', FAIRY_CODE_URL: 'https://portal', FAIRY_CODE_TOKEN: 'code-secret' },
+    { FAIRY_HANDOFF_REPLIES: JSON.stringify({ 'chat:ambient': 'status' }), FAIRY_INTEROP_TOKEN: 'secret', FAIRY_AMBIENT_URL: 'http://ambient', FAIRY_CODE_URL: 'https://portal', FAIRY_CODE_TOKEN: 'code-secret' },
     async (url, options) => {
       const task = JSON.parse(options.body);
       seen.push({ requestId: task.requestId, url: url.href, method: options.method, auth: options.headers.get('Authorization') });

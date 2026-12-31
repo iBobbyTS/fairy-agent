@@ -24,16 +24,27 @@ function chatStub() {
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(input.length) });
       return res.end(input);
     }
-    if (req.url === '/internal/v1/execution/deliver') {
+    if (req.url === '/internal/v1/execution/batch') {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const delivered = Buffer.concat(chunks);
       res.setHeader('Content-Type', 'application/json');
-      const item = JSON.parse(decodeURIComponent(req.headers['x-fairy-output']));
-      if (item.name === 'stale.txt') { res.writeHead(409); return res.end('{}'); }
-      files.set(outputRevision, delivered);
-      return res.end(JSON.stringify({ id: outputRevision, revisionId: outputRevision, version: 2,
-        resourceId: outputResource, name: item.title ?? item.name, bytes: delivered.length }));
+      const manifest = JSON.parse(Buffer.from(req.headers['x-fairy-outputs'], 'base64url'));
+      if (manifest.some(item => item.declaration.name === 'stale.txt')) { res.writeHead(409); return res.end('{}'); }
+      if (manifest.some(item => item.declaration.name === 'invalid.json')) {
+        res.writeHead(400); return res.end(JSON.stringify({ error: 'Invalid JSON. No files published.' }));
+      }
+      let offset = 0;
+      const saved = manifest.map(({ declaration, bytes, sha256 }, index) => {
+        const data = delivered.subarray(offset, offset + bytes);
+        offset += bytes;
+        assert.equal(createHash('sha256').update(data).digest('hex'), sha256);
+        const revisionId = index ? inputRevision : outputRevision;
+        files.set(revisionId, data);
+        return { id: revisionId, revisionId, version: 2, resourceId: outputResource, name: declaration.title ?? declaration.name, bytes };
+      });
+      assert.equal(delivered.length, offset);
+      return res.end(JSON.stringify({ saved, checks: saved.map(item => 'Checked ' + item.name) }));
     }
     res.statusCode = 404;
     res.end('{}');
@@ -77,7 +88,7 @@ function brokerStub({ output = Buffer.from('made in workspace') } = {}) {
     if (op?.[2] === 'run') {
       const body = operations.get(op[1]);
       return json(200, { generation: 'gen-1', status: 'exited', exitCode: 0, stdout: 'Task stdout', stderr: '',
-        outputs: body.outputs.map(item => ({ ...item, bytes: output.length, sha256 })) });
+        outputs: body.outputs.filter(item => item.name !== 'missing.txt').map(item => ({ ...item, bytes: output.length, sha256 })) });
     }
     const out = /^\/v1\/operations\/([a-z0-9]+)\/outputs\/(.+)$/.exec(req.url);
     if (out) {
@@ -120,7 +131,7 @@ test('run_container keeps a workspace per Assistant, reads a library input, and 
 
   // The command's output reaches the model, with the delivered file named by its library ID.
   assert.match(result.text, /Task stdout/);
-  assert.ok(result.text.includes(`Delivered 结果.txt (ID ${outputRevision}).`));
+  assert.ok(result.text.includes(`Delivered 结果.txt (revision ${outputRevision}).`));
   assert.deepEqual(result.fileIds, [outputRevision]);
   assert.deepEqual(result.artifacts, [{ resource_id: outputResource, revision_id: outputRevision,
     version: 2, title: '结果.txt', bytes: output.length }]);
@@ -129,11 +140,23 @@ test('run_container keeps a workspace per Assistant, reads a library input, and 
   assert.equal(broker.uploads[0].bytes.toString(), 'library bytes');
   assert.ok(chat.calls.some(call => call.url === '/internal/v1/execution/input/' + inputRevision));
   // Chat receives the exact output declaration and its producing tool.
-  const delivered = chat.calls.find(call => call.url === '/internal/v1/execution/deliver');
-  assert.equal(delivered.headers['x-fairy-file-name'], 'result.txt');
+  const delivered = chat.calls.find(call => call.url === '/internal/v1/execution/batch');
+  assert.match(result.text, /Checked 结果.txt/);
   assert.equal(delivered.headers['x-fairy-file-producer'], 'run_container');
   assert.equal(delivered.headers['x-fairy-file-source'], undefined);
-  assert.deepEqual(JSON.parse(decodeURIComponent(delivered.headers['x-fairy-output'])), declared);
+  const manifest = call => JSON.parse(Buffer.from(call.headers['x-fairy-outputs'], 'base64url'));
+  assert.deepEqual(manifest(delivered)[0].declaration, declared);
+  const deliver = (callId, outputs) => execution.tool.execute({ command: 'true', outputs },
+    { signal: new AbortController().signal, callId }, turn);
+  const count = chat.calls.length;
+  await assert.rejects(deliver('missing', [declared, { name: 'missing.txt' }]), /Missing declared output/);
+  assert.equal(chat.calls.length, count);
+  await assert.rejects(deliver('json', [declared, { name: 'invalid.json' }]), /Invalid JSON.*No files published/);
+  const batch = [declared, { name: 'report.pdf', min_pages: 2, max_pages: 2 }];
+  const many = await deliver('batch', batch);
+  assert.deepEqual(manifest(chat.calls.at(-1)).map(item => item.declaration), batch);
+  assert.deepEqual(many.fileIds, [outputRevision, inputRevision]);
+  assert.equal(chat.calls.length, count + 2);
   await assert.rejects(execution.tool.execute({ command: 'true', outputs: [{ name: 'stale.txt', base_revision_id: inputRevision }] },
     { signal: new AbortController().signal, callId: 'stale' }, turn), /base_revision_id/);
   assert.equal(delivered.headers.authorization, 'Bearer ' + 'x'.repeat(32));
@@ -166,6 +189,8 @@ test('the tool rejects what it will not pass to the broker before any request is
   const exec = { signal: new AbortController().signal, callId: 'call-1' };
   // Unknown arguments, a bad command, a bad time limit, a bad file ID, and a bad output name are all refused at once.
   for (const [args, pattern] of [
+    [{ command: 'ls', outputs: [{ name: 'r.pdf', min_pages: 5, max_pages: 1 }] }, /ordered page limits/],
+    [{ command: 'ls', outputs: [{ name: 'a.txt', allow_empty: 1 }] }, /boolean/],
     [{ command: 'ls', surprise: true }, /arguments declared by run_container/],
     [{ command: '   ' }, /command up to 64 KiB/],
     [{ command: 'ls', timeout_seconds: 0 }, /time limit/],
@@ -316,7 +341,7 @@ test('both native tools register through defineTool with a callable callback whe
       assert.equal(Object.hasOwn(definition.parameters.properties, 'additionalProperties'), false);
       assert.equal(definition.parameters.properties.inputs.items.additionalProperties, false);
       assert.deepEqual(Object.keys(definition.parameters.properties.inputs.items.properties), ['revision_id', 'alias']);
-      assert.deepEqual(Object.keys(definition.parameters.properties.outputs.items.properties), ['name', 'title', 'base_revision_id']);
+      assert.deepEqual(Object.keys(definition.parameters.properties.outputs.items.properties), ['name', 'title', 'base_revision_id', 'allow_empty', 'min_pages', 'max_pages']);
       const parts = definition.output.render({}, { text: 'done', artifacts: [{ revision_id: 'pin' }] });
       assert.match(parts[0].text, /revision_id.*pin/);
       // The callback is top-level, so invocation reaches the product wrapper rather than failing on undefined.

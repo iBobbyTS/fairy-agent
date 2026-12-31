@@ -15,6 +15,9 @@
 !packages/ui/MessageInput.svelte
 !packages/ui/TimeText.svelte
 !packages/ui/time-format.ts
+!packages/ui/schedule.ts
+!packages/ui/ScheduleFields.svelte
+!packages/ui/ScheduleTarget.svelte
 !services/chat/Dockerfile
 !services/chat/package.json
 !services/chat/tsconfig.host.json

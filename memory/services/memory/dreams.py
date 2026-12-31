@@ -1,7 +1,9 @@
 """Durable incremental Dreams. The HTTP layer authenticates roles and validates envelopes."""
 
 import hashlib
+import hmac
 import json
+import secrets
 import re
 import sqlite3
 import threading
@@ -311,22 +313,26 @@ def _visible_rows(db, space, query):
     return dream_rank.choose(rows.values(), query, local=":unit:" in space)
 
 
-def _context(db, spaces, query):
+def _context(db, spaces, query, access=None):
     items, seen = [], set()
     for space in spaces:
         rows = _visible_rows(db, space, query)
         # Whole articles only. External projects share one window.
         budget = _ContextBudget(6800, 6800) if ":unit:" in space else _ContextBudget(3200, 4000)
-        lines = []
+        lines, selected = [], []
         for row in rows:
             line = f"【{row['title']}】{row['content']}"
             if line not in seen and budget.admit(line):
                 lines.append(line)
+                selected.append(row)
                 seen.add(line)
-        if lines:
-            text = "\n".join(lines)
+        grant = access(space, selected) if access else None
+        if lines or (grant and grant["create"]):
+            text = "\n".join(lines) if lines else "(Empty local notebook.)"
             version = (1 << 52) | (int.from_bytes(_digest(text)[:7]) >> 4)
             items.append(dict(id=space, version=version, text=text))
+            if grant:
+                items[-1]["access"] = grant
     return {"dreams": items}
 
 
@@ -348,6 +354,7 @@ class DreamStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.generate = generate
         self.schedule_changed = threading.Event()
+        self._view_key = secrets.token_bytes(32)
         self._lock = threading.Lock()
         self._running = set()
         if self.path.exists() and self.path.stat().st_size:
@@ -379,11 +386,19 @@ class DreamStore:
                 return _change_preferences(db, data, content)
         if operation == "context":
             spaces = _visible(role, data["scope"])
+            if role == "code" and "editable" in data:
+                raise ValueError("invalid operation")
             if role == "ambient":
                 self._other(spaces[-1], spaces[-2])
-            current = data.get("query", "")
             with self._db() as db:
-                return _context(db, spaces, current)
+                if data.get("editable") is True:
+                    return self._editable_context(db, role, data)[0]
+                return _context(db, spaces, data.get("query", ""))
+        if operation == "update-visible" and role in ("chat", "ambient"):
+            with self._db(write=True) as db:
+                self._update_visible(db, role, data)
+            self.schedule_changed.set()
+            return {"ok": True}
         if operation == "ingest":
             with self._db(write=True) as db:
                 queued = self._ingest(db, role, data)
@@ -407,6 +422,53 @@ class DreamStore:
         # Only wake once the new pending inputs and rollups are visible to another connection.
         self.schedule_changed.set()
         return result
+
+    def _editable_context(self, db, role, data):
+        scope, query = data["scope"], data.get("query", "")
+        targets = {}
+
+        def access(space, rows):
+            # Authorize whole admitted rows only, never titles parsed from free-form text.
+            # A public project number is query-relative; keep its real source server-side.
+            local = space == f"{role}:unit:{scope}" or (role == "chat" and scope == "unfiled" and space == "chat:global")
+            create = local and len(rows) == sum(bool(r["content"]) for r in _state(db, space))
+            editable = {r["title"]: r for r in rows if not r["timeline"]}
+            if not editable and not create:
+                return None
+            targets[space] = editable
+            identity = [role, scope, query, space, create,
+                        [(r["id"], r["title"], r["at"], r["content"]) for r in rows]]
+            proof = hmac.new(self._view_key, json.dumps(identity).encode(), "sha256").hexdigest()
+            return dict(proof=proof, titles=list(editable), create=create)
+
+        return _context(db, _visible(role, scope), query, access), targets
+
+    def _update_visible(self, db, role, data):
+        # Repeat selection under the write lock: no list API, no client-supplied source ID,
+        # and no overwrite after a content change, projection reorder or delete/recreate.
+        context, targets = self._editable_context(db, role, data)
+        space, title, action = data["space"], data["title"], data["action"]
+        grant = next((v.get("access") for v in context["dreams"] if v["id"] == space), None)
+        if not grant or not hmac.compare_digest(grant["proof"].encode(), data["proof"].encode()):
+            raise ValueError("unavailable view")
+        row = targets[space].get(title)
+        if row:
+            change = dict(space=row["space"], id=row["id"])
+        elif action == "save" and grant["create"]:
+            # main may be an empty reserved slot. Normalized aliases cannot replace a page.
+            prior = _lookup(db, space, topics.validate_title(title))
+            if prior and (prior["content"] or title != "main"):
+                raise ValueError("unavailable title")
+            change = dict(space=space, title=title)
+        else:
+            raise ValueError("unavailable title")
+        if action in ("save", "correct"):
+            change.update(action="save", content=data.get("content"))
+        elif action == "forget":
+            change.update(action="forget")
+        else:
+            raise ValueError("invalid action")
+        self._update(db, change)
 
     def _project(self, operation, data):
         space = "code:unit:" + data["scope"]

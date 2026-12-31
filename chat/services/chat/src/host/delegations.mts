@@ -1,5 +1,6 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
+import { handoffRequest, exchangeHandoff, type ReplyMode, type HandoffState } from '../../../../packages/runtime/handoff.mjs';
 import { chatData } from './chat-data.mjs';
 import { deadline } from './deadline.mjs';
 import { HttpError, type RequestBody } from './http.mjs';
@@ -23,16 +24,16 @@ type ChatRef = { threadId: string; branchId: string };
 type Source = { module: 'chat' | 'ambient'; threadId?: string; branchId?: string; assistantId?: string; runId?: string };
 export type Target = { module: 'ambient'; assistantId: string } |
   { module: 'code'; deviceId: string; workspaceId: string; sessionId?: string };
-type Request = { requestId: string; source: Source; target: Target | (ChatRef & { module: 'chat'; mode: 'notice' | 'request' }); instruction: string };
-type State = 'queued' | 'accepted' | 'running' | 'waiting_input' | 'completed' | 'failed' | 'cancelled';
-type Receipt = { requestId: string; state: State; href?: string; detail?: string };
+type Request = { replyMode?: ReplyMode; requestId: string; source: Source; target: Target | (ChatRef & { module: 'chat'; mode: 'notice' | 'request' }); instruction: string };
+type State = HandoffState | 'delivered';
+type Receipt = { requestId: string; state: State; href?: string; detail?: string; summary?: string };
 type Entry = { request: Request; receipt: Receipt; direction: 'in' | 'out'; nextAt: number; attempts: number; notified?: boolean; newThread?: boolean;
   options?: DeliveryOptions };
 // What a scheduled task fixes for every chat it starts, and the task name a delivery can mention.
 export type ThreadOpening = { title: string; organization: 'none' | 'group' | 'project'; collectionId?: string };
-export type DeliveryOptions = { opening?: ThreadOpening; name?: string };
+export type DeliveryOptions = { opening?: ThreadOpening; name?: string; scheduled?: true };
 const terminal = new Set<State>(['completed', 'failed', 'cancelled']);
-const states = new Set<State>(['queued', 'accepted', 'running', 'waiting_input', ...terminal]);
+
 
 export function internalAuthorized(header: string | undefined, token: string | undefined) {
   if (!token || !header) return false;
@@ -85,16 +86,11 @@ function remoteUrl(raw: string | undefined) {
   return url;
 }
 
-function href(value: unknown) {
-  if (typeof value !== 'string') return;
-  const relative = value.startsWith('/#') ? value.slice(1) : value;
-  return /^#(?:chat|ambient|code)\/[A-Za-z0-9_/?=&%-]{1,400}$/.test(relative) ? relative : undefined;
-}
-
 export function createDelegations(home: string, callbacks: {
   point(threadId: string, branchId?: string): ChatRef;
   deliver(input: Request & { target: ChatRef & { module: 'chat'; mode: 'notice' | 'request' } }, create: boolean, report: (state: 'running' | 'waiting_input') => void,
-    options: DeliveryOptions | undefined, signal: AbortSignal): Promise<State>;
+    options: DeliveryOptions | undefined, signal: AbortSignal): Promise<State | { state: State; summary?: string }>;
+  changed?(where: ChatRef): void;
   notice(where: ChatRef, requestId: string, text: string): Promise<void>;
 }, env = process.env, fetcher = fetch) {
   const token = env.FAIRY_INTEROP_TOKEN;
@@ -120,6 +116,10 @@ export function createDelegations(home: string, callbacks: {
     data.write('items', next);
     entries = next;
     index(entry);
+    if (entry.direction === 'out') {
+      const { threadId, branchId } = entry.request.source;
+      if (threadId && branchId) callbacks.changed?.({ threadId, branchId });
+    }
   };
   for (const entry of Object.values(entries)) {
     index(entry);
@@ -156,10 +156,13 @@ export function createDelegations(home: string, callbacks: {
     if (mode !== 'notice' && mode !== 'request') throw new HttpError(400, 'Choose a notice or request.');
     const instruction = instructionText(input.instruction);
     const options = deliveryOptions(target);
+    if (target.scheduled === true) options.scheduled = true;
+    const replyMode = input.replyMode ?? 'none';
+    if (replyMode !== 'summary' && replyMode !== 'status' && replyMode !== 'none') throw new HttpError(400, 'Invalid Chat reply mode.');
     const old = Object.hasOwn(entries, requestId) ? entries[requestId] : undefined;
     const existing = old?.request.target;
     if (old) {
-      if (old.direction !== 'in' || old.request.source.assistantId !== sender || old.request.source.runId !== runId ||
+      if (old.direction !== 'in' || old.request.replyMode !== replyMode || old.request.source.assistantId !== sender || old.request.source.runId !== runId ||
           existing?.module !== 'chat' || existing.mode !== mode || old.request.instruction !== instruction ||
           (target.threadId === undefined) !== Boolean(old.newThread) ||
           (target.threadId !== undefined && existing.threadId !== target.threadId) ||
@@ -172,7 +175,7 @@ export function createDelegations(home: string, callbacks: {
     if (target.threadId === undefined && target.branchId !== undefined) throw new HttpError(400, 'A branch requires a Chat thread.');
     const point = target.threadId === undefined ? { threadId: randomUUID(), branchId: randomUUID() }
       : callbacks.point(identifier(target.threadId), target.branchId === undefined ? undefined : identifier(target.branchId));
-    const request: Request = { requestId, source: { module: 'ambient', assistantId: sender, runId },
+    const request: Request = { requestId, replyMode, source: { module: 'ambient', assistantId: sender, runId },
       target: { ...point, module: 'chat', mode }, instruction };
     const receipt: Receipt = { requestId, state: 'queued', href: '#chat/' + point.threadId + '/' + point.branchId };
     commit({ request, receipt, direction: 'in', nextAt: 0, attempts: 0, newThread: target.threadId === undefined, options });
@@ -189,7 +192,8 @@ export function createDelegations(home: string, callbacks: {
     if (renewed) return renewed.receipt;
     const requestId = randomUUID();
     const receipt: Receipt = { requestId, state: 'queued' };
-    commit({ request: { requestId, source: { module: 'chat', ...source }, target, instruction }, receipt,
+    const request = handoffRequest({ module: 'chat' as const, ...source }, target, requestId, instruction, env.FAIRY_HANDOFF_REPLIES);
+    commit({ request, receipt,
       direction: 'out', nextAt: 0, attempts: 0 });
     schedule();
     return receipt;
@@ -214,20 +218,18 @@ export function createDelegations(home: string, callbacks: {
       }
       return;
     }
-    const base = '/internal/v1/delegations';
     try {
-      const value = entry.attempts === 0 || entry.receipt.state === 'queued' ? await remote(target.module, base, request, signal)
-        : await remote(target.module, base + '/' + request.requestId + (target.module === 'code' ? '?deviceId=' + encodeURIComponent(target.deviceId) : ''), undefined, signal);
-      const state = value.state as State;
-      if (value.requestId !== request.requestId || !states.has(state)) throw new Error('Invalid Fairy receipt.');
-      commit({ ...entry, receipt: { requestId: request.requestId, state, href: href(value.href) ?? entry.receipt.href,
-        detail: typeof (value.detail ?? value.error) === 'string' ? String(value.detail ?? value.error).slice(0, 500) : undefined },
-        attempts: entry.attempts + 1, nextAt: Date.now() + (terminal.has(state) ? 0 : 4000) });
+      const result = await exchangeHandoff(request, entry.attempts > 0 && entry.receipt.state !== 'queued',
+        (path, body) => remote(target.module, path, body, signal));
+      const { state } = result;
+      const delivered = request.replyMode === 'none';
+      commit({ ...entry, receipt: { requestId: request.requestId, state: delivered && !terminal.has(state) ? 'delivered' : state, href: result.href ?? entry.receipt.href, detail: result.error },
+        notified: delivered, attempts: entry.attempts + 1, nextAt: Date.now() + (terminal.has(state) ? 0 : 4000) });
     } catch (error) {
       if (signal.aborted) return;
       const status = error instanceof HttpError ? error.status : 503;
       const permanent = [400, 401, 403, 404, 409, 422].includes(status);
-      commit({ ...entry, receipt: { ...entry.receipt, ...(permanent && { state: 'failed' }),
+      commit({ ...entry, notified: permanent && request.replyMode === 'none', receipt: { ...entry.receipt, ...(permanent && { state: 'failed' }),
         detail: permanent ? 'The destination rejected the delegation (HTTP ' + status + ').' : 'Waiting for the destination to become available.' },
       attempts: entry.attempts + 1, nextAt: Date.now() + (permanent ? 0 : Math.min(60_000, 2000 * 2 ** Math.min(entry.attempts, 5))) });
     }
@@ -246,12 +248,14 @@ export function createDelegations(home: string, callbacks: {
   async function deliverIncoming(entry: Entry, signal: AbortSignal) {
     const { request } = entry;
     const { requestId, target } = request;
-    const update = (state: State, detail?: string, nextAt = 0) => commit({ ...entry, nextAt, receipt: { ...entry.receipt, state, detail } });
+    const update = (state: State, detail?: string, nextAt = 0, summary?: string) => commit({ ...entry, nextAt, receipt: { ...entry.receipt, state, detail, summary } });
     let state: State;
     try {
       if (target.module !== 'chat') throw new Error('Invalid inbound target.');
-      state = await callbacks.deliver({ ...request, target }, Boolean(entry.newThread),
+      const result = await callbacks.deliver({ ...request, target }, Boolean(entry.newThread),
         value => { if (entries[requestId].receipt.state !== value) update(value); }, entry.options, signal);
+      if (typeof result !== 'string') { update(result.state, undefined, 0, result.summary); return; }
+      state = result;
     } catch {
       if (!signal.aborted || entries[requestId].receipt.state !== 'queued') update('failed', 'Chat could not deliver the task.');
       return;
@@ -289,6 +293,12 @@ export function createDelegations(home: string, callbacks: {
 
   return {
     enabled: Boolean(token), ambient: Boolean(upstreams.ambient && credentials.ambient), code: Boolean(upstreams.code && credentials.code), accept, enqueue,
+    list(source: ChatRef) {
+      return Object.values(entries).filter(({ direction, request }) => direction === 'out' &&
+        request.source.threadId === source.threadId && request.source.branchId === source.branchId)
+        .slice(-50).reverse().map(({ request, receipt }) => ({ ...receipt, target: request.target,
+          replyMode: request.replyMode, instruction: request.instruction.slice(0, 240) }));
+    },
     get(id: string, source?: ChatRef) {
       if (!Object.hasOwn(entries, id)) return;
       const entry = entries[id];

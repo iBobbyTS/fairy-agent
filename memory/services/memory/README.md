@@ -1,6 +1,6 @@
 # Dream service
 
-The service is a single-owner private backend. Set at least one of `DREAM_CHAT_TOKEN`, `DREAM_AMBIENT_TOKEN` and `DREAM_CODE_TOKEN`. Use distinct random bearer tokens of at least 24 characters each; omit unused roles. Startup fails if no role is configured. Only Chat has cross-space topic management access. Chat and Ambient share a separate, revision-checked consolidation preference via `POST /v1/dream/preferences`. Code cannot read or write it.
+The service is a single-owner private backend. Set at least one of `DREAM_CHAT_TOKEN`, `DREAM_AMBIENT_TOKEN` and `DREAM_CODE_TOKEN`. Use distinct random bearer tokens of at least 24 characters each; omit unused roles. Startup fails if no role is configured. Only Chat has unrestricted owner topic management access. Interactive Chat and Ambient use `update-visible` with a host-only proof from the current `context` response; neither the proof nor a backing project ID belongs in the model prompt. Chat and Ambient share a separate, revision-checked consolidation preference via `POST /v1/dream/preferences`. Code cannot read or write it.
 
 `GET /health` is an unauthenticated liveness check returning `{"ok":true}`. It does not contact the model. All Dream operations use authenticated JSON `POST` requests under `/v1/dream/`. Management lists return the full matching set of topics without pagination. See the [HTTP contract](../../../platform-docs/docs/dream-interface.md).
 

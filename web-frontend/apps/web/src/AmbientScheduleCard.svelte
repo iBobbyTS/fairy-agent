@@ -38,7 +38,7 @@
   const heading = $derived(schedule.action === 'created' ? t('created') : schedule.action === 'edited' ? t('edited') : t('deleted'));
   const where = $derived.by(() => {
     if (schedule.action === 'deleted') return t('noLongerRuns');
-    if (!schedule.enabled) return t('paused');
+
     const target = schedule.target;
     if (target.module === 'ambient') {
       if (!target.assistantId || target.assistantId === assistantId) return t('runsHere');
@@ -59,8 +59,9 @@
     <span class="card-icon"><Icon name="tasks" /></span>
     <strong>{heading}：{schedule.name}</strong>
   </div>
-  <small>{where}</small>
+  <small>{schedule.owner === 'chat' ? 'Chat' : 'Ambient'} · {where}</small>
   <small>{describeSchedule($language, schedule.schedule)}</small>
+  {#if schedule.action !== 'deleted' && !schedule.enabled}<small>{t('paused')}</small>{/if}
   {#if schedule.action !== 'deleted' && schedule.enabled && schedule.nextRunAt}<small>{t('nextRun')} · <TimeText value={schedule.nextRunAt} timeZone={schedule.schedule.timeZone} locale={$language} /></small>{/if}
   <span class="card-task">{schedule.task}</span>
 </div>

@@ -2417,6 +2417,56 @@ try {
     await panelAmbient.close();
   }
 
+  if (chatPanel) {
+    const scheduled = await browser.newPage({viewport: {width: 360, height: 760}, locale: 'zh-CN'});
+    try {
+      const schedule = {unit: 'month', monthMode: 'weekday', ordinal: -1, weekday: 7, interval: 2,
+        startDate: '2027-01-01', time: '09:00', timeZone: 'America/Edmonton'};
+      const remote = {id: 'shared', owner: 'ambient', assistantId: 'a1', target: {kind: 'ambient', assistantId: 'a1'},
+        name: '月报', prompt: '整理报告', enabled: true, schedule, nextRunAt: Date.parse('2027-01-31T16:00:00Z'),
+        runs: [{id: 'send', status: 'delivered', detail: '已发送到助理', startedAt: Date.parse('2026-11-29T16:00:00Z')}]};
+      const local = {...remote, owner: 'chat', assistantId: undefined, name: '本地月报'};
+      const changes = [];
+      await scheduled.route('**/api/ambient/assistants', route => route.fulfill({json: {assistants: [{id: 'a1', name: 'Ava'}]}}));
+      await scheduled.route('**/api/chat/tasks/all', route => route.fulfill({json: {tasks: [local, remote], events: []}}));
+      await scheduled.route('**/api/chat/tasks/preview', route => route.fulfill({json: {occurrences: ['2027-01-31T16:00:00Z']}}));
+      await scheduled.route('**/api/chat/tasks/ambient/shared', route => {
+        assert.equal(route.request().method(), 'PATCH');
+        changes.push(route.request().postDataJSON());
+        remote.schedule = changes[0].schedule;
+        return route.fulfill({json: remote});
+      });
+      await scheduled.route('**/__portal/chat.js', route => route.fulfill({contentType: 'text/javascript', body: chatPanel}));
+      await scheduled.goto(origin + '/#settings/tasks');
+      await scheduled.getByText('月报', {exact: true}).click();
+      await scheduled.getByText('已发送到助理', {exact: true}).waitFor();
+      await scheduled.getByRole('button', {name: '编辑', exact: true}).click();
+      const form = scheduled.locator('.task-panel form');
+      assert.equal(await form.getByRole('combobox', {name: '次序'}).inputValue(), '-1');
+      const units = form.getByRole('combobox', {name: '重复单位'});
+      assert.equal(await units.locator('option').count(), 7);
+      await units.selectOption('week');
+      const save = form.getByRole('button', {name: '保存', exact: true});
+      assert.ok(await save.isDisabled());
+      await form.getByRole('checkbox', {name: '星期日'}).check();
+      await form.locator('.preview time').waitFor();
+      const zone = form.getByRole('combobox', {name: '时区'});
+      await zone.fill('Invalid/Zone');
+      await form.getByText('请选择有效的时区。').waitFor();
+      assert.ok(await zone.evaluate(node => !node.checkValidity()));
+      await zone.fill('America/Edmonton');
+      await form.locator('.preview time').waitFor();
+      assert.ok(await form.evaluate(node => node.scrollWidth <= node.clientWidth));
+      await save.click();
+      await form.waitFor({state: 'detached'});
+      assert.deepEqual(changes[0].target, {kind: 'ambient', assistant_id: 'a1'});
+      assert.deepEqual(changes[0].schedule, {unit: 'week', interval: 2, time: '09:00',
+        timeZone: 'America/Edmonton', startDate: '2027-01-01', weekdays: [7]});
+    } finally {
+      await scheduled.close();
+    }
+  }
+
   // A scheduled task the model saved is a card in the Ambient conversation: the task, its schedule, where it runs
   // and whether it still runs. The triggers panel names where a task runs, and offers the chats, groups and projects
   // of Chat for a task that runs there; what it sends names the place it chose.
@@ -2433,18 +2483,25 @@ try {
       {id: 'u1', role: 'user', createdAt: '2026-12-11T09:00:00Z', text: 'Set up the morning brief'},
       {id: 's1', role: 'assistant', createdAt: '2026-12-11T09:00:01Z', text: '', schedule: scheduleCard},
       {id: 's2', role: 'assistant', createdAt: '2026-12-11T09:00:02Z', text: '', schedule: deletedCard},
+      {id: 'd1', role: 'assistant', createdAt: '2026-12-11T09:00:03Z', text: '', delegation:
+        {requestId: 'analysis', target: {module: 'chat'}, state: 'completed', instruction: 'Review results', href: '/#chat/abc/def'}},
+      {id: 'd2', role: 'assistant', createdAt: '2026-12-11T09:00:04Z', text: '', delegation:
+        {requestId: 'work', target: {module: 'code', workspaceId: 'camera'}, state: 'running', href: '#code/mac1/s1'}},
+      {id: 'd3', role: 'assistant', createdAt: '2026-12-11T09:00:05Z', text: '', delegation:
+        {requestId: 'untrusted', target: {module: 'code'}, state: 'failed', href: 'https://example.invalid'}},
     ]}}));
     // As the service does, a saved rule is listed again with its ID and its next run.
     const savedRules = [];
-    await schedulePage.route('**/api/ambient/assistants/a1/rules', route => {
-      if (route.request().method() !== 'POST') return route.fulfill({json: {rules: savedRules}});
-      const body = JSON.parse(route.request().postData() ?? 'null');
+    await schedulePage.route('**/api/ambient/schedules/all', route => route.fulfill({json: {tasks: savedRules, events: []}}));
+    await schedulePage.route('**/api/ambient/schedules/preview', route => route.fulfill({json: {occurrences: [scheduleCard.nextRunAt]}}));
+    await schedulePage.route('**/api/ambient/schedules/ambient', route => {
+      const body = route.request().postDataJSON();
       ruleSaves.push(body);
-      const target = body.target.thread_id ? {module: 'chat', threadId: body.target.thread_id}
-        : {module: 'chat', newChat: {title: body.target.title, organization: body.target.organization, collectionId: body.target.collection_id}};
-      const rule = {...body, target, id: 'task-' + ruleSaves.length, nextRunAt: '2026-12-12T16:00:00.000Z'};
+      const target = body.target.thread_id ? {kind: 'thread', threadId: body.target.thread_id}
+        : {kind: 'new_chat', title: body.target.title, organization: body.target.organization, collectionId: body.target.collection_id};
+      const rule = {...body, target, owner: 'ambient', runs: [], id: 'task-' + ruleSaves.length, nextRunAt: Date.parse(scheduleCard.nextRunAt)};
       savedRules.unshift(rule);
-      return route.fulfill({status: 201, json: {rule}});
+      return route.fulfill({status: 201, json: rule});
     });
     // The chats and the collections come from Chat, through the routes the Portal already exposes.
     await schedulePage.route(url => url.pathname === '/api/chat/threads' && url.searchParams.has('limit'), route =>
@@ -2461,6 +2518,9 @@ try {
       await schedulePage.goto(origin + '/#ambient/a1');
       const cards = schedulePage.locator('.ambient-schedule-card');
       await cards.first().waitFor();
+      const jumps = schedulePage.locator('.ambient-handoff a');
+      assert.deepEqual(await jumps.evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))), ['#chat/abc/def', '#code/mac1/s1']);
+      await schedulePage.locator('.ambient-handoff').getByText('camera', {exact: true}).waitFor();
       assert.equal(await cards.count(), 2);
       // The card names the project the task is filed in, which it reads from Chat.
       await cards.nth(0).getByText('filed in the project “Apollo”').waitFor();
@@ -2481,8 +2541,9 @@ try {
       // Two tasks with the same title and task read apart in the list when they are filed in different projects
       // or groups. One whose project is gone keeps what remains of its ID, so that it stays apart as well.
       const cadence = {...scheduleCard.schedule};
-      const filed = (id, organization, collectionId, enabled) => ({id, type: 'schedule', task: 'Same wording', enabled, schedule: cadence,
-        target: {module: 'chat', newChat: {title: '周报', organization, collectionId}}, nextRunAt: enabled ? scheduleCard.nextRunAt : null});
+      const filed = (id, organization, collectionId, enabled) => ({id, name: id, prompt: 'Same wording', enabled, schedule: cadence,
+        owner: 'ambient', assistantId: 'a1', runs: [], target: {kind: 'new_chat', title: '周报', organization, collectionId},
+        nextRunAt: enabled ? Date.parse(scheduleCard.nextRunAt) : null});
       savedRules.push(filed('task-gone', 'project', 'project-9', false), filed('task-misc', 'group', 'group-1', true),
         filed('task-apollo', 'project', 'project-1', true));
 
@@ -2503,7 +2564,8 @@ try {
       await form.getByRole('button', {name: 'Save'}).click();
       await schedulePage.waitForFunction(() => document.querySelectorAll('form.setting-form').length === 0);
       assert.equal(ruleSaves.length, 1);
-      assert.deepEqual(ruleSaves[0].target, {module: 'chat', thread_id: 'c1-1111-4111-8111-111111111111'});
+      assert.equal(ruleSaves[0].assistantId, 'a1');
+      assert.deepEqual(ruleSaves[0].target, {kind: 'thread', thread_id: 'c1-1111-4111-8111-111111111111'});
       // The saved task is listed with where it runs, by the title of the chat.
       await schedulePage.getByText('Runs in the chat “Release planning”').waitFor();
 
@@ -2520,7 +2582,7 @@ try {
       await form.getByRole('button', {name: 'Save'}).click();
       await schedulePage.waitForFunction(() => document.querySelectorAll('form.setting-form').length === 0);
       assert.equal(ruleSaves.length, 2);
-      assert.deepEqual(ruleSaves[1].target, {module: 'chat', title: 'Rollup', organization: 'project', collection_id: 'project-1'});
+      assert.deepEqual(ruleSaves[1].target, {kind: 'new_chat', title: 'Rollup', organization: 'project', collection_id: 'project-1'});
       await schedulePage.getByText('A new chat “Rollup” every run, filed in the project “Apollo”').waitFor();
       await schedulePage.getByRole('button', {name: 'Edit', exact: true}).first().click();
       assert.equal(await where.inputValue(), 'new_chat');
@@ -2528,6 +2590,31 @@ try {
       await schedulePage.waitForFunction(() => document.querySelector('form.setting-form option[value="project-1"]')?.selected);
       assert.equal(await form.getByRole('combobox', {name: 'Project', exact: true}).inputValue(), 'project-1');
       await form.getByRole('button', {name: 'Cancel'}).click();
+
+      // Ownership, not the destination, selects the edit and history routes. Both services may use the same ID.
+      const remote = {...savedRules[0], owner: 'chat', name: 'Chat report', assistantId: undefined,
+        runs: [{id: 'delivery', status: 'delivered', startedAt: Date.parse(scheduleCard.nextRunAt), detail: 'Report delivered'}]};
+      savedRules.unshift(remote);
+      const changes = [];
+      await schedulePage.route('**/api/ambient/schedules/chat/' + remote.id, route => {
+        if (route.request().method() === 'PATCH') {
+          changes.push(route.request().postDataJSON());
+          remote.schedule = changes[0].schedule;
+        }
+        return route.fulfill({json: remote});
+      });
+      await schedulePage.reload();
+      await schedulePage.getByText('Chat report', {exact: true}).waitFor();
+      await schedulePage.getByRole('button', {name: 'Run history'}).first().click();
+      await schedulePage.getByText('Report delivered', {exact: true}).waitFor();
+      await schedulePage.getByRole('button', {name: 'Edit', exact: true}).first().click();
+      await form.getByRole('combobox', {name: 'Repeat unit'}).selectOption('once');
+      assert.equal(await form.getByRole('spinbutton', {name: 'Repeat every'}).count(), 0);
+      await form.locator('.preview time').waitFor();
+      await form.getByRole('button', {name: 'Save'}).click();
+      await form.waitFor({state: 'detached'});
+      assert.equal(changes[0].schedule.unit, 'once');
+      assert.equal(changes[0].target.collection_id, 'project-1');
       await schedulePage.route('**/api/ambient/assistants/a1/delegations', route => route.fulfill({json: {delegations: [
         {requestId: 'd1', state: 'completed', target: {module: 'code'}, href: '#code/mac1/s1'},
         {requestId: 'd2', state: 'completed', target: {module: 'chat'}, href: '/#chat/abc/def'},

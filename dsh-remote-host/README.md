@@ -17,6 +17,12 @@ The output is `dsh-cloudflare-registry-<version>.tgz`. GitHub Actions also packa
 
 Update the version in [the plugin manifest](integrations/dsh/plugin/package.json) when editing the plugin. Run `npm run build:plugin` to regenerate its checked-in JavaScript.
 
+## Private Code delegation
+
+Use plugin 0.9.0 or newer on each destination. A workspace lists only non-archived session IDs and titles. Different sessions may run concurrently; a busy session returns a retryable error. Retrying with the same request ID checks the original receipt and never prompts the agent again after admission.
+
+Only `replyMode: "resume"` from Ambient returns the final public text of the matching completed turn. A turn mixed with another human prompt, interrupted, or lacking a clear final text cannot supply a resume answer. The device keeps private receipts in `delegations.json` beside the registry, and full resume answers in `delegations.json.answers/` for retries. Protect these files as conversation data: visible model replies may themselves contain sensitive information. Keep both together when backing up or restoring the device.
+
 ## Optional Code Dream integration
 
 Set `FAIRY_DREAM_URL` (origin only) and `FAIRY_DREAM_TOKEN` (the Code credential) in the **Desktop Host** environment on each participating computer, not the browser or the bridge. Both are required. Use HTTPS; HTTP is restricted to loopback or trusted private IPv4 addresses. Redirects are not followed. The Host sends filtered messages to `/v1/dream/ingest` and reads the current project view from `/v1/dream/context`. The central model maintains the goals and timeline, not the project introduction or navigation.

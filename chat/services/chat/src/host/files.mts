@@ -223,6 +223,9 @@ export function createFiles(directory: string, store: AttachmentStore, catalog: 
         throw error;
       }
     },
+    readStaged(ref: FileAttachmentRef, signal: AbortSignal) {
+      return store.readFileStream(ref, signal);
+    },
     stageOutput(name: string, data: AsyncIterable<Buffer>, signal: AbortSignal) {
       return store.saveFileStream({ name, data, signal });
     },

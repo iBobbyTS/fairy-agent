@@ -97,6 +97,9 @@ function jsonError(status: number, code: string, headers?: Record<string, string
 function ambientMethods(path: string) {
   if (path === '/models' || path === '/sources' || path === '/sources/conversations') return ['GET'];
   if (path === '/schedules/preview') return ['POST'];
+  if (path === '/schedules/all') return ['GET'];
+  if (/^\/schedules\/(?:chat|ambient)$/.test(path)) return ['POST'];
+  if (/^\/schedules\/(?:chat|ambient)\/[\w-]+$/.test(path)) return ['GET', 'PATCH', 'DELETE'];
   if (path === '/assistants') return ['GET', 'POST'];
   if (/^\/assistants\/[\w-]+$/.test(path)) return ['GET', 'PATCH', 'DELETE'];
   if (/^\/assistants\/[\w-]+\/delegations$/.test(path)) return ['GET'];

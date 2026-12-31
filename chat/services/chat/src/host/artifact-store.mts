@@ -202,7 +202,7 @@ export function createArtifactStore(path: string, now = Date.now) {
     work: () => WriteResult): WriteResult {
     const op = input.operationId;
     if (op === undefined) return atomic(work);
-    if (typeof op !== 'string' || !(fileIdPattern.test(op) || (actor === 'ambient' && /^[a-f0-9]{64}$/.test(op)))) {
+    if (typeof op !== 'string' || !(fileIdPattern.test(op) || (actor !== 'user' && /^[a-f0-9]{64}$/.test(op)))) {
       throw new HttpError(400, 'Invalid document operation.');
     }
     const { editSessionId, saveKind, baseRevisionId, revisionId, title, markdown } = input;

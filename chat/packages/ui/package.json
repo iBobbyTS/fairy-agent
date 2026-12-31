@@ -9,6 +9,9 @@
     "./MessageInput.svelte": "./MessageInput.svelte",
     "./TimeText.svelte": "./TimeText.svelte",
     "./time-format.ts": "./time-format.ts",
+    "./schedule.ts": "./schedule.ts",
+    "./ScheduleFields.svelte": "./ScheduleFields.svelte",
+    "./ScheduleTarget.svelte": "./ScheduleTarget.svelte",
     "./composer.css": "./composer.css",
     "./sidebar.css": "./sidebar.css"
   }

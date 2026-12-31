@@ -7,6 +7,7 @@
   import '@agent/ui/sidebar.css';
   import SettingsLayout from './SettingsLayout.svelte';
   import PageHeader from './PageHeader.svelte';
+  import AmbientPreset from './AmbientPreset.svelte';
   import {assistantSettingsPages} from './settings/assistant.ts';
   import SettingsActions from './settings/SettingsActions.svelte';
   import SettingsField from './settings/SettingsField.svelte';
@@ -30,13 +31,7 @@
     active: boolean; assistantId: string; desktop: boolean; panelOpen?: boolean; settings?: string;
     onSelect: (id: string) => void; onTitle: (title: string) => void;
   } = $props();
-  interface Delegation {
-    requestId: string;
-    state: string;
-    href?: string;
-    error?: string;
-    target: {module: 'chat' | 'code'; threadId?: string; deviceId?: string};
-  }
+  import type {Delegation} from './ambient-api.ts';
   let assistants = $state<Assistant[]>([]);
   let messages = $state<AssistantMessage[]>([]);
   let delegations = $state<Delegation[]>([]);
@@ -56,6 +51,7 @@
   let editing = $state(false);
   let ruleEditing = $state<string | null>(null);
   let rulesPanel = $state<ReturnType<typeof AmbientRules>>();
+  let preset = $state<import('./ambient-api.ts').AssistantPreset>('personal');
   let newName = $state('');
   let instruction = $state('');
   let loading = $state(true);
@@ -253,6 +249,7 @@
 
   function startAssistant() {
     error = '';
+    preset = 'personal';
     newName = '';
     instruction = '';
     editing = true;
@@ -265,7 +262,7 @@
     error = '';
     try {
       const result = await requestJson<{assistant: Assistant}>('/api/ambient/assistants',
-        'POST', {name: newName.trim(), instruction: instruction.trim()});
+        'POST', {name: newName.trim(), preset, instruction: instruction.trim()});
       await getAssistants();
       editing = false;
       onSelect(result.assistant.id);
@@ -599,6 +596,18 @@
                   <MarkdownText text={message.text} />
                 {:else if message.text}<p>{message.text}</p>
                 {:else if message.pending}<p class="ambient-muted" role="status">{t('working')}</p>{/if}
+                {#if message.delegation}
+                  {@const item = message.delegation}
+                  {@const href = followupLink(item)}
+                  <div class="ambient-handoff">
+                    <strong>{t(item.target.module === 'code' ? 'code' : 'chat')}</strong>
+                    {#if item.target.workspaceId}<span>{item.target.workspaceId}</span>{/if}
+                    <span>{ambientStatus($language, item.state)}</span>
+                    {#if href}<a {href}>{t(item.target.module === 'code' ? 'openCode' : 'openChat')} ↗</a>{/if}
+                  </div>
+                  {#if item.instruction}<p class="ambient-muted">{item.instruction.slice(0, 160)}</p>{/if}
+                  {#if item.error}<p role="alert">{ambientErrorMessage($language, item.error)}</p>{/if}
+                {/if}
                 {#if message.schedule}<AmbientScheduleCard schedule={message.schedule} assistantId={selected.id} />{/if}
                 {#each message.artifacts ?? [] as artifact}
                   {@const label = translate($language, artifactText[artifact.kind])}
@@ -701,6 +710,8 @@
                 {@const href = followupLink(item)}
                 <SettingsSection surface title={(t(item.target.module === 'code' ? 'code' : 'chat')) + (item.target.deviceId ? ' · ' + item.target.deviceId : '')}>
                   {#snippet actions()}<span class="setting-hint">{ambientStatus($language, item.state)}</span>{/snippet}
+                  {#if item.instruction}<p class="setting-hint">{item.instruction}</p>{/if}
+                  {#if item.target.workspaceId}<p class="setting-hint">{item.target.workspaceId}</p>{/if}
                   {#if item.error}<p class="setting-feedback">{ambientErrorMessage($language, item.error)}</p>{/if}
                   {#if href}<a {href}>{t(item.target.module === 'code' ? 'openCode' : 'openChat')}</a>{/if}
                 </SettingsSection>
@@ -723,7 +734,8 @@
       <form class="setting-form" onsubmit={saveAssistant}>
         <h2 id="assistant-editor-title">{t('newAssistant')}</h2>
         <SettingsField label={t('name')}><input type="text" bind:value={newName} required maxlength="120" /></SettingsField>
-        <SettingsField label={t('instructions')}>
+        <AmbientPreset bind:value={preset} disabled={pending} />
+      <SettingsField label={t('instructions')}>
           <textarea rows="5" maxlength="8000" bind:value={instruction}
             placeholder={t('instructionsPlaceholder')}></textarea>
         </SettingsField>
@@ -756,6 +768,8 @@
 {/if}
 
 <style>
+  .ambient-handoff { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .8rem; overflow-wrap: anywhere; }
+  .ambient-handoff a { color: inherit; }
   .ambient-artifact {
     display: flex;
     align-items: center;

@@ -13,7 +13,7 @@ const request = {
   target: { module: 'code', deviceId: 'mac1', workspaceId: 'work' }, instruction: 'Run the project tests.',
 };
 
-function fixture(fetch) {
+function fixture(fetch, pc) {
   const calls = [];
   const env = {
     APP_HOST: new URL(portal).host,
@@ -22,6 +22,7 @@ function fixture(fetch) {
     FAIRY_CODE_TOKEN: token,
     MAC1: { fetch(url, init) { calls.push({ url: new URL(url), init }); return fetch(url, init); } },
     BRIDGE_KEY_MAC1: 'private-mac-key',
+    ...(pc && { PC1: { fetch: pc }, BRIDGE_KEY_PC1: 'private-pc-key' }),
   };
   return {
     calls,
@@ -69,6 +70,45 @@ test('valid requests use the configured bridge key, return the exact Code sessio
   const receipt = await f.call(`${path}/${request.requestId}?deviceId=mac1`);
   assert.equal((await receipt.json()).state, 'completed');
   assert.equal(f.calls[2].url.searchParams.get('requestId'), request.requestId);
+});
+
+test('concurrent device receipts preserve exact links, complete resume answers and no other message data', async () => {
+  const text = '  中文结果\n'.repeat(10000);
+  const fixtureResponse = (device, init) => {
+    assert.equal(init.headers['x-dsh-bridge-key'], device === 'mac1' ? 'private-mac-key' : 'private-pc-key');
+    if (init.body) assert.equal(JSON.parse(init.body).replyMode, 'resume');
+    return Response.json({ requestId: request.requestId, state: 'completed', sessionId: 'sess-' + device,
+      replyMode: 'resume', finalAnswer: text + device, reasoning: 'private', stream: ['private'] });
+  };
+  const f = fixture((_url, init) => fixtureResponse('mac1', init), (_url, init) => fixtureResponse('pc1', init));
+  await Promise.all(['mac1', 'pc1'].map(async deviceId => {
+    const body = { ...request, target: { ...request.target, deviceId }, replyMode: 'resume' };
+    const expected = { requestId: request.requestId, state: 'completed', href: `#code/${deviceId}/sess-${deviceId}`, finalAnswer: text + deviceId };
+    assert.deepEqual(await (await f.call(path, { method: 'POST', body })).json(), expected);
+    assert.deepEqual(await (await f.call(`${path}/${request.requestId}?deviceId=${deviceId}`)).json(), expected);
+  }));
+});
+
+test('gateway forwards only safe discovery fields and suppresses unrequested, incomplete or invalid answers', async () => {
+  const source = { module: 'chat', threadId: 'thread' };
+  const receipt = { requestId: request.requestId, state: 'completed', sessionId: 's', replyMode: 'resume', finalAnswer: 'private' };
+  const f = fixture(url => {
+    if (!new URL(url).search) return Response.json({ ...receipt, workspaces: [{ id: 'work', label: 'Work', cwd: '/secret',
+      sessions: [{ id: 's', label: 'Task', reasoning: 'private' }] }] });
+    return Response.json(receipt);
+  });
+  assert.deepEqual(await (await f.call('/internal/v1/code-targets/mac1')).json(),
+    { workspaces: [{ id: 'work', label: 'Work', sessions: [{ id: 's', label: 'Task' }] }] });
+  const send = replyMode => f.call(path, { method: 'POST', body: { ...request, source, replyMode } });
+  assert.equal((await send('resume')).status, 400);
+  const mismatch = { ...request, target: { ...request.target, sessionId: 'different' }, replyMode: 'resume' };
+  assert.equal((await f.call(path, { method: 'POST', body: mismatch })).status, 502);
+  for (const mode of [undefined, 'none', 'status']) assert.equal('finalAnswer' in await (await send(mode)).json(), false);
+  for (const [state, replyMode] of [['completed', 'none'], ['completed', 'status'], ['running', 'resume'], ['failed', 'resume']]) {
+    Object.assign(receipt, { state, replyMode });
+    const result = await (await f.call(`${path}/${request.requestId}?deviceId=mac1`)).json();
+    assert.deepEqual(result, { requestId: request.requestId, state, href: '#code/mac1/s' });
+  }
 });
 
 test('gateway reports offline and invalid replies without forwarding an unknown or invalid request', async () => {

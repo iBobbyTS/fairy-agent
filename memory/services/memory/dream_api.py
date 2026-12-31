@@ -190,7 +190,8 @@ PROJECT = {"project-claim": {"scope", "device"},
 COMMON = {"context": {"scope"}, "ingest": {"scope", "eventId", "threadId", "at", "user", "assistant"}}
 MANAGEMENT = {"summary": {"assistant"}, "move": {"threadId", "scope"}, "detach": {"threadId"}, "spaces": set(),
               "list": {"space", "query"}, "update": {"space", "action"}}
-EXTRA = {"context": {"query"}, "ingest": {"branchId", "conversationTitle"},
+VISIBLE = {"update-visible": {"scope", "space", "proof", "action", "title"}}
+EXTRA = {"context": {"query", "editable"}, "update-visible": {"query", "content"}, "ingest": {"branchId", "conversationTitle"},
          "update": {"title", "id", "content"}}
 LIMIT = {"overview": 1200, "navigation": 1200, "scope": 200, "query": 300, "user": 65_536, "assistant": 65_536, "conversationTitle": 200, "title": 48, "content": 1200}
 
@@ -199,9 +200,12 @@ def validate(operation, data):
     if operation == "preferences":
         validate_preferences(data)
         return
-    required = (COMMON | MANAGEMENT | PROJECT)[operation]
+    required = (COMMON | MANAGEMENT | PROJECT | VISIBLE)[operation]
     if not isinstance(data, dict) or not required <= data.keys() <= required | EXTRA.get(operation, set()):
         raise ValueError("Incorrect fields")
+    if operation == "update-visible":
+        if data["action"] not in ("save", "correct", "forget") or (data["action"] != "forget") != ("content" in data):
+            raise ValueError("Incorrect visible mutation")
     if operation == "update":
         if data["action"] not in ("save", "forget") or ("id" in data) == ("title" in data):
             raise ValueError("Incorrect mutation")
@@ -212,7 +216,11 @@ def validate(operation, data):
             if type(value) is not int or not 0 <= value <= 2**53 - 1:
                 raise ValueError("Invalid number")
             continue
-        prompt = operation == "context" and field == "query"
+        if field == "editable":
+            if value is not True:
+                raise ValueError("Invalid edit request")
+            continue
+        prompt = operation in ("context", "update-visible") and field == "query"
         limit = 800 if prompt else LIMIT.get(field, 256)
         if not isinstance(value, str) or len(value) > limit or "\x00" in value:
             raise ValueError("Invalid string")

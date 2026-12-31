@@ -9,8 +9,8 @@ import { scheduledTaskTools } from '../dist/host/scheduled-task-tools.mjs';
 const UTC = 'UTC';
 const start = Date.parse('2026-11-26T10:00:00Z');
 const weekdays = [1, 3, 5];
-const daily = { frequency: 'daily', timeZone: UTC, time: '10:01' };
-const once = { ...daily, frequency: 'once', date: '2026-11-26' };
+const daily = { unit: 'day', startDate: '2026-11-26', timeZone: UTC, time: '10:01' };
+const once = { ...daily, unit: 'once' };
 const fresh = { kind: 'new_chat', title: 'Morning brief', organization: 'none' };
 const input = { name: 'Briefing', prompt: 'Give me an update.', schedule: daily, target: fresh };
 
@@ -21,13 +21,13 @@ function workspace(t) {
 }
 
 test('daily and weekly schedules follow wall time across DST and avoid double runs', () => {
-  const zone = { frequency: 'daily', timeZone: 'America/New_York', time: '02:30' };
+  const zone = { unit: 'day', startDate: '2026-01-01', timeZone: 'America/New_York', time: '02:30' };
   assert.equal(nextScheduledTime(zone, Date.parse('2026-03-08T06:45:00Z')), Date.parse('2026-03-08T07:30:00Z'));
   const repeated = { ...zone, time: '01:30' };
   const first = nextScheduledTime(repeated, Date.parse('2026-11-01T04:00:00Z'));
   assert.equal(first, Date.parse('2026-11-01T05:30:00Z'));
   assert.equal(nextScheduledTime(repeated, first), Date.parse('2026-11-02T06:30:00Z'));
-  assert.equal(nextScheduledTime({ ...daily, frequency: 'weekly', weekdays }, start), Date.parse('2026-11-27T10:01:00Z'));
+  assert.equal(nextScheduledTime({ ...daily, unit: 'week', weekdays }, start), Date.parse('2026-11-27T10:01:00Z'));
   assert.equal(nextScheduledTime(once, Date.parse('2026-11-26T10:01:00Z')), null);
 });
 
@@ -48,7 +48,9 @@ test('a task saved from a conversation takes effect at once, and a retried creat
   await assert.rejects(create.execute(input, { ...exec, agent: { id: 'background' } }), /only available/);
   const created = await create.execute(input, exec);
   assert.equal(created.card.action, 'created');
-  assert.equal(created.card.schedule.frequency, 'daily');
+  assert.equal(created.card.schedule.unit, 'day');
+  assert.equal(created.card.schedule.interval, 1);
+  assert.equal(created.card.owner, 'chat');
   assert.equal(created.card.nextRunAt, new Date(start + 60_000).toISOString());
   assert.equal(JSON.parse(created.text).target.title, 'Morning brief');
   const first = tasks.get(created.card.id);
@@ -58,8 +60,9 @@ test('a task saved from a conversation takes effect at once, and a retried creat
   assert.deepEqual(first.target, { ...fresh, collectionId: null });
   assert.equal((await create.execute(input, exec)).card.id, first.id, 'a retry does not duplicate the task');
   const listed = JSON.parse((await tools.find(tool => tool.name === 'list_scheduled_tasks').execute({}, exec)).text);
-  assert.equal(listed.length, 1);
-  assert.equal(listed[0].nextRunAt, new Date(start + 60_000).toISOString());
+  assert.equal(listed.tasks.length, 1);
+  assert.equal(listed.tasks[0].nextRunAt, start + 60_000);
+  assert.equal(listed.unavailable, 'ambient');
   now += 120_000;
   await tasks.runDue();
   assert.equal(runs, 1);
@@ -105,7 +108,7 @@ test('an edit replaces a task at once and pauses or resumes it', async t => {
   const exec = { agent: { id: 'interactive' }, signal: new AbortController().signal };
   const edit = tools.find(tool => tool.name === 'edit_scheduled_task');
   const active = tasks.create(input, 'source-thread');
-  const paused = await edit.execute({ taskId: active.id, enabled: false }, exec);
+  const paused = await edit.execute({ task_id: active.id, enabled: false }, exec);
   assert.equal(tasks.get(active.id).nextRunAt, null);
   assert.equal(paused.card.enabled, false);
   const edited = tasks.update(active.id, { prompt: 'First version' });
@@ -116,9 +119,9 @@ test('an edit replaces a task at once and pauses or resumes it', async t => {
   assert.equal(resumed.nextRunAt, start + 60_000);
   now += 120_000;
   assert.throws(() => tasks.update(active.id, { schedule: once }), /future/);
-  const later = tasks.update(active.id, { schedule: { ...once, date: '2026-11-27' } });
+  const later = tasks.update(active.id, { schedule: { ...once, startDate: '2026-11-27' } });
   assert.equal(later.nextRunAt, Date.parse('2026-11-27T10:01:00Z'), 'a changed schedule is timed from now');
-  const deleted = await tools.find(tool => tool.name === 'delete_scheduled_task').execute({ taskId: active.id }, exec);
+  const deleted = await tools.find(tool => tool.name === 'delete_scheduled_task').execute({ task_id: active.id }, exec);
   assert.equal(deleted.card.action, 'deleted');
   assert.throws(() => tasks.get(active.id), /not found/);
 });
@@ -164,9 +167,9 @@ test('a schedule that already passed is rejected when the task is saved', t => {
   const tasks = createScheduledTasks(workspace(t), async () => {
     assert.fail('An invalid task cannot run');
   }, () => start);
-  assert.throws(() => tasks.create({ ...input, schedule: { ...once, date: '2026-02-30' } }), /valid date/);
+  assert.throws(() => tasks.create({ ...input, schedule: { ...once, startDate: '2026-02-30' } }), /valid date/);
   assert.throws(() => tasks.create({ ...input, schedule: { ...daily, timeZone: '+01:00' } }), /valid time zone/);
-  assert.throws(() => tasks.create({ ...input, schedule: { ...once, date: '2026-11-25' } }), /future/);
+  assert.throws(() => tasks.create({ ...input, schedule: { ...once, startDate: '2026-11-25' } }), /future/);
   assert.throws(() => tasks.create({ ...input, name: ' ' }), /task name/);
   assert.equal(tasks.list().length, 0);
 });

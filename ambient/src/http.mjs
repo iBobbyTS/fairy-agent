@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { HttpError, id } from './interop.mjs';
 import { occurrences } from './schedule.mjs';
+import { schedulePath } from '../../chat/packages/runtime/schedule-tools.mjs';
 
 const maxBody = 64 * 1024;
 const checksum = value => createHash('sha256').update(value).digest();
@@ -39,7 +40,11 @@ export function createHttpHandler(service, { token, logger = console, now = Date
       const parts = url.pathname.split('/').slice(1);
       const key = parts.slice(0, 3).join('/');
       let value;
-      if (key === 'internal/v1/delegations') {
+      if (url.pathname === schedulePath) {
+        if (req.headers.origin) throw new HttpError(403, 'Service requests only.');
+        if (req.method !== 'POST') method();
+        value = service.scheduleManagement.perform(await json(req));
+      } else if (key === 'internal/v1/delegations') {
         if (req.method === 'POST' && parts.length === 3) {
           const args = await json(req);
           value = service.delegated(id(args.target?.assistantId, 'Assistant'), args);
@@ -53,10 +58,11 @@ export function createHttpHandler(service, { token, logger = console, now = Date
       } else if (key === 'api/ambient/sources' && parts.length === 3) {
         if (req.method !== 'GET') method();
         value = { sources: await service.sources() };
-      } else if (key === 'internal/v1/messages' && parts[3] === 'search' && parts.length === 4) {
+      } else if (key === 'internal/v1/messages' && ['search', 'excerpt'].includes(parts[3]) && parts.length === 4) {
         // The message history of the Assistants, for a peer such as Chat that searches it for the user.
         if (req.method !== 'POST') method();
-        value = await service.searchMessages(await json(req));
+        const args = await json(req);
+        value = parts[3] === 'search' ? await service.searchMessages(args) : await service.readAmbientExcerpt(args);
       } else if (key === 'api/ambient/sources' && parts[3] === 'conversations' && parts.length === 4) {
         if (req.method !== 'GET') method();
         value = await service.conversations(url.searchParams.get('source'), url.searchParams.get('cursor') ?? undefined, url.searchParams.get('participant') ?? undefined);
@@ -65,6 +71,8 @@ export function createHttpHandler(service, { token, logger = console, now = Date
         const { schedule } = await json(req);
         try { value = { occurrences: occurrences(schedule, now(), 5).map(when => new Date(when).toISOString()) }; }
         catch (error) { throw new HttpError(400, error.message); }
+      } else if (key === 'api/ambient/schedules') {
+        value = await service.scheduleManagement.http(req.method, parts.slice(3).join('/'), () => json(req));
       } else if (key === 'api/ambient/assistants') {
         const [, , , assistantId, action, ruleId, operation] = parts;
         if (parts.length === 3) {
