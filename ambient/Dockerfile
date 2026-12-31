@@ -10,7 +10,7 @@ WORKDIR /app/ambient
 COPY --from=chat --chmod=0444 services/chat/executor/client.mjs services/chat/executor/broker-target.mjs ./executor/
 COPY src ./src
 COPY runtime ./runtime
-RUN chmod -R a+rX src runtime executor ../chat/packages \
+RUN chmod -R a+rX src runtime executor ../chat/packages ../chat/package.json \
     && mkdir -p /data /workspace && chown node:node /data /workspace
 USER node
 RUN node --input-type=module -e "import '../chat/packages/runtime/index.mjs'; import './executor/client.mjs'"

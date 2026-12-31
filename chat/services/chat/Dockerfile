@@ -43,7 +43,7 @@ COPY services/chat/scripts/check-executor.mjs ./services/chat/scripts/
 # Keep the NAS preflight command stable across upgrades and rollbacks.
 RUN mkdir -p /app/services/chat/scripts \
     && ln -s /app/chat/services/chat/scripts/check-executor.mjs /app/services/chat/scripts/check-executor.mjs \
-    && chmod -R a+rX services/chat packages/runtime \
+    && chmod -R a+rX services/chat packages package.json \
     && mkdir -p /data /workspace && chown node:node /data /workspace \
     && install -d -m 0700 -o node -g node /run/chat-sandbox
 USER node
@@ -84,8 +84,9 @@ COPY --from=sandbox-build /python-wasi/lib /opt/python-wasi/lib
 COPY --from=sandbox-build /python-wasi/LICENSE /opt/python-wasi/LICENSE
 COPY services/chat/runtime/fairy_display.py /opt/python-wasi/lib/python3.14/fairy_display.py
 COPY services/chat/runtime/sandbox.mjs services/chat/runtime/display-table.mjs /app/
-RUN install -d -m 0700 -o node -g node /run/chat-sandbox
+RUN chmod 0444 /app/sandbox.mjs /app/display-table.mjs /opt/python-wasi/lib/python3.14/fairy_display.py && install -d -m 0700 -o node -g node /run/chat-sandbox
 USER node
+RUN test -r /app/sandbox.mjs && test -r /opt/python-wasi/lib/python3.14/fairy_display.py
 CMD ["node", "/app/sandbox.mjs"]
 
 FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS documents
@@ -104,8 +105,9 @@ CMD ["node", "/app/documents.mjs"]
 FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS documents-relay
 COPY services/chat/runtime/documents-relay.mjs /app/runtime/
 COPY services/chat/executor/broker-target.mjs services/chat/executor/client.mjs /app/executor/
-RUN install -d -m 0700 -o node -g node /run/chat-documents
+RUN chmod -R a+rX /app/runtime /app/executor && install -d -m 0700 -o node -g node /run/chat-documents
 USER node
+RUN test -r /app/runtime/documents-relay.mjs && test -r /app/executor/broker-target.mjs
 CMD ["node", "/app/runtime/documents-relay.mjs"]
 
 FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS preview-base
