@@ -9,6 +9,23 @@ const calendar = {id: 'test:calendar', kind: 'calendar', provider: 'outlook', la
 const signal = new AbortController().signal;
 const exec = {agent: {id: 'branch'}, callId: 'unique-call', signal};
 
+test('only mail and chat attachment reads include time for document VM startup', async t => {
+  const chat = { ...gmail, id: 'test:chat', kind: 'chat', provider: 'google-chat' };
+  const run = { writable: false, sources: [gmail, chat] };
+  const plugin = createConnectorTools('http://connector.example.test', 'x'.repeat(32), () => run,
+    async () => Response.json({ result: {}, sources: run.sources }));
+  const deadline = t.mock.method(AbortSignal, 'timeout');
+  const tool = name => plugin.tools.find(item => item.definition.name === name).definition;
+  await plugin.sources(signal);
+  await tool('connector_search_mail').execute({ source_id: gmail.id }, exec);
+  for (const source of run.sources) {
+    await tool(`connector_read_${source.kind}_attachment`).execute({
+      source_id: source.id, message_id: 'message', attachment_id: 'file',
+    }, exec);
+  }
+  assert.deepEqual(deadline.mock.calls.map(call => call.arguments[0]), [25_000, 45_000, 360_000, 360_000]);
+});
+
 test('Chat connector tools use a scoped endpoint and expose only enabled source operations', async () => {
   const run = {writable: true, sources: [], confirm: async () => false};
   const calls = [];

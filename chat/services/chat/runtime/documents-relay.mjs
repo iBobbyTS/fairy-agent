@@ -10,6 +10,8 @@ const mib = 1024 * 1024;
 const maxInput = 64 * mib;
 const maxOutput = 32 * mib;
 const readyPath = '/v1/documents/readyz';
+// The pool may stop reading the upload while it boots the VM. Leave 2s beyond the guest parser deadline.
+const documentTimeout = 240_000 + 55_000 + 2000;
 
 async function guestRequest(options) {
   const target = await executorBrokerTarget({ ...process.env, CHAT_EXEC_BACKEND: 'vmm' });
@@ -41,13 +43,12 @@ async function ready(request, path, signal) {
 }
 
 export function createDocumentRelay(request = guestRequest) {
-  return createServer({ headersTimeout: 5000, requestTimeout: 58_000 }, async (incoming, response) => {
+  return createServer({ headersTimeout: 5000, requestTimeout: documentTimeout + 1000 }, async (incoming, response) => {
     const controller = new AbortController();
     response.once('close', () => controller.abort());
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(57_000)]);
     try {
       if (incoming.method === 'GET' && incoming.url === '/readyz') {
-        await ready(request, readyPath, AbortSignal.any([signal, AbortSignal.timeout(3000)]));
+        await ready(request, readyPath, AbortSignal.any([controller.signal, AbortSignal.timeout(3000)]));
         response.writeHead(200, { 'content-type': 'application/json' }).end('{"ready":true}');
         return;
       }
@@ -72,6 +73,7 @@ export function createDocumentRelay(request = guestRequest) {
       for (const name of ['x-document-source', 'x-document-reuse']) {
         if (typeof incoming.headers[name] === 'string') headers[name] = incoming.headers[name];
       }
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(documentTimeout)]);
       const outbound = await request({ method: 'POST', path: '/v1/document', headers, signal });
       const upstream = await new Promise((resolve, reject) => {
         outbound.once('error', reject);

@@ -14,7 +14,7 @@ const unavailable = cause => Object.assign(new Error('The execution VM power sta
  * Keep these VMs under the exclusive control of this pool while it is running.
  */
 export function createVmPowerPool({
-  guests, maxPoweredVms, vmIdleMs, power, state, now = Date.now, waitMs = 120_000,
+  guests, maxPoweredVms, vmIdleMs, power, state, now = Date.now, waitMs = 360_000,
   pollMs = 1_000, restartSafetyMs = 90_000, canStopGuest = () => true,
   quarantined = () => false, onError = () => {},
 }) {
@@ -105,7 +105,7 @@ export function createVmPowerPool({
     changed();
   }
 
-  async function tryAcquire(entry, signal) {
+  async function tryAcquire(entry, signal, transition) {
     signal.throwIfAborted();
     const status = await refresh(entry, signal);
     if (status === 'unknown') throw unavailable();
@@ -126,7 +126,7 @@ export function createVmPowerPool({
         for (const victim of idle.slice(0, needed)) {
           signal.throwIfAborted();
           if (!canStop(victim)) return false;
-          await stop(victim, powerSignal());
+          await stop(victim, transition);
         }
       }
       signal.throwIfAborted();
@@ -134,7 +134,6 @@ export function createVmPowerPool({
       newCycle(entry);
       entry.status = 'unknown';
       // Once a power change starts, reconcile it even if the request is cancelled.
-      const transition = powerSignal();
       try {
         await power.start(entry.id, transition);
         await waitFor(entry, 'on', transition);
@@ -153,11 +152,13 @@ export function createVmPowerPool({
     return AbortSignal.any([lifecycle.signal, AbortSignal.timeout(waitMs)]);
   }
 
-  async function acquire(id, signal) {
+  async function acquire(id, signal, prepareDeadline) {
     const entry = entries.get(id);
     if (!entry) throw new TypeError('Unknown execution VM ID.');
     const deadline = AbortSignal.timeout(waitMs);
-    const waiting = AbortSignal.any([lifecycle.signal, deadline, ...(signal ? [signal] : [])]);
+    // Reconciliation outlives a disconnect, but not the remaining cold-start budget.
+    const transition = AbortSignal.any([lifecycle.signal, deadline, ...(prepareDeadline ? [prepareDeadline] : [])]);
+    const waiting = signal ? AbortSignal.any([transition, signal]) : transition;
     try {
       waiting.throwIfAborted();
       if (entry.status === 'on' && (entry.leases || canStopGuest(id) === false)) {
@@ -168,7 +169,7 @@ export function createVmPowerPool({
         for (;;) {
           waiting.throwIfAborted();
           const nextChange = change.promise;
-          if (await exclusive(() => tryAcquire(entry, waiting))) break;
+          if (await exclusive(() => tryAcquire(entry, waiting, transition))) break;
           const retry = new AbortController();
           using abort = addAbortListener(waiting, () => retry.abort(waiting.reason));
           try {

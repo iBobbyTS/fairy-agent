@@ -11,6 +11,7 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { assertLedger, configFromFile, startExecutorServer } from './broker.mjs';
 import { createSynologyCloner } from './vmm-clones.mjs';
+import { createDocumentPower } from './document-power.mjs';
 import { createVmPowerPool } from './vmm-pool-power.mjs';
 import { createVmPoolScheduler, openPoolLedger } from './vmm-pool-scheduler.mjs';
 
@@ -43,6 +44,15 @@ export function validatePoolConfig(config, defaults) {
   if (!absolute(config.dbPath) || !scope(config.client) ||
       !['caFile', 'certFile', 'keyFile'].every(key => absolute(config.client[key])) ||
       typeof config.publicNetwork !== 'boolean') throw new TypeError('Invalid VMM pool connection settings.');
+  if (config.documentGuest !== undefined) {
+    const doc = config.documentGuest;
+    if (!scope(doc) || !uuid.test(doc.id) || !uuid.test(doc.networkId) || doc.id === config.template?.id ||
+        !privateIp(doc.host) || !exactInt(doc.port, 1024, 65_535) || doc.host === config.listen?.host ||
+        !/^[a-f0-9]{64}$/.test(doc.serverFingerprint256) ||
+        !['caFile', 'certFile', 'keyFile'].every(key => absolute(doc[key]))) {
+      throw new TypeError('Invalid managed document guest.');
+    }
+  }
   if (config.template !== undefined) {
     const template = config.template;
     if (!scope(template) || !uuid.test(template.id) || !uuid.test(template.networkId) ||
@@ -109,6 +119,44 @@ export function createSynologyPower({ guests, vmMemoryMiB, invoke = runFile }) {
   };
 }
 
+function pinnedEndpoint(guest, credentials) {
+  return { ...credentials, host: guest.host, port: guest.port, agent: false, minVersion: 'TLSv1.2',
+    checkServerIdentity(host, peer) {
+      if (peer.fingerprint256?.replaceAll(':', '').toLowerCase() !== guest.serverFingerprint256) {
+        return fail(503, 'guest_identity_changed');
+      }
+      return checkServerIdentity(host, peer);
+    },
+  };
+}
+
+async function loadCredentials(client) {
+  const [ca, cert, key] = await Promise.all([client.caFile, client.certFile, client.keyFile].map(file => readFile(file)));
+  return { ca, cert, key, minVersion: 'TLSv1.2', rejectUnauthorized: true };
+}
+
+// Only the NAS controller knows how to wake this specific guest. Readiness never starts it.
+export async function pooledDocuments(guest, powerFactory = createDocumentPower) {
+  const credentials = await loadCredentials(guest);
+  const power = powerFactory({ guest, async probe(signal) {
+    try {
+      const result = await transport(guest, credentials, signal).json('GET', '/v1/documents/readyz', undefined, undefined, 2500);
+      return result.ready === true && result.protocol === 1;
+    } catch { return false; }
+  }});
+  return {
+    ready: () => power.ready(AbortSignal.timeout(2200)),
+    close: () => power.close(),
+    async withRequest(signal, use) {
+      const release = await power.acquire(AbortSignal.any([signal, AbortSignal.timeout(240_000)]));
+      try {
+        signal.throwIfAborted();
+        return await use((options, callback) => request({ ...pinnedEndpoint(guest, credentials), ...options, path: '/v1/document' }, callback));
+      } finally { release(); }
+    },
+  };
+}
+
 function transport(guest, credentials, signal) {
   const exchange = async (method, path, body, bytes, timeout) => {
     const lifetime = AbortSignal.any([signal, AbortSignal.timeout(timeout ?? 5000)].filter(Boolean));
@@ -120,15 +168,7 @@ function transport(guest, credentials, signal) {
     };
     let upload;
     const output = new Promise((resolve, reject) => {
-      const req = request({ ...credentials, host: guest.host, port: guest.port, method, path, headers,
-        signal: lifetime, agent: false,
-        checkServerIdentity(host, peer) {
-          if (peer.fingerprint256?.replaceAll(':', '').toLowerCase() !== guest.serverFingerprint256) {
-            return fail(503, 'guest_identity_changed');
-          }
-          return checkServerIdentity(host, peer);
-        },
-      }, response => {
+      const req = request({ ...pinnedEndpoint(guest, credentials), method, path, headers, signal: lifetime }, response => {
         if (response.statusCode !== 200) {
           response.destroy();
           reject(fail(response.statusCode, 'guest_request_rejected'));
@@ -190,12 +230,13 @@ async function main(path, defaultsPath) {
     throw new Error('The VMM pool requires a Linux host and explicit config and defaults paths.');
   }
   process.umask(0o077);
-  const { dbPath, client, listen, guests, template, publicNetwork, policy } = validatePoolConfig(
+  const { dbPath, client, listen, guests, documentGuest, template, publicNetwork, policy } = validatePoolConfig(
     await configFromFile(path), await configFromFile(defaultsPath),
   );
   await assertLedger(dbPath);
-  const [ca, cert, key] = await Promise.all([client.caFile, client.certFile, client.keyFile].map(file => readFile(file)));
-  const credentials = { ca, cert, key, minVersion: 'TLSv1.2', rejectUnauthorized: true };
+  const credentials = await loadCredentials(client);
+  const documents = documentGuest && await pooledDocuments(documentGuest);
+  if (documents) await documents.ready();
   const indexed = new Map(guests.map(guest => [guest.id, guest]));
   const ledger = openPoolLedger(dbPath);
   const owned = ledger.db.prepare(`SELECT guest FROM environments WHERE guest IS NOT NULL
@@ -233,13 +274,13 @@ async function main(path, defaultsPath) {
   if (!disposable && !await power.check()) throw new Error('Verify dedicated VM settings and the number of powered-on execution VMs.');
   const scheduler = createVmPoolScheduler({
     ...policy, db: ledger.db, guests, power, disposable,
-    standbyPolicy: disposable && { maxPoweredVms: policy.maxPoweredVms, idleMs: policy.vmIdleMs },
+    standbyPolicy: disposable && { maxPoweredVms: policy.maxPoweredVms, idleMs: policy.vmIdleMs, prewarm: false },
     upstream: async (id, signal) => connectGuest(
       disposable ? await disposable.endpoint(id, signal) : indexed.get(id), credentials, policy, publicNetwork, signal,
     ),
   });
   const server = await startExecutorServer({
-    backend: 'vmm', listen, scheduler, publicNetwork, checkReady: () => scheduler.readiness?.().ready ?? true,
+    backend: 'vmm', listen, scheduler, publicNetwork, documents, checkReady: () => scheduler.readiness?.().ready ?? true,
   });
   if (disposable) void scheduler.sweep().catch(error => console.error('[chat-executor-pool]', error.message));
   for (const name of ['SIGINT', 'SIGTERM']) {
@@ -247,6 +288,7 @@ async function main(path, defaultsPath) {
       // The process supervisor bounds shutdown. Guest brokers expire abandoned task leases independently.
       server.close();
       server.closeAllConnections();
+      documents?.close();
       void scheduler.close().then(() => power.close()).then(() => { ledger.close(); process.exit(0); });
     });
   }

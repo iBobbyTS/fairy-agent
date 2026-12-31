@@ -2,7 +2,7 @@ import { containerParameters, executionFiles, nativeBatch, nativeReceipt, output
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import {
-  createBrokerClient, hash, isSafeFilename, isTransferBytes, readScope, runInWorkspace,
+  createBrokerClient, hash, isSafeFilename, isTransferBytes, readScope, runInWorkspace, scopePath,
 } from '../executor/client.mjs';
 
 // Native execution for an Ambient Assistant. The protocol is the one Chat uses; what differs is the workspace and
@@ -53,6 +53,7 @@ function validateFile(file) {
 export function createAmbientExecution({ env = process.env, chat }) {
   const client = createBrokerClient(env);
   let network;
+  let turnWorkspace = false;
   let readiness;
   let readyUntil = 0;
   const headers = () => ({ authorization: 'Bearer ' + env.FAIRY_INTEROP_TOKEN });
@@ -63,6 +64,7 @@ export function createAmbientExecution({ env = process.env, chat }) {
     if (Date.now() < readyUntil) return network !== undefined;
     readiness ??= client.ready(signal).catch(() => null).then(mode => {
       network = mode?.network;
+      turnWorkspace = mode?.turnWorkspace === true;
       const value = network !== undefined;
       readyUntil = Date.now() + (value ? 5000 : 1000);
       return value;
@@ -71,9 +73,31 @@ export function createAmbientExecution({ env = process.env, chat }) {
   }
 
   function context() {
-    return network === 'public-ipv4'
+    const networkInfo = network === 'public-ipv4'
       ? 'run_container network: public IPv4. Install missing dependencies with python3 -m pip install into the workspace virtual environment.'
       : network === 'offline' ? 'run_container network: offline.' : '';
+    return turnWorkspace ? networkInfo + ' The VM and /work survive only within this turn. Publish results through /out.' : networkInfo;
+  }
+
+  // Finish is independent of the cancelled command. Only a failed cleanup needs a timer;
+  // never let the next turn use an earlier VM while its cleanup is pending.
+  const pending = new Map();
+  let closing = false;
+  function finish(operation) {
+    if (operation.finishing) return operation.finishing;
+    const { scope, operationId, generation } = operation;
+    clearTimeout(operation.retry);
+    pending.set(scope, operation);
+    operation.finishing = client.json('POST', scopePath(scope) + '/finish', AbortSignal.timeout(5000), {
+      operationId, generation,
+    }).then(reply => {
+      if (reply.ok !== true) throw new Error('The execution service did not accept workspace cleanup.');
+      pending.delete(scope);
+    }).catch(() => {
+      operation.finishing = undefined;
+      if (!closing) operation.retry = setTimeout(() => finish(operation), 2000).unref();
+    });
+    return operation.finishing;
   }
 
   // A library file as the workspace reads it. The content is fetched from Chat when the broker asks for it.
@@ -93,6 +117,9 @@ export function createAmbientExecution({ env = process.env, chat }) {
   return {
     ready,
     context,
+    async finishTurn(workspace) {
+      if (workspace?.operation) await finish(workspace.operation);
+    },
     // The Python tool of this product: the sandbox step of Chat, reached through Chat, with the shared library for
     // its files. Each call is a fresh run with no network, as it is in Chat.
     python: {
@@ -126,7 +153,7 @@ export function createAmbientExecution({ env = process.env, chat }) {
       name: NATIVE_TOOL,
       description: [
         'Run a shell command in the isolated native Linux workspace of this Assistant, for document, image, media or large-file processing.',
-        'The workspace is this Assistant’s own: its /work keeps files between calls, and each file lives for 24 hours after it was last read or written. Check what is available before installing dependencies. Use python3, not python: offline images may not have a python alias.',
+        'The workspace is this Assistant’s own. /work keeps files between calls within this turn. Turn-scoped VMs are destroyed at turn end, so deliver results through /out before finishing. Check what is available before installing dependencies. Use python3, not python: offline images may not have a python alias.',
         'The workspace has python-docx for DOCX, python-pptx for PPTX, openpyxl for XLSX, Pillow for images, and ffmpeg/ffprobe for audio and video, and can read or write plain text and source code files of every kind. Preserve the formatting of existing documents, and keep versions: read a current revision and pass it as base_revision_id when delivering an update rather than overwriting it.',
         'Read /opt/chat-executor/file-guide.md for working examples of reading and writing Office, text, PDF, image, audio and video files. run_python is a WASI sandbox with only the Python standard library; use run_container for python-docx, python-pptx, openpyxl, Pillow and ffmpeg work.',
         'Use exact file IDs from the shared Fairy library, mapped to the ASCII aliases under /input. Write deliverables under /out and list each filename in outputs; each delivered file joins the shared library with a card in this conversation.',
@@ -154,9 +181,16 @@ export function createAmbientExecution({ env = process.env, chat }) {
         if (typeof assistant !== 'string' || !assistant) throw expected('This tool needs an Assistant.');
         // One workspace per Assistant. The domain of the hash is this product's, so no Chat branch shares it.
         const scope = hash('ambient-assistant-workspace', assistant);
+        const workspace = turnWorkspace ? turn.workspace : undefined;
+        if (turnWorkspace && !workspace) throw expected('This tool needs an active workspace turn.');
+        const cleanup = pending.get(scope);
+        if (cleanup) {
+          await finish(cleanup);
+          if (pending.has(scope)) throw expected('The previous workspace is still being cleaned up.');
+        }
         const operationId = hash(scope, exec.callId ?? randomUUID()).slice(0, 48);
-        let recreate = args.recreate === true;
         const previous = await readScope(client, scope, exec.signal, id => fileIdPattern.test(id));
+        const recreate = args.recreate === true || (!!workspace && previous.state === 'destroyed');
         if (previous.state === 'destroyed' && !recreate) {
           throw expected('The workspace of this Assistant was destroyed. Its /work files are gone. Call run_container with recreate=true to start fresh.');
         }
@@ -173,8 +207,13 @@ export function createAmbientExecution({ env = process.env, chat }) {
         }
         for (const item of inputs) await sizeOf(item.id);
 
+        // Record the fence before prepare: cancellation can lose its reply after the pool has cloned a VM.
+        const operation = { scope, operationId, generation: previous.generation };
+        if (workspace) workspace.operation = operation;
         const outcome = await runInWorkspace(client, {
           scope, operationId, command, recreate, expectedGeneration: previous.generation,
+          prepareTimeoutMs: workspace ? 360_000 : env.CHAT_EXEC_POOL_URL ? 180_000 : undefined,
+          onAdmitted(generation) { operation.generation = generation; },
           inputs: inputs.map(item => ({ id: item.id, alias: item.alias, bytes: sizes.get(item.id), open: () => input(item.id).open() })),
           outputs: outputs.map(item => item.name),
           timeoutSeconds: timeout_seconds,
@@ -220,6 +259,9 @@ export function createAmbientExecution({ env = process.env, chat }) {
         }
       },
     },
-    async close() {},
+    async close() {
+      closing = true;
+      await Promise.all([...pending.values()].map(finish));
+    },
   };
 }

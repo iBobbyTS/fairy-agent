@@ -281,7 +281,8 @@ export function createRunLifecycle({
           return value;
         }
         const mode = action === 'search' && searchType(fields);
-        const value = await peers.chat('/internal/v1/artifacts', { ...fields, action }, signal, artifactTimeout);
+        const timeout = action === 'read' && !fields.list_revisions ? 305_000 : artifactTimeout;
+        const value = await peers.chat('/internal/v1/artifacts', { ...fields, action }, signal, timeout);
         if (mode) confirmSearchType(mode, value);
         if (action === 'read' && !fields.list_revisions && fields.revisionId === undefined && value?.kind === 'document' && value.revisionId) {
           unconfirmedEdits.delete(value.id);

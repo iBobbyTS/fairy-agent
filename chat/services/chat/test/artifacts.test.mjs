@@ -167,7 +167,12 @@ test('browser and Ambient share the artifact collection without sharing containe
   assert.equal(list.items.find(item => item.id === notes.id).projectId, project.id);
   const byProject = await (await request(api + '?projectId=' + project.id)).json();
   assert.deepEqual(byProject.items.map(item => item.id), [notes.id]);
+  const deadline = t.mock.method(AbortSignal, 'timeout');
   assert.equal((await (await ambient('read', { id: output.id })).json()).text, 'verified VM output');
+  assert.equal((await ambient('read', { id: pdf.id, list_revisions: true })).status, 200);
+  assert.equal((await ambient('read', { id: pdf.id })).status, 200);
+  assert.deepEqual(deadline.mock.calls.map(call => call.arguments[0]), [50_000, 50_000, 300_000]);
+  deadline.mock.restore();
   const selected = library.executionInput(notes.id);
   assert.equal(selected.file.id, notes.id);
   const inputBytes = [];

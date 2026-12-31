@@ -20,7 +20,7 @@ export function peerClient(base, token, extraHeaders = {}, connector = false) {
   const endpoint = new URL(base);
   if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) throw new Error('Invalid service URL');
   return async (path, payload, signal, timeoutMs) => {
-    const limit = timeoutMs ?? (connector ? (['read_mail_attachment', 'read_chat_attachment'].includes(payload?.action) ? 120_000 : 45_000) : 15_000);
+    const limit = timeoutMs ?? (connector ? (['read_mail_attachment', 'read_chat_attachment'].includes(payload?.action) ? 360_000 : 45_000) : 15_000);
     const timeout = AbortSignal.timeout(limit);
     const response = await fetch(new URL(path, endpoint), {
       method: payload === undefined ? 'GET' : 'POST',

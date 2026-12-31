@@ -8,6 +8,7 @@ import { ambientSearch, ambientExcerpt } from '../../chat/packages/runtime/ambie
 import { calculateTool } from '../../chat/packages/runtime/calculate.mjs';
 import { convertTimeTool } from '../../chat/packages/runtime/convert-time.mjs';
 import { createModelSelector } from './model.mjs';
+import { turnBudget } from './deadlines.mjs';
 import { scheduleTools } from '../../chat/packages/runtime/schedule-tools.mjs';
 import { searchProviders } from './search-providers.mjs';
 import { registerProviderTools } from './provider-tools.mjs';
@@ -264,6 +265,8 @@ export function createAmbientDriver(ctx) {
   function activeTurn(exec, name) {
     const turn = exec.agent && active.get(exec.agent.id);
     if (!turn || exec.parent || !registry.get(name, exec.agent)) throw expected('This tool is unavailable.');
+    if (name === NATIVE_TOOL) turn.budget.reserve(360_000);
+    else if (['artifact_read', 'read_mail_attachment', 'read_chat_attachment'].includes(name)) turn.budget.reserve(240_000);
     return turn;
   }
 
@@ -450,6 +453,7 @@ export function createAmbientDriver(ctx) {
           // The workspace is this Assistant's, and a delivered file is shown in this conversation.
           const value = await execution.tool.execute(args, exec, {
             assistantId: turn.run.assistantId,
+            workspace: turn.workspace,
             live: () => active.get(exec.agent.id) === turn,
             artifactAction: turn.artifactAction,
           });
@@ -566,7 +570,8 @@ export function createAmbientDriver(ctx) {
       turn.availableSources.some(item => item.calendarWrite === true) &&
       (await plainJson(route, 'Decide whether the trusted human-authored task explicitly requests creating or editing an Outlook calendar appointment. Searching, summarizing, and interpreting events is reading. If ambiguous answer false. Return only JSON {"authorized":true} or {"authorized":false}.',
         { task: instruction }, signal))?.authorized === true;
-    const turnSignal = AbortSignal.any([signal, AbortSignal.timeout(180_000)]);
+    using budget = turnBudget(signal);
+    const turnSignal = budget.signal;
     const lasting = !isChild(turn);
     const handle = lasting ? await forConversation(assistant, route, turnSignal)
       : await ctx.agents.create({ sessionId: SessionId('ambient-run-' + randomUUID()), meta: { ephemeral: true },
@@ -575,7 +580,7 @@ export function createAmbientDriver(ctx) {
     const cancel = () => agent.cancel({ kind: 'user' });
     if (lasting) retirePreferences(agent.session);
     const startSeq = agent.session.seq;
-    const currentTurn = { ...turn, route, sendAuthorized, calendarAuthorized, imageCapable,
+    const currentTurn = { ...turn, route, sendAuthorized, calendarAuthorized, imageCapable, budget, workspace: {},
       instructionText: buildRunInstruction({ ...turn, sendAuthorized, calendarAuthorized }) };
     active.set(agent.id, currentTurn);
     turnSignal.addEventListener('abort', cancel, { once: true });
@@ -623,6 +628,7 @@ export function createAmbientDriver(ctx) {
       if (lasting) turn.detachSteer?.();
       active.delete(agent.id);
       turnSignal.removeEventListener('abort', cancel);
+      await execution?.finishTurn(currentTurn.workspace);
       if (!lasting) await handle.dispose();
     }
   }
@@ -633,6 +639,6 @@ export function createAmbientDriver(ctx) {
     await handle?.dispose();
   }, close: () => {
     cooldowns.close();
-    return Promise.allSettled([...owners.values()].map(handle => handle.dispose()));
+    return Promise.allSettled([execution?.close(), ...[...owners.values()].map(handle => handle.dispose())]);
   } };
 }

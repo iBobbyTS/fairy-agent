@@ -1,6 +1,6 @@
 # Fairy Chat NAS 发布与回滚
 
-生产使用常驻的 Linux amd64 VMM 客机。管理员在 DSM 创建并启动客机。发布脚本为已配置且通过就绪检查的 VMM 默认启用 `run_container`。在 NAS 的 `.env` 设置 `CHAT_EXEC_ENABLED=0` 可显式停用。发布会读取该配置，并保留 `.env` 和 `.env.tunnel` 的原始文件。
+生产使用 Linux amd64 VMM 客机。按轮执行池可兼管一台按需唤醒的文档机；未配置时保留直连文档机能力。管理员在 DSM 创建并启动客机。发布脚本为已配置且通过就绪检查的 VMM 默认启用 `run_container`。在 NAS 的 `.env` 设置 `CHAT_EXEC_ENABLED=0` 可显式停用。发布会读取该配置，并保留 `.env` 和 `.env.tunnel` 的原始文件。
 
 首次创建客机、私网地址和自动启动策略后，由具备部署授权的 SSH 账号执行初始化。生产证书建议由独立私有 CA 签发。向 Chat 提供客户端证书与私钥，向客机提供服务端证书、私钥、CA 和客户端证书指纹。CA 私钥留在发证端。
 
@@ -148,17 +148,23 @@ Chat 已运行过的项目（存在项目容器、已保存版本或备份卷）
 
 ## 按轮克隆执行 VM
 
-有开机配额时，控制器从关机模板克隆并预热一台空 VM。首个 `run_container` 调用接管这台 VM。首次使用前，NAS 通过 QEMU Guest Agent 配置独立私网地址和新的 mTLS 证书。一轮内复用 VM 和 `/work`。交付文件发送回 Chat 后，正常完成、取消或失败都会触发销毁，调度器在 DSM 确认删除后释放地址和配额。已交付的资源继续从 Chat 下载。控制器重启时回收遗留克隆，连接中断后的清理请求可重试。文档解析继续运行在独立常驻 VM。
+执行池空闲时不创建待机 VM，模型请求、服务启动和健康探针都不会开机。首个 `run_container` 才从封存模板分配克隆、开机和签发独立 mTLS 身份，同轮复用工作区，交付后回收。
 
-`vmm-pool.defaults.json` 继续统一配置 8 个并发工作区配额、同时最多 2 台开机和每台 4096 MiB。待命 VM 计入开机上限。一台被接管后，有余量才补一台。两台都分配后，新请求排队等待销毁和释放配额。无人使用的待命 VM 默认保留 1 小时，确认删除后再克隆替补。分配给任务的 VM 仍在该轮结束时销毁，空闲 24 小时回收是无法收到结束信号时的兜底。
+工作区数、开机数和内存仍由 `vmm-pool.defaults.json` 控制。满载排队，不以空闲预热机占用开机配额。异常退出由原账本回收。
 
 无法确认已删除的槽位会持久化隔离并保留配额，控制器重启后仍跟踪它。其余槽位在容量允许时继续服务。双向 TLS 的 `/readyz` 包含 `pool.admission`（`available`、`queued`、`blocked`）、`pool.standby` 和 `pool.quarantined`。正常满载仍可排队，隔离槽占满本池时才返回 503。DSM 延迟出现的克隆经独占名称、UUID 和网卡确认后清理。
 
 1. 在独立 VMM 私有网络中建立一台专用 Linux 客机，安装 QEMU Guest Agent，再初始化一份全新的执行器客机发布。其 `release.json` 设 `poolMember: true`，排除文档镜像，工作槽和命令并发均设为 1。该客机用于制备模板，严禁处理真实任务。
 2. 在该客机内以 root 运行 `python3 -I -B vmm-clone-guest.py seal`，然后在 DSM 关机，关闭自动启动，命名为 `agent-exec-template-v1`，描述填入 `Agent Chat one-turn executor template v1`。确认只有一张接入私有 VMM 交换机的 VirtIO 网卡。
 3. 在 NAS 安装已校验的 Node v24 和本目录的 `install-vmm-pool.py`。以 `vmm-pool.example.json` 配置监听 TLS、专用的克隆证书 CA、模板 UUID 和可分配地址。将签发密钥留在 NAS，目录仅 root 可读。新路径使用独立 SQLite 文件。预留的地址只能交给克隆控制器分配。
-4. 启动 `chat-executor-pool.service`，确认 `/readyz` 返回 `workspaceLifetime: turn`。确认空闲时 DSM 只出现一台已预热的执行 VM。进行一次两步执行，核对首次调用接管该 VM、两步共享工作区且同时最多有两台执行 VM。交付后向 `/v1/scopes/<scope>/finish` 提交该轮最后记录的 `operationId`，确认 DSM 列表中对应克隆消失。再执行下一轮并确认 UUID 与工作区均为新建。
-5. 在 Chat 的 NAS 部署配置 `nas.json` 中设置 `poolUrl` 为该 HTTPS 入口。文档转发继续使用原 `vmmUrl`。可设置 `poolUrl: null` 回退到原执行 VM。切换前的临时工作区留在原后端，持久交付可以直接访问。
+4. 启动 `chat-executor-pool.service`，确认 `/readyz` 返回 `workspaceLifetime: turn`、`standby: none`，DSM 中没有新克隆。实测一个作用域内两步复用，结束后验证 DSM 和账本均已回收，另一轮使用不同 UUID。
+5. 在 `nas.json` 设置 `poolUrl`。启用下述按需文档服务时将 `vmmUrl` 同样指向控制器，文档代理与 Chat 的客户端身份需获该控制器授权。未启用时 `vmmUrl` 仍指向独立文档机。
+
+### 文档 VM 按需启动
+
+在池私有配置里可选填 `documentGuest`。`id`、`name`、`description`、`networkId`、`mac` 必须来自独立文档机（单 VirtIO 网卡、DSM 自启关闭）；`host`、`port` 是该机私有 IPv4 和 HTTPS 端口。`serverFingerprint256` 为服务器证书的 64 位小写十六进制 SHA-256；`caFile`、`certFile`、`keyFile` 为控制器向该机认证所用的绝对路径。不能填池监听地址或执行模板。证书续签时同步更新指纹。
+
+检查 `/v1/documents/readyz` 只核验管理面身份与可用状态，不承诺客机正在运行。只有合法 `/v1/document` 请求才可取得租约、冷启动并通过 TLS 验证解析器。并发请求复用一次启动，最后一个请求结束后空闲约 90 秒优雅关机。验收需在关机状态下发送合成 PDF 的 index/verify，检查结果及 DSM 回落至 shutdown；反复调用健康探针应不唤醒。未确认电源状态或证书时不转发，不自动强制关机。
 
 ## DSM 私有交换机
 

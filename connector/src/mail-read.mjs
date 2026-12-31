@@ -180,9 +180,11 @@ export async function readAttachment({ name, mediaType, bytes }, args, parse, or
 
 export function createMailDocumentParser(socketPath) {
   if (!socketPath) return undefined;
+  // Match Chat: allow the VM to start before the parser and relay spend their own budgets.
+  const documentTimeout = 240_000 + 55_000 + 3000;
   return (bytes, options) => new Promise((resolve, reject) => {
     const failure = () => reject(new ConnectorError(503, 'The isolated mail document parser is unavailable'));
-    const req = request({ socketPath, path: '/document', method: 'POST', signal: AbortSignal.timeout(55_000),
+    const req = request({ socketPath, path: '/document', method: 'POST', signal: AbortSignal.timeout(documentTimeout),
       headers: { 'content-length': bytes.length, 'x-document-options': Buffer.from(JSON.stringify(options)).toString('base64url') } }, async res => {
       try {
         const result = await responseBody({ body: Readable.toWeb(res) }, 96 * 1024);

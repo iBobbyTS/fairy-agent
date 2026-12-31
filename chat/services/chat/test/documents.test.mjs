@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createDocuments } from '../dist/host/documents.mjs';
+import { createDocuments, verifyDocument } from '../dist/host/documents.mjs';
 
 test('a located read reaches the document service, and saves the image it returns', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'chat-documents-'));
@@ -20,6 +20,9 @@ test('a located read reaches the document service, and saves the image it return
     req.on('end', () => {
       assert.equal(Buffer.concat(chunks).toString(), '%PDF-1.7');
       res.writeHead(200, { 'content-type': 'application/json' });
+      if (options.action === 'verify') {
+        return res.end(JSON.stringify({ kind: 'pdf', pageCount: 1, structure: {}, errors: [], renderedPages: [1] }));
+      }
       res.end(JSON.stringify(options.action === 'media'
         ? { media: options.kind, transcript: 'speech', image: 'cG5n', nextSeconds: 34 }
         : options.action === 'image'
@@ -43,10 +46,14 @@ test('a located read reaches the document service, and saves the image it return
   await assert.rejects(documents.read(source, { bbox: [1, 2, 3] }, signal), /valid page/);
   assert.deepEqual(asked, []);
 
+  const deadline = t.mock.method(AbortSignal, 'timeout');
   const sheet = await documents.read(source, { sheet: 'Sheet1', range: 'A1:B2' }, signal);
   assert.deepEqual(asked.at(-1), { action: 'read', page: 1, offset: 0, image: 1, sheet: 'Sheet1', range: 'A1:B2' });
   assert.deepEqual(JSON.parse(sheet.text), { file: 'Report.pdf', kind: 'xlsx', location: 'Sheet1!A1:B2', rows: [[1, 2]] });
   assert.equal(sheet.image, undefined);
+  assert.equal((await verifyDocument(socket, 'pdf', 8, async () => source.stream(), signal)).pageCount, 1);
+  assert.deepEqual(deadline.mock.calls.map(call => call.arguments[0]), [298_000, 298_000]);
+  deadline.mock.restore();
 
   const image = await documents.read(source, { page: 2, image: 1, ocr: true }, signal, true);
   assert.deepEqual(asked.at(-1), { action: 'image', page: 2, offset: 0, image: 1, sheet: '', range: '', ocr: true });

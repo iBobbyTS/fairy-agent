@@ -216,7 +216,9 @@ test('DSM cloning waits for stable identity and removes only its owned clone', a
   const owned = randomUUID();
   let clone;
   let transient = true;
-  let listBusy = true;
+  let listBusy = 5;
+  let denied = false;
+  let submitted = 0;
   let spawnUnavailable = true;
   const deleted = [];
   const broker = createSynologyCloner({ template, slots: [{ id: slot, host: slot }], memory: 4096, db,
@@ -232,8 +234,12 @@ test('DSM cloning waits for stable identity and removes only its owned clone', a
       if (args.includes('api=SYNO.Virtualization.Network')) {
         data = { networks: [{ network_id: template.networkId, type: 'private' }] };
       } else if (method === 'list') {
-        if (clone && listBusy) {
-          listBusy = false;
+        if (denied) {
+          denied = false;
+          return { stdout: JSON.stringify({ success: false, error: { code: 403 } }) };
+        }
+        if (clone && listBusy > 0) {
+          listBusy--;
           return { stdout: JSON.stringify({ success: false, error: { code: 402 } }) };
         }
         data = { guests: clone ? [base, clone] : [base] };
@@ -250,7 +256,10 @@ test('DSM cloning waits for stable identity and removes only its owned clone', a
         if (spawnUnavailable) throw Object.assign(new Error('cannot spawn DSM client'), {
           code: 'ENOENT', syscall: 'spawn /usr/syno/bin/synowebapi',
         });
+        submitted++;
         clone = { ...base, guest_id: owned, guest_name: read('name') };
+        denied = true;
+        throw new Error('lost clone response');
       } else if (method === 'poweron' || method === 'poweroff') {
         assert.equal(read('guest_id'), owned);
         clone.status = method === 'poweron' ? 'running' : 'shutdown';
@@ -262,13 +271,23 @@ test('DSM cloning waits for stable identity and removes only its owned clone', a
       return { stdout: JSON.stringify({ success: true, data }) };
     },
   });
-  const signal = AbortSignal.timeout(5000);
+  const signal = AbortSignal.timeout(15_000);
   await broker.check();
   assert.equal(await broker.power.status(slot, signal), 'off');
   await assert.rejects(broker.provision(slot, randomUUID(), signal), { code: 'ENOENT' });
   assert.equal(db.prepare('SELECT COUNT(*) AS total FROM vm_clones').get().total, 0);
   spawnUnavailable = false;
+  await assert.rejects(broker.provision(slot, epoch, signal), { dsmCode: 403 });
+  await assert.rejects(broker.provision(slot, randomUUID(), signal), /still has a clone/);
   await broker.provision(slot, epoch, signal);
+  assert.equal(submitted, 1);
+  assert.equal(listBusy, 0);
+  const observer = new AbortController();
+  listBusy = 1;
+  const reading = broker.power.status(slot, observer.signal);
+  observer.abort();
+  await assert.rejects(reading, { name: 'AbortError' });
+  assert.equal(await broker.power.status(slot, signal), 'off');
   await broker.power.start(slot, signal);
   assert.deepEqual(await broker.endpoint(slot, signal), { host: slot, port: 8443, serverFingerprint256: 'a'.repeat(64) });
   await assert.rejects(broker.destroy(slot, randomUUID()), /different execution VM generation/);

@@ -57,21 +57,26 @@ function chatStub() {
 }
 
 // A stand-in for the execution broker: it answers the protocol the client speaks.
-function brokerStub({ output = Buffer.from('made in workspace') } = {}) {
+function brokerStub({ output = Buffer.from('made in workspace'), turnWorkspace = false, onPrepare, rejectFinish } = {}) {
   const scopes = new Map();
   const operations = new Map();
+  const finishes = [];
+  const cancelled = [];
   const uploads = [];
   const sha256 = createHash('sha256').update(output).digest('hex');
   const server = createServer(async (req, res) => {
     const json = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
-    if (req.url === '/readyz') return json(200, { ready: true, protocol: 1, backend: 'container', network: 'public-ipv4' });
+    if (req.url === '/readyz') return json(200, { ready: true, protocol: 1, backend: 'container', network: 'public-ipv4',
+      ...(turnWorkspace && { workspaceLifetime: 'turn' }) });
     if (req.url === '/v1/prepare') {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks).toString());
-      const generation = scopes.get(body.scope)?.generation ?? 'gen-1';
+      const before = scopes.get(body.scope);
+      const generation = body.recreate ? 'gen-2' : before?.generation ?? 'gen-1';
       scopes.set(body.scope, { generation, state: 'active', inputs: body.inputs });
       operations.set(body.operationId, body);
+      onPrepare?.(body);
       // Every input is asked for, so the upload from the library is exercised on each run.
       return json(200, { operationId: body.operationId, generation, missing: body.inputs.map(item => item.alias) });
     }
@@ -84,16 +89,29 @@ function brokerStub({ output = Buffer.from('made in workspace') } = {}) {
       return json(200, { bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') });
     }
     const op = /^\/v1\/operations\/([a-z0-9]+)(?:\/(renew|run))?$/.exec(req.url);
+    if (op && req.method === 'DELETE') {
+      cancelled.push(op[1]);
+      return json(200, { cancelled: true });
+    }
     if (op?.[2] === 'renew') return json(200, { ok: true });
     if (op?.[2] === 'run') {
       const body = operations.get(op[1]);
-      return json(200, { generation: 'gen-1', status: 'exited', exitCode: 0, stdout: 'Task stdout', stderr: '',
+      return json(200, { generation: scopes.get(body.scope).generation, status: 'exited', exitCode: 0, stdout: 'Task stdout', stderr: '',
         outputs: body.outputs.filter(item => item.name !== 'missing.txt').map(item => ({ ...item, bytes: output.length, sha256 })) });
     }
     const out = /^\/v1\/operations\/([a-z0-9]+)\/outputs\/(.+)$/.exec(req.url);
     if (out) {
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(output.length) });
       return res.end(output);
+    }
+    if (req.method === 'POST' && req.url.endsWith('/finish')) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const scope = req.url.split('/')[3];
+      finishes.push({ scope, ...JSON.parse(Buffer.concat(chunks)) });
+      if (rejectFinish?.()) return json(200, { ok: false });
+      scopes.set(scope, { generation: scopes.get(scope).generation, state: 'destroyed', reason: 'turn_finished', inputs: [] });
+      return json(200, { ok: true });
     }
     if (req.url.startsWith('/v1/scopes/')) {
       const scope = scopes.get(req.url.slice('/v1/scopes/'.length));
@@ -107,7 +125,7 @@ function brokerStub({ output = Buffer.from('made in workspace') } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'exec-'));
   const socket = join(directory, 's');
   return new Promise(resolve => server.listen(socket, () => resolve({
-    socket, scopes, uploads,
+    socket, scopes, uploads, operations, finishes, cancelled,
     close: () => new Promise(done => { server.closeAllConnections(); server.close(() => { rmSync(directory, { recursive: true, force: true }); done(); }); }),
   })));
 }
@@ -175,6 +193,85 @@ test('run_container keeps a workspace per Assistant, reads a library input, and 
   assert.deepEqual(broker.uploads.at(-1), { alias: 'result.txt', bytes: output });
   assert.equal(broker.scopes.size, 2);
   assert.ok(broker.scopes.has(scope));
+});
+
+async function workspaceHarness(t, options) {
+  const broker = await brokerStub({ turnWorkspace: true, ...options });
+  t.after(() => broker.close());
+  const execution = createAmbientExecution({
+    env: { CHAT_EXEC_BACKEND: 'container', CHAT_EXEC_SOCKET: broker.socket, CHAT_EXEC_POOL_URL: 'https://broker.invalid' },
+  });
+  t.after(() => execution.close());
+  const run = (workspace, callId, signal = new AbortController().signal) => execution.tool.execute(
+    { command: 'true' }, { callId, signal }, { workspace, assistantId: 'assistant-1', live: () => true });
+  return { broker, execution, run };
+}
+
+test('turn workspaces allow a cold clone, survive multiple calls and start clean next turn', async t => {
+  const { broker, execution, run } = await workspaceHarness(t);
+  const timeouts = t.mock.method(AbortSignal, 'timeout');
+  const first = {};
+  await run(first, 'one');
+  assert.ok(timeouts.mock.calls.some(({ arguments: [ms] }) => ms === 360_000));
+  await run(first, 'two');
+  const [one, two] = broker.operations.values();
+  assert.equal(one.scope, two.scope);
+  assert.equal(two.expectedGeneration, 'gen-1');
+  assert.equal(two.recreate, false);
+  assert.deepEqual(broker.finishes, []);
+  await Promise.all([execution.finishTurn(first), execution.finishTurn(first)]);
+  assert.deepEqual(broker.finishes, [{ scope: two.scope, operationId: two.operationId, generation: 'gen-1' }]);
+  const next = {};
+  await run(next, 'three');
+  const three = [...broker.operations.values()].at(-1);
+  assert.equal(three.scope, two.scope);
+  assert.equal(three.expectedGeneration, 'gen-1');
+  assert.equal(three.recreate, true);
+  await execution.finishTurn(first);
+  await execution.finishTurn({});
+  assert.equal(broker.finishes.length, 1);
+  await execution.finishTurn(next);
+  assert.deepEqual(broker.finishes.at(-1), { scope: three.scope, operationId: three.operationId, generation: 'gen-2' });
+});
+
+test('cancel during prepare finishes the submitted operation even without its admission reply', async t => {
+  const controller = new AbortController();
+  const { broker, execution, run } = await workspaceHarness(t, { onPrepare: () => controller.abort() });
+  const workspace = {};
+  await assert.rejects(run(workspace, 'cancel', controller.signal), /cancelled/);
+  const [{ scope, operationId }] = broker.operations.values();
+  assert.deepEqual(broker.cancelled, [operationId]);
+  await execution.finishTurn(workspace);
+  assert.deepEqual(broker.finishes, [{ scope, operationId, generation: null }]);
+});
+
+test('a rejected finish must be retried before using the same Assistant workspace again', async t => {
+  let reject = true;
+  const { broker, execution, run } = await workspaceHarness(t, { rejectFinish: () => reject });
+  const first = {};
+  await run(first, 'one');
+  await execution.finishTurn(first);
+  reject = false;
+  const next = {};
+  await run(next, 'two');
+  assert.equal(broker.finishes.length, 2);
+  assert.deepEqual(broker.finishes[1], broker.finishes[0]);
+  assert.equal([...broker.operations.values()].at(-1).recreate, true);
+  await execution.finishTurn(next);
+});
+
+test('a persistent pool keeps its workspace and still requires explicit recreation', async t => {
+  const { broker, execution, run } = await workspaceHarness(t, { turnWorkspace: false });
+  const timeouts = t.mock.method(AbortSignal, 'timeout');
+  const workspace = {};
+  await run(workspace, 'one');
+  assert.ok(timeouts.mock.calls.some(({ arguments: [ms] }) => ms === 180_000));
+  await execution.finishTurn(workspace);
+  assert.deepEqual(broker.finishes, []);
+  const [scope] = broker.scopes.values();
+  scope.state = 'destroyed';
+  await assert.rejects(run({}, 'two'), /recreate=true/);
+  assert.equal(broker.operations.size, 1);
 });
 
 test('the tool rejects what it will not pass to the broker before any request is made', async t => {
@@ -362,6 +459,26 @@ test('both native tools register through defineTool with a callable callback whe
   t.after(() => driver.close());
   assert.equal(await runNativeTurn(driver, signal), 'Done');
   assert.equal(registered.length > 0, true);
+});
+
+test('driver finishes the admitted turn workspace even when a tool or the turn fails', async t => {
+  setExecutionEnvironment(t, '1');
+  const broker = await brokerStub({ turnWorkspace: true });
+  t.after(() => broker.close());
+  process.env.CHAT_EXEC_BACKEND = 'container';
+  process.env.CHAT_EXEC_SOCKET = broker.socket;
+  const signal = new AbortController().signal;
+  const { driver, registered } = driverHarness(async ({ agent }) => {
+    const tool = registered.find(definition => definition.name === 'run_container');
+    await assert.rejects(tool.execute({ command: 'true', outputs: [{ name: 'missing.txt' }] },
+      { agent, signal, callId: 'failed-output' }), /Missing declared output/);
+    assert.deepEqual(broker.finishes, []);
+    throw new Error('Turn failed');
+  });
+  t.after(() => driver.close());
+  await assert.rejects(runNativeTurn(driver, signal), /Turn failed/);
+  const [{ scope, operationId }] = broker.operations.values();
+  assert.deepEqual(broker.finishes, [{ scope, operationId, generation: 'gen-1' }]);
 });
 
 test('the native tools stay out of reach when native execution is disabled', async t => {

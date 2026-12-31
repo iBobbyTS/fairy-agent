@@ -5,6 +5,7 @@ import { validatePrepare } from './scheduler.mjs';
 
 const none = { state: 'none', generation: null, inputs: [] };
 const leaseWindowMs = 50_000;
+const prepareTimeoutMs = 360_000;
 const scopePath = scope => '/v1/scopes/' + scope;
 const opPath = operation => '/v1/operations/' + operation;
 const reject = (status, code) => Object.assign(new Error(code), { status, code });
@@ -68,6 +69,9 @@ export function createVmPoolScheduler({
   const allocated = () => new Set(db.prepare(`SELECT guest FROM environments WHERE guest IS NOT NULL
     UNION SELECT slot FROM vm_standby`).all().map(row => row.guest));
   const limit = Math.min(maxEnvironments, standbyPolicy?.maxPoweredVms ?? maxEnvironments);
+  const onDemand = standbyPolicy?.prewarm === false;
+  // Keep old slots reserved until sweep confirms their removal, never adopt them.
+  if (onDemand) db.exec("UPDATE vm_standby SET state='draining' WHERE state!='draining'");
 
   const lookup = scope => db.prepare('SELECT * FROM environments WHERE scope=?').get(scope);
   const operation = id => db.prepare('SELECT * FROM operations WHERE id=?').get(id);
@@ -127,15 +131,15 @@ export function createVmPoolScheduler({
     };
   }
 
-  async function withGuest(row, signal, action, used = () => false, warmed) {
+  async function withGuest(row, signal, action, used = () => false, { warming, deadline } = {}) {
     const active = hold(row, signal);
     let release;
     let result;
     try {
-      if (warmed && !await warmed) throw reject(503, 'standby_unavailable');
+      if (warming && !await warming) throw reject(503, 'standby_unavailable');
       active.signal.throwIfAborted();
       await disposable?.provision(row.guest, row.epoch, active.signal);
-      release = await power.acquire(row.guest, active.signal);
+      release = await power.acquire(row.guest, active.signal, deadline);
       result = await action(await upstream(row.guest, active.signal));
       return result;
     } finally {
@@ -195,7 +199,7 @@ export function createVmPoolScheduler({
   }
 
   function maintainStandby() {
-    if (!standbyPolicy || closing || standbyWork) return;
+    if (!standbyPolicy || onDemand || closing || standbyWork) return;
     let row = standby();
     if (row?.state === 'ready') {
       if (now() - row.ready_at < standbyPolicy.idleMs) return;
@@ -213,7 +217,7 @@ export function createVmPoolScheduler({
     const selected = row;
     let complete = false;
     standbyWork = (async () => {
-      const signal = AbortSignal.any([standbyLifetime.signal, AbortSignal.timeout(360_000)]);
+      const signal = AbortSignal.any([standbyLifetime.signal, AbortSignal.timeout(prepareTimeoutMs)]);
       await disposable.provision(selected.slot, selected.epoch, signal);
       const release = await power.acquire(selected.slot, signal);
       try {
@@ -314,7 +318,10 @@ export function createVmPoolScheduler({
   async function prepare(value, signal) {
     const request = validatePrepare(value);
     const digest = createHash('sha256').update(JSON.stringify(request)).digest('hex');
-    const wait = AbortSignal.any([...(signal ? [signal] : []), standbyLifetime.signal, AbortSignal.timeout(120_000)]);
+    const deadline = onDemand ? AbortSignal.timeout(prepareTimeoutMs) : undefined;
+    const wait = AbortSignal.any([...(signal ? [signal] : []), standbyLifetime.signal,
+      deadline ?? AbortSignal.timeout(120_000)]);
+    if (onDemand) wait.throwIfAborted();
     maintainStandby();
     let claim = reserve(request, digest);
     while (claim.full || claim.retired) {
@@ -328,7 +335,7 @@ export function createVmPoolScheduler({
     const { row } = claim;
     if (!row || busy.has(row.scope)) throw reject(409, 'scope_busy');
     maintainStandby();
-    return withGuest(row, signal, async client => {
+    return withGuest(row, onDemand ? wait : signal, async client => {
       if (lookup(row.scope)?.state === 'destroyed') throw reject(409, 'environment_destroyed');
       const remote = await client.json('GET', scopePath(row.scope));
       if (!claim.existing && row.state === 'active' &&
@@ -355,7 +362,7 @@ export function createVmPoolScheduler({
       if (lookup(row.scope)?.state === 'destroyed') throw reject(409, 'environment_destroyed');
       saveScope(row, { state: 'active', generation: reply.generation, inputs: remote.inputs });
       return reply;
-    }, undefined, claim.warming).catch(error => {
+    }, undefined, { warming: claim.warming, deadline }).catch(error => {
       // A failed first admission may have left a clone or a submitted DSM job.
       const current = lookup(row.scope);
       if (disposable && current?.state === 'pending' && current.epoch === row.epoch) {

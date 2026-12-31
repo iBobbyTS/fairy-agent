@@ -1,4 +1,4 @@
-import { previewKind, type createDocuments } from './documents.mjs';
+import { documentTimeout, previewKind, type createDocuments } from './documents.mjs';
 import { pipeline } from 'node:stream/promises';
 import { createHash } from 'node:crypto';
 import { appPrompt, sandboxOrigin } from './html-app.mjs';
@@ -293,7 +293,10 @@ export function startHttp(ctx: FairyRuntime, chat: ChatRoutes) {
         }
         if (method !== 'POST') throw new HttpError(405, 'Use POST for artifact actions.');
         const input = await body(req, 1_640_000);
-        return json(res, 200, await artifacts.action(input, 'ambient', AbortSignal.timeout(50_000)));
+        const target = input.action === 'read' && input.list_revisions !== true ? artifacts.get(input.id, input.revisionId) : undefined;
+        const needsParser = target?.kind === 'file' && ['office', 'pdf', 'image', 'audio', 'video'].includes(target.previewKind);
+        const signal = needsParser ? executionSignal(res, documentTimeout + 2000) : AbortSignal.timeout(50_000);
+        return json(res, 200, await artifacts.action(input, 'ambient', signal));
       }
       // Native execution of a product that keeps no files of its own. An input is a file of the shared library,
       // streamed under its revision ID; a delivered file is stored there, as a Chat deliverable is.

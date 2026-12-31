@@ -199,7 +199,11 @@ export async function portalApi(request: Request, url: URL, upstreams: PortalUps
   const length = request.headers.get('content-length');
   if ((upload || uploadPart) && length !== null) headers.set('content-length', length);
   const draftAction = name === 'connector' && /^\/accounts\/[a-f0-9-]{36}\/drafts\//.test(path);
-  const timeout = upload || uploadPart ? undefined : setTimeout(() => connection.abort(), aiSearch || draftAction ? 65000 : 10000);
+  const preview = readOnly && name === 'chat' &&
+    (/^\/(?:files|collections\/[0-9a-f-]+\/sources)\/[0-9a-f-]+$/.test(path) ||
+      /^\/resource-revisions\/[0-9a-f-]+\/content$/.test(path)) && url.searchParams.has('preview');
+  const timeout = upload || uploadPart ? undefined : setTimeout(() => connection.abort(),
+    preview ? 310_000 : aiSearch || draftAction ? 65_000 : 10_000);
   try {
     // Node-based regressions also use this path with streamed request bodies.
     const options: RequestInit & {duplex: "half"} = {
@@ -214,10 +218,7 @@ export async function portalApi(request: Request, url: URL, upstreams: PortalUps
     if (callback) out.set('referrer-policy', 'no-referrer');
     const isMapWorker = name === 'chat' && path === '/openui/map-worker.js' && response.ok
       && out.get('content-type')?.startsWith('text/javascript');
-    const isPdfPreview = name === 'chat' &&
-      (/^\/(?:files|collections\/[0-9a-f-]+\/sources)\/[0-9a-f-]+$/.test(path) ||
-        /^\/resource-revisions\/[0-9a-f-]+\/content$/.test(path)) && url.searchParams.has('preview')
-      && response.ok && out.get('content-type') === 'application/pdf';
+    const isPdfPreview = preview && response.ok && out.get('content-type') === 'application/pdf';
     out.set('content-security-policy', isMapWorker
       ? "default-src 'none'; connect-src https://tiles.openfreemap.org https://*.tile.openfreemap.org https://server.arcgisonline.com"
       : isPdfPreview ? "default-src 'none'; frame-ancestors 'self'"

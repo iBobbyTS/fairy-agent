@@ -47,11 +47,13 @@ export function createConnectorTools(base: string, token: string, active: (id: s
   }
 
   async function call<T>(path: string, signal: AbortSignal, body?: object) {
+    const attachment = body && 'action' in body && ['read_mail_attachment', 'read_chat_attachment'].includes(String(body.action));
+    const timeout = attachment ? 240_000 + 120_000 : body ? 45_000 : 25_000;
     const result = await fetcher(new URL('/internal/chat/v1/' + path, endpoint), {
       method: body ? 'POST' : 'GET',
       headers: { authorization: 'Bearer ' + token, ...(body && { 'content-type': 'application/json' }) },
       ...(body && { body: JSON.stringify(body) }), redirect: 'error',
-      signal: AbortSignal.any([signal, AbortSignal.timeout(body ? (('action' in body && ['read_mail_attachment', 'read_chat_attachment'].includes(String(body.action))) ? 120_000 : 45_000) : 25_000)]),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     });
     if (!result.ok) {
       if (result.status === 403) throw new Error('This operation is disabled for the selected Chat source.');

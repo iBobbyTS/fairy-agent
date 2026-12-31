@@ -1,5 +1,24 @@
 import { setTimeout as wait } from 'node:timers/promises';
 
+// Charge a single cold-boot allowance per turn, and only if a VM-backed tool runs.
+export function turnBudget(parent) {
+  const controller = new AbortController();
+  const started = Date.now();
+  let allowance = 0;
+  const expired = () => controller.abort(new DOMException('Turn deadline exceeded', 'TimeoutError'));
+  let timer = setTimeout(expired, 180_000).unref();
+  return {
+    signal: AbortSignal.any([parent, controller.signal]),
+    reserve(ms) {
+      if (ms <= allowance || controller.signal.aborted) return;
+      allowance = ms;
+      clearTimeout(timer);
+      timer = setTimeout(expired, Math.max(0, started + 180_000 + allowance - Date.now())).unref();
+    },
+    [Symbol.dispose]() { clearTimeout(timer); },
+  };
+}
+
 // A single outstanding timeout. An absent deadline means no wake-up, not a periodic scan.
 export function deadline(now, work, logger) {
   let timer;

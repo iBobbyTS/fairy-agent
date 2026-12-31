@@ -9,7 +9,8 @@ from common import atomic, hash_file, output, require_root, run
 
 
 ENTRY = ("vmm-pool.mjs", "vmm-pool-scheduler.mjs", "vmm-pool-power.mjs", "vmm-clones.mjs",
-         "broker.mjs", "scheduler.mjs", "storage.mjs", "docker-backend.mjs", "document-relay.mjs")
+         "broker.mjs", "scheduler.mjs", "storage.mjs", "docker-backend.mjs", "document-relay.mjs",
+         "document-power.mjs")
 
 
 def main():

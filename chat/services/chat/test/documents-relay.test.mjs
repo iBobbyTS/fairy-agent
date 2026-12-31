@@ -17,6 +17,24 @@ async function listen(t, server) {
 const options = Buffer.from('{"action":"index","cursor":2}').toString('base64url');
 const source = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:10';
 
+test('only document requests wait for VM startup, including backpressure on the incoming upload', async t => {
+  const guest = await listen(t, http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' }).end('{"ready":true}');
+  }));
+  const deadline = t.mock.method(AbortSignal, 'timeout');
+  const server = createDocumentRelay(opts => http.request(guest, opts));
+  const relay = await listen(t, server);
+  assert.equal(server.headersTimeout, 5000);
+  assert.equal(server.requestTimeout, 298_000);
+  assert.equal((await fetch(new URL('/document', relay), {
+    method: 'POST', body: 'file', headers: { 'x-document-options': options },
+  })).status, 200);
+  assert.deepEqual(deadline.mock.calls.map(call => call.arguments[0]), [297_000]);
+  assert.equal((await fetch(new URL('/readyz', relay))).status, 200);
+  assert.deepEqual(deadline.mock.calls.map(call => call.arguments[0]), [297_000, 3000]);
+});
+
 test('the relay forwards the byte stream and PDF cache headers only, preserving reuse misses and binary results', async t => {
   const seen = [];
   const guest = await listen(t, http.createServer(async (req, res) => {

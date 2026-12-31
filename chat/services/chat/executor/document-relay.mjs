@@ -28,6 +28,7 @@ async function withSocket(path, use) {
 
 export async function documentReady(path) {
   try {
+    if (typeof path !== 'string') return await path.ready();
     return await withSocket(path, socketPath => new Promise(resolve => {
       const socket = connect(socketPath);
       const done = value => { socket.destroy(); resolve(value); };
@@ -38,6 +39,14 @@ export async function documentReady(path) {
   } catch {
     return false;
   }
+}
+
+// The guest connects only to its pinned Unix socket. The pool connects to a
+// fixed mTLS endpoint, after validation and for the duration of one lease.
+function withRequest(target, signal, use) {
+  if (typeof target !== 'string') return target.withRequest(signal, use);
+  return withSocket(target, socketPath => use((options, callback) =>
+    request({ ...options, socketPath, path: '/document' }, callback)));
 }
 
 export async function relayDocument(path, req, res) {
@@ -62,15 +71,15 @@ export async function relayDocument(path, req, res) {
   }
   const controller = new AbortController();
   const abort = () => controller.abort();
-  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(55_000)]);
   res.once('close', abort);
   req.once('aborted', abort);
   try {
-    await withSocket(path, async socketPath => {
+    await withRequest(path, controller.signal, async send => {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(55_000)]);
       let upstream;
       try {
         const reply = await new Promise((resolve, reject) => {
-          upstream = request({ socketPath, path: '/document', method: 'POST', headers, signal, agent: false }, resolve);
+          upstream = send({ method: 'POST', headers, signal, agent: false }, resolve);
           upstream.once('error', reject);
           req.pipe(upstream);
         });

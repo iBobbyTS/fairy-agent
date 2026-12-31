@@ -270,6 +270,22 @@ test('NAS file uploads stream parts and forward upload headers only on matching 
   ]);
 });
 
+test('only authenticated document preview paths have a cold-start allowance', async t => {
+  const durations = [];
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    durations.push(ms); return schedule(fn, ms, ...args);
+  });
+  const origin = 'https://agent.example.test';
+  const env = { APP_HOST: new URL(origin).hostname, NAS_CHAT: { fetch: async () => new Response('ok') } };
+  for (const [path, limit] of [['/files/a?preview', 310000], ['/resource-revisions/b/content?preview', 310000],
+    ['/collections/c/sources/d?preview', 310000], ['/files/a', 10000], ['/models?preview', 10000]]) {
+    durations.length = 0;
+    await worker.fetch(new Request(origin + '/api/chat' + path), env, access);
+    assert.equal(durations[0], limit, path);
+  }
+});
+
 test('revision PDF preview preserves the Portal iframe policy only for PDF responses', async () => {
   const origin = 'https://agent.example.test';
   const path = '/api/chat/resource-revisions/345de8d4-93d9-45e7-b634-1ce4f4643a83/content';

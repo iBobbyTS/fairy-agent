@@ -48,14 +48,16 @@ export function createSynologyCloner({ template, slots, memory, idleMs, db, clie
   }
 
   async function read(endpoint, method, params, signal = AbortSignal.timeout(8000)) {
-    for (let retries = 0; ; retries++) {
+    const waiting = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+    for (let backoff = 250; ; backoff = Math.min(1000, backoff + 250)) {
+      waiting.throwIfAborted();
       try {
-        return await api(endpoint, method, params, signal);
+        return await api(endpoint, method, params, waiting);
       } catch (error) {
         // DSM occasionally rejects read-only queries while a clone or deletion
         // is committing. Wait for an observation instead of treating it as absence.
-        if (error.dsmCode !== 402 || retries === 3) throw error;
-        await delay(250 * (retries + 1), undefined, { signal });
+        if (error.dsmCode !== 402) throw error;
+        await delay(backoff, undefined, { signal: waiting });
       }
     }
   }
@@ -78,13 +80,13 @@ export function createSynologyCloner({ template, slots, memory, idleMs, db, clie
     }
   }
 
-  async function check() {
-    const info = await read(guestApi, 'get', { guest_id: template.id });
+  async function check(signal) {
+    const info = await read(guestApi, 'get', { guest_id: template.id }, signal);
     verify(info, template.name, template.id, templateDescription);
     if (info.status !== 'shutdown' || info.vram_size !== memory) {
       throw new Error('The sealed execution template must be off and match vmMemoryMiB.');
     }
-    const { networks } = await read('SYNO.Virtualization.Network', 'list');
+    const { networks } = await read('SYNO.Virtualization.Network', 'list', {}, signal);
     if (!networks.some(network => network.network_id === template.networkId && network.type === 'private')) {
       throw new Error('The execution template must be on the isolated VMM network.');
     }
@@ -116,11 +118,11 @@ export function createSynologyCloner({ template, slots, memory, idleMs, db, clie
       if (row?.epoch !== undefined && row.epoch !== epoch) throw new Error('Execution VM slot still has a clone.');
       if (row?.uuid) return;
       const name = cloneName(epoch);
-      const deadline = AbortSignal.timeout(85_000);
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(85_000)]);
       if (!row) {
-        await check();
-        if (await lookup(name, signal)) throw new Error('An unowned DSM clone has the requested name.');
-        signal.throwIfAborted();
+        await check(deadline);
+        if (await lookup(name, deadline)) throw new Error('An unowned DSM clone has the requested name.');
+        deadline.throwIfAborted();
         db.prepare('INSERT INTO vm_clones (slot,epoch) VALUES (?,?)').run(slot, epoch);
         // Record intent first. A timeout cannot prove DSM did not accept the request.
         try {

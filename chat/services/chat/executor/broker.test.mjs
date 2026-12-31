@@ -13,6 +13,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { startExecutorServer } from './broker.mjs';
 import { documentReady } from './document-relay.mjs';
+import { pooledDocuments } from './vmm-pool.mjs';
 import { createScheduler } from './scheduler.mjs';
 import { createExecutorStorage } from './storage.mjs';
 
@@ -259,6 +260,53 @@ test('VMM mTLS forwards only bounded document operations to the isolated parser 
   assert.equal((await invoke()).status, 502);
   response = 'pdf';
   assert.deepEqual((await invoke(file, { 'x-document-options': options('preview') })).body, Buffer.from('%PDF-'));
+});
+
+test('pooled document health and invalid input never wake the guest; valid data holds a lease through mTLS', async t => {
+  const { dir, auth, pin } = await certificateFixture(t);
+  const tls = { host: '127.0.0.1', clientFingerprint256: pin, caFile: join(dir, 'ca.pem'),
+    certFile: join(dir, 'server.pem'), keyFile: join(dir, 'server.key') };
+  const socket = join(dir, 'doc.sock');
+  let wakes = 0, leases = 0, reads = 0;
+  const parser = createHttpServer(async (req, res) => {
+    assert.equal(leases, 1);
+    assert.equal(req.url, '/document');
+    assert.equal(req.headers['x-private'], undefined);
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    assert.equal(Buffer.concat(chunks).toString(), 'local fixture');
+    reads++;
+    res.writeHead(200, { 'content-type': 'application/json' }).end('{"pageCount":1}');
+  }).listen(socket);
+  await once(parser, 'listening');
+  t.after(() => new Promise(resolve => parser.close(resolve)));
+  const guest = await startExecutorServer({ listen: { ...tls, port: await privatePort() }, scheduler: {}, documents: socket });
+  t.after(() => new Promise(resolve => guest.close(resolve)));
+  const guestConfig = { ...tls, port: guest.address().port, certFile: join(dir, 'chat.pem'), keyFile: join(dir, 'chat.key'),
+    serverFingerprint256: new X509Certificate(await readFile(tls.certFile)).fingerprint256.replaceAll(':', '').toLowerCase() };
+  const documents = await pooledDocuments(guestConfig, ({ probe }) => ({
+    ready: async () => true,
+    async acquire(signal) {
+      wakes++;
+      assert.ok(await probe(signal));
+      leases++;
+      return () => { leases--; };
+    },
+  }));
+  const port = await privatePort();
+  const pool = await startExecutorServer({ listen: { ...tls, port }, scheduler: {}, documents });
+  t.after(() => new Promise(resolve => pool.close(resolve)));
+  const chat = await auth('chat');
+  const post = (action, credentials = chat) => send(port, credentials, 'POST', '/v1/document', Buffer.from('local fixture'),
+    undefined, undefined, { 'x-private': 'ignore', 'x-document-options': Buffer.from(JSON.stringify({action})).toString('base64url') });
+  assert.equal((await send(port, chat, 'GET', '/v1/documents/readyz')).status, 200);
+  assert.equal((await post('unknown')).status, 400);
+  assert.equal((await post('index', await auth('another-client'))).status, 403);
+  assert.equal(wakes, 0);
+  assert.deepEqual((await post('index')).body, {pageCount: 1});
+  await t.waitFor(() => assert.equal(leases, 0));
+  assert.equal(wakes, 1);
+  assert.equal(reads, 1);
 });
 
 test('Linux document IPC pins the socket inode and rejects a linked socket', { skip: process.platform !== 'linux' }, async t => {

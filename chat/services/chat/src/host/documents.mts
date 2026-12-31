@@ -7,6 +7,8 @@ import { HttpError } from './http.mjs';
 
 const maxOffice = 32 * 1024 * 1024;
 const maxPdf = 64 * 1024 * 1024;
+// VM startup, guest parsing and the local relay round trip. Cache misses share this deadline.
+export const documentTimeout = 240_000 + 55_000 + 3000;
 const office = /\.(docx|xlsx|pptx)$/i;
 export const structuredDocument = (name: string) => office.test(name) || /\.pdf$/i.test(name);
 type MediaKind = 'image' | 'audio' | 'video';
@@ -47,7 +49,7 @@ export async function verifyDocument(socket: string | undefined, kind: string, b
   let report;
   try {
     const headers = { 'x-document-options': Buffer.from(JSON.stringify({ action: 'verify' })).toString('base64url') };
-    const response = await sidecar(socket, '/document', { stream, bytes }, AbortSignal.any([signal, AbortSignal.timeout(58_000)]),
+    const response = await sidecar(socket, '/document', { stream, bytes }, AbortSignal.any([signal, AbortSignal.timeout(documentTimeout)]),
       { limit: 16 * 1024, headers });
     report = JSON.parse(response.toString());
   } catch (error) {
@@ -73,7 +75,7 @@ export function createDocuments(socket: string, ctx: FairyRuntime) {
       throw new HttpError(413, 'Media reads accept up to 64 MiB. Use run_container and ffmpeg to extract a smaller sample.');
     }
     if (options.action !== 'media') checkSize(file.bytes, isPdf);
-    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(58_000)]);
+    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(documentTimeout)]);
     const limit = options.action === 'preview' ? maxOffice : 12 * 1024 * 1024;
     const headers: Record<string, string> = { 'x-document-options': Buffer.from(JSON.stringify(options)).toString('base64url') };
     const cacheable = isPdf && options.action === 'index' && file.bytes > 0 &&
