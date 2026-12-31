@@ -22,7 +22,7 @@
   import {ambientErrorMessage, ambientStatus, ambientTranslator} from './i18n/ambient.ts';
   import {artifactText} from './i18n/artifacts.ts';
   import {ArtifactError, loadArtifact, loadDraft, uploadFile, type UploadedFile} from './artifact-api.ts';
-  import {artifactLinks, withoutArtifactLinks} from './artifact-links.ts';
+  import {pasteArtifactLinks} from './artifact-links.ts';
   import {attachmentPayload, clipboardFiles, confirmUploadBytes, maxAmbientAttachments, postAttachmentMessage, remainingAttachmentSlots, uploadedTarget} from './ambient-upload.ts';
   import {artifactCardKey, errorText, newOpenArtifacts, requestJson, routeId} from './ambient-api.ts';
   import type {Assistant, AssistantArtifact, AssistantMessage} from './ambient-api.ts';
@@ -340,18 +340,19 @@
   function paste(event: ClipboardEvent & {currentTarget: HTMLTextAreaElement}) {
     const plain = event.clipboardData?.getData('text/plain') ?? '';
     const files = clipboardFiles(event.clipboardData);
-    const links = artifactLinks(plain);
     if (files.length && !plain) event.preventDefault();
-    else if (links.length) event.preventDefault();
     if (files.length) addFiles(files);
+    const slots = remainingAttachmentSlots(attached.length, uploads.length, largeFiles.length);
+    const {targets, rest, overflow} = pasteArtifactLinks(plain, location.origin, attached.map(item => item.target), slots);
+    if (overflow) uploadError = t('attachmentsFull', {count: maxAmbientAttachments});
+    if (!targets.length) return;
+    event.preventDefault();
     const field = event.currentTarget;
-    if (!plain || !field || !links.length) return;
     // The rest of the pasted text takes the place of the selection, as a paste would have written it.
-    const rest = withoutArtifactLinks(plain, links);
     const start = field.selectionStart;
     const end = field.selectionEnd;
     draft = draft.slice(0, start) + rest + draft.slice(end);
-    for (const link of links) attach(link.target);
+    for (const target of targets) attach(target);
     void tick().then(() => {
       field.focus();
       field.setSelectionRange(start + rest.length, start + rest.length);
@@ -359,11 +360,6 @@
   }
 
   function attach(target: AssistantArtifact) {
-    if (attached.some(item => artifactCardKey(item.target) === artifactCardKey(target))) return;
-    if (!remainingAttachmentSlots(attached.length, uploads.length, largeFiles.length)) {
-      uploadError = t('attachmentsFull', {count: maxAmbientAttachments});
-      return;
-    }
     const entry: Attachment = {target};
     attached = [...attached, entry];
     void nameAttachment(entry, assistantId, conversationEpoch);

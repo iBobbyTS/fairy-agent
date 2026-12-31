@@ -142,6 +142,20 @@ test('unusable stored entries are dropped and the active index is clamped', () =
   assert.equal(record.active, 0);
 });
 
+test('restoring tabs tracks the original active and preview slots across unusable entries', () => {
+  const a = document('a'), b = document('b'), c = document('c');
+  const restore = (tabs, active, preview) => readArtifactTabs(
+    memoryStorage(JSON.stringify({library: {tabs, active, preview}})), 'library');
+  const shifted = restore([null, a, b], 1, 1);
+  assert.deepEqual(shifted, {tabs: [a, b], active: 0, preview: 0});
+  assert.deepEqual(previewArtifactTab(shifted, c).tabs, [c, b]);
+  assert.deepEqual(restore([null, a, {}, b], 3, 1), {tabs: [a, b], active: 1, preview: 0});
+  const removed = restore([a, null, b], 1, 1);
+  assert.deepEqual(removed, {tabs: [a, b], active: 0});
+  assert.deepEqual(previewArtifactTab(removed, c).tabs, [a, b, c]);
+  assert.deepEqual(restore([a, b], 0, 1), {tabs: [a, b], active: 0, preview: 1});
+});
+
 test('a file is one tab by its resource, however many versions it has', () => {
   const first = {kind: 'file', id: 'v1', resourceId: 'r', title: 'plan.md'};
   assert.equal(artifactTabKey(first), 'file:resource:r');

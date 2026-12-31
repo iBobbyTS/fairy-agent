@@ -37,7 +37,8 @@ import { branchPoints, buildTranscript, callsTools, textOf, lastAnswerEndAt, pro
   PREFERENCES_TOOL, UPDATE_MEMORY_TOOL, QUESTION_TOOL } from './projection.mjs';
 import { transcriptPage, type TranscriptCursor } from './transcript.mjs';
 import { answerFiling, classifyFirstMessage, firstTurnOrganizer } from './classification.mjs';
-import { loadModelSettings, modelQueueRetries } from './model-settings.mjs';
+import { loadModelSettings } from './model-settings.mjs';
+import { queueSettlement, type QueuedMessage, type QueueState } from './queue-settlement.mjs';
 import { createModelProviders } from './model-providers.mjs';
 import { readModelProjection } from './model-projection.mjs';
 import { codexExpiry, providerTools, registerProviderTools, withToolDescription } from './provider-tools.mjs';
@@ -75,7 +76,7 @@ const cwd = process.cwd();
 
 type HistoryFile = { threadId: string; sessionId: SessionId; branchId: string; messageId: number; at: number };
 
-interface BranchState {
+interface BranchState extends QueueState {
   agent: AgentHandle['agent'];
   handle: AgentHandle;
   interactions: Interactions;
@@ -83,7 +84,6 @@ interface BranchState {
   draft: { attempt: LlmAttemptId; text: string; callsTools: boolean; reasoning: boolean; startedAt?: number } | null;
   task?: AbortController;
   forking?: boolean;
-  failed?: boolean;
   delegationAllowed?: 'all' | 'code';
   connectorRun?: ConnectorRun;
   nativeReady?: boolean;
@@ -101,20 +101,8 @@ interface BranchState {
   memoryWrite?: { branchId: string; messageId: string; remaining: number; preferences?: PreferenceGrant };
   personalization?: Personalization;
   history?: ReturnType<typeof buildTranscript> & { cursor: number; busy: boolean };
-  queue: QueuedMessage[];
-  queueActive?: string;
-  queuePromotion?: string;
-  promoted: Set<string>;
-  queueOwner?: { threadId: string; branchId: string };
   // Set while a turn that a scheduled task started in this existing chat runs.
   scheduledTurn?: boolean;
-}
-
-interface QueuedMessage {
-  message: UserMessage;
-  files: string[];
-  model: ModelSelection;
-  time: number;
 }
 
 interface SubmitOptions {
@@ -787,10 +775,16 @@ export function configureChat(ctx: FairyRuntime) {
   const connectors = connectorUrl && connectorToken ? createConnectorTools(connectorUrl, connectorToken, connectorRun,
     undefined, (reference, sessionId) => artifacts.recordEmailDraft({ ...reference, source: artifactSource(sessionId) })) : undefined;
   for (const { definition } of connectors?.tools ?? []) allowedTools.push(definition.name);
-  const queueRetries = modelQueueRetries(Boolean(projection), runQueue);
+  const settlement = queueSettlement<BranchState>({
+    queues, notify, externalModels: Boolean(projection),
+    busy: state => scheduledSessions.has(state.agent.id) || busy(state),
+    submit: (state, next, { threadId, branchId }) =>
+      submit(state, threadId, branchId, textOf(next.message), { ids: next.files, queued: next }),
+  });
+  const { runQueue, replaceQueue } = settlement;
   modelSettings.onChange(summaries.invalidate);
-  modelSettings.onChange(queueRetries.changed);
-  ctx.effect(() => queueRetries.close);
+  modelSettings.onChange(settlement.changed);
+  ctx.effect(() => settlement.close);
   ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
     const state = states.get(agent.id);
     if (!state) return next();
@@ -1085,9 +1079,7 @@ export function configureChat(ctx: FairyRuntime) {
     if (event.type === 'user/message' || event.type === 'tool/result') fileReferences.delete(session.id);
     const state = states.get(session.id);
     if (!state) return;
-    if (event.type === 'user/message' && state.promoted.delete(event.data.id)) {
-      replaceQueue(state, state.queue.filter(item => item.message.id !== event.data.id));
-    }
+    if (event.type === 'user/message') settlement.admitted(state, event.data.id);
     if (event.type === 'turn/start') state.documentTurn = `${session.id}:${event.data.turn}`;
     if (event.type === 'turn/end') state.promoted.clear();
     // A connector may have reloaded account permissions while executing this step.
@@ -1189,13 +1181,7 @@ export function configureChat(ctx: FairyRuntime) {
           try { state.agent.model.select(await modelChoice({}, previous)); }
           catch (error) { if (!(error instanceof HttpError && error.status === 503)) throw error; }
         }
-        if (state.queue.length) {
-          using cut = await observe(state);
-          const submitted = new Set(cut.events.flatMap(event => event.type === 'user/message' ? [event.data.id] : []));
-          replaceQueue(state, state.queue.filter(item => !submitted.has(item.message.id)));
-        }
-        state.queueOwner = { threadId, branchId: branch.id };
-        runQueue(state);
+        settlement.recover(state, { threadId, branchId: branch.id });
         return state;
       }).finally(() => loading.delete(branch.sessionId));
     loading.set(branch.sessionId, resume);
@@ -1238,7 +1224,7 @@ export function configureChat(ctx: FairyRuntime) {
       ...queueView(state),
       model: selection ? providerCatalog.idFor(selection.provider, selection.model) : '',
       reasoningEffort: selection?.reasoningEffort ?? null,
-      ...(state.failed ? { outcome: 'failed' as const, continueTurn: null, retryTurn: null } : {}),
+      ...(state.failed || settlement.pending(state) ? { outcome: 'failed' as const, continueTurn: null, retryTurn: null } : {}),
     };
   }
 
@@ -1345,14 +1331,6 @@ export function configureChat(ctx: FairyRuntime) {
       ...attachments, ...frozenArtifactContext(message.content), ...referenceBlock(frozenReferences(message.content))] };
   }
 
-  function replaceQueue(state: BranchState, queue: QueuedMessage[]) {
-    if (queue.length) queues.write(state.agent.id, queue);
-    else queues.remove(state.agent.id);
-    state.queue = queue;
-    if (!queue.length) queueRetries.forget(state);
-    notify(state);
-  }
-
   function pendingQueueItem(state: BranchState, id: string) {
     if (id === state.queueActive || id === state.queuePromotion || state.promoted.has(id)) return;
     return state.queue.find(item => item.message.id === id);
@@ -1396,23 +1374,6 @@ export function configureChat(ctx: FairyRuntime) {
     return result;
   }
 
-  function runQueue(state: BranchState) {
-    if (scheduledSessions.has(state.agent.id) || busy(state) || state.queueActive || state.queuePromotion || !state.queue.length || !state.queueOwner) return;
-    queueRetries.forget(state);
-    const { threadId, branchId } = state.queueOwner;
-    const next = state.queue[0];
-    state.queueActive = next.message.id;
-    try {
-      submit(state, threadId, branchId, textOf(next.message), { ids: next.files, queued: next });
-    } catch (error) {
-      state.queueActive = undefined;
-      console.error('[agent-chat] Could not start a queued message', error);
-      queueRetries.hold(state, queueRetries.revision);
-      state.failed = true;
-      notify(state);
-    }
-  }
-
   // Saves what a finished turn leaves open: one version per document, which the conversation shows as its card.
   async function settleEdits(state: BranchState) {
     const { saved, unsaved } = edits.settle(state.agent.id);
@@ -1429,7 +1390,7 @@ export function configureChat(ctx: FairyRuntime) {
     { mode, ids = [], attachments = [], selection, queued, delegationId, scheduledTurn }: SubmitOptions = {}) {
     dispatchable(state);
     const controller = new AbortController();
-    const modelRevision = queueRetries.revision;
+    const modelRevision = settlement.revision;
     const continuation = mode === 'continue';
     const scheduled = scheduledSessions.has(state.agent.id) || scheduledTurn === true;
     state.scheduledTurn = scheduled;
@@ -1446,6 +1407,7 @@ export function configureChat(ctx: FairyRuntime) {
     notify(state);
     void (async () => {
       let holdQueued = false;
+      let submitted = false;
       let ownsFiling = false;
       let backgroundFiling = false;
       try {
@@ -1529,6 +1491,7 @@ export function configureChat(ctx: FairyRuntime) {
           };
         }
         state.agent.followup(projected);
+        submitted = true;
         for (const id of ids) queueChatFile(files.info(id));
         await state.agent.whenIdle();
         await ctx.sessions.flush(state.agent.session);
@@ -1540,7 +1503,7 @@ export function configureChat(ctx: FairyRuntime) {
         }
       } catch (error) {
         // Keep unsent messages when there is temporarily no available Chat model.
-        holdQueued = Boolean(queued && error instanceof HttpError && error.status === 503);
+        holdQueued = Boolean(queued && !submitted && error instanceof HttpError && error.status === 503);
         state.failed = !controller.signal.aborted;
         if (state.failed && !holdQueued) console.error('[agent-chat] Fairy turn or durability checkpoint failed');
       } finally {
@@ -1571,18 +1534,7 @@ export function configureChat(ctx: FairyRuntime) {
         state.delegationAllowed = undefined;
         state.connectorRun = undefined;
         state.nativeReady = undefined;
-        if (queued) {
-          try {
-            if (!holdQueued) replaceQueue(state, state.queue.filter(item => item.message.id !== queued.message.id));
-            state.queueActive = undefined;
-          } catch (error) {
-            state.failed = true;
-            console.error('[agent-chat] Could not checkpoint a queued message', error);
-          }
-        }
-        notify(state);
-        if (holdQueued) queueRetries.hold(state, modelRevision);
-        else runQueue(state);
+        settlement.finish(state, queued, holdQueued ? modelRevision : undefined);
       }
     })();
   }
@@ -1751,9 +1703,9 @@ export function configureChat(ctx: FairyRuntime) {
       answerTimes.delete(sessionId);
       searchCache.delete(sessionId);
       widgets.remove(sessionId);
+      if (state) settlement.forget(state);
       queues.remove(sessionId);
       if (!state) continue;
-      queueRetries.forget(state);
       states.delete(sessionId);
       searchVariants.delete(sessionId);
       edits.discard(sessionId);
@@ -2323,7 +2275,7 @@ export function configureChat(ctx: FairyRuntime) {
           const { continueTurn, cursor } = await projected(state);
           dispatchable(state);
           getThread(threadId);
-          if (state.failed || continueTurn === null || continueTurn !== body.turn ||
+          if (state.failed || settlement.pending(state) || continueTurn === null || continueTurn !== body.turn ||
               cursor !== state.agent.session.seq) {
             throw new HttpError(409, 'This answer is no longer waiting to continue.');
           }

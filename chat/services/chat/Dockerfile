@@ -43,16 +43,21 @@ COPY services/chat/scripts/check-executor.mjs ./services/chat/scripts/
 # Keep the NAS preflight command stable across upgrades and rollbacks.
 RUN mkdir -p /app/services/chat/scripts \
     && ln -s /app/chat/services/chat/scripts/check-executor.mjs /app/services/chat/scripts/check-executor.mjs \
-    && chmod -R a+rX services/chat \
+    && chmod -R a+rX services/chat packages/runtime \
     && mkdir -p /data /workspace && chown node:node /data /workspace \
     && install -d -m 0700 -o node -g node /run/chat-sandbox
 USER node
 WORKDIR /workspace
 ENV FAIRY_HOME=/data
+RUN node --input-type=module -e "import '/app/chat/packages/runtime/index.mjs'"
 ENTRYPOINT ["node", "/app/chat/services/chat/dist/host/main.mjs"]
 
 FROM runtime AS probe
 COPY --chmod=0444 services/chat/test/probe/observer.mjs /app/chat/services/chat/test/probe/
+USER root
+RUN chmod 0555 /app/chat/services/chat/test /app/chat/services/chat/test/probe
+USER node
+RUN test -r /app/chat/services/chat/test/probe/observer.mjs
 
 FROM python:3.13.18-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3 AS sandbox-download
 ADD --checksum=sha256:2e064d3fb8172471d39d741348efa722349c40b96301f69968dff714999c584b https://github.com/brettcannon/cpython-wasi-build/releases/download/v3.14.7/python-3.14.7-wasi_sdk-24.zip /python.zip

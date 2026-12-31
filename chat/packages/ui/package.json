@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./artifact-links.ts": "./artifact-links.ts",
     "./colors.css": "./colors.css",
     "./ConversationLayout.svelte": "./ConversationLayout.svelte",
     "./MessageInput.svelte": "./MessageInput.svelte",

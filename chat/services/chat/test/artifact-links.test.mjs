@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { artifactKey, artifactLinkTarget, artifactLinks, withoutArtifactLinks } from '../src/ui/artifact-links.ts';
+import { artifactKey, artifactLinkTarget, artifactLinks, pasteChatArtifacts, withoutArtifactLinks } from '../src/ui/artifact-links.ts';
 
 // The same examples are pinned by the Portal, which writes the links.
 const origin = 'http://127.0.0.1:8780';
@@ -24,7 +24,31 @@ test('an email draft link carries its account and its exact draft ID', () => {
   assert.equal(artifactLinkTarget(origin + '/#artifacts/email_draft/' + accountId + '/not-base64!', origin), undefined);
 });
 
-test('pasted text yields its links and loses them with the punctuation that follows', () => {
+test('only canonical links with a provider draft ID can leave the message text', () => {
+  const prefix = origin + '/#artifacts/email_draft/' + accountId + '/';
+  const link = id => prefix + Buffer.from(id).toString('base64url');
+  for (const id of ['abc+1/2=', 'a'.repeat(1024)]) {
+    assert.deepEqual(artifactLinkTarget(link(id), origin), { kind: 'email_draft', accountId, draftId: id });
+  }
+  for (const href of [link('bad id'), link('非 ASCII'), link('x'.repeat(1025)), prefix + 'YR']) {
+    assert.equal(artifactLinkTarget(href, origin), undefined);
+    assert.equal(withoutArtifactLinks(href, artifactLinks(href, origin)), href);
+  }
+});
+
+test('the eighth attachment consumes only its first link; duplicates and overflow stay as text', () => {
+  const attached = Array.from({ length: 7 }, (_, i) => ({ kind: 'email_draft', accountId, draftId: `draft-${i}` }));
+  const document = { kind: 'document', id: documentId };
+  const docLink = origin + '/#artifacts/document/' + documentId;
+  const fileLink = origin + '/#artifacts/file/' + fileId;
+  const text = `Read (${docLink}), ${docLink} then ${fileLink}.`;
+  assert.deepEqual(pasteChatArtifacts(text, attached, origin), {
+    targets: [document], rest: `Read (), ${docLink} then ${fileLink}.`, overflow: true,
+  });
+  assert.deepEqual(pasteChatArtifacts(text, [...attached, document], origin), { targets: [], rest: text, overflow: true });
+});
+
+test('pasted text yields its links and leaves the punctuation that follows', () => {
   const text = 'Read http://127.0.0.1:8780/#artifacts/document/' + documentId + '. Then (' + origin + '/#artifacts/file/' + fileId +
     ') and https://example.com/#artifacts/document/' + documentId + ' end.';
   const links = artifactLinks(text, origin);

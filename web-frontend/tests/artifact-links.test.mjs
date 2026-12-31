@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  artifactHash, artifactHref, artifactLinkTarget, artifactLinks, chatMessageHash, withoutArtifactLinks,
+  artifactHash, artifactHref, artifactLinkTarget, artifactLinks, chatMessageHash, pasteArtifactLinks, withoutArtifactLinks,
 } from '../apps/web/src/artifact-links.ts';
+import {remainingAttachmentSlots} from '../apps/web/src/ambient-upload.ts';
 
 const origin = 'http://127.0.0.1:8780';
 const accountId = '0b5c5e2a-4b1e-4c84-9e39-1f6f0f9c2a11';
@@ -28,6 +29,15 @@ test('an email draft link carries its account and the exact draft ID', () => {
   assert.equal(artifactLinkTarget(origin + '/#artifacts/email_draft/account/' + Buffer.from('d').toString('base64url'), origin), undefined);
 });
 
+test('invalid provider draft IDs stay in text alongside valid links', () => {
+  const invalid = artifactHref({...draft, draftId: 'bad id'}, origin);
+  const valid = artifactHref({...draft, draftId: 'abc+1/2='}, origin);
+  const text = `(${invalid}) ${valid}。`;
+  const links = artifactLinks(text, origin);
+  assert.deepEqual(links.map(link => link.target), [{...draft, draftId: 'abc+1/2='}]);
+  assert.equal(withoutArtifactLinks(text, links), `(${invalid}) 。`);
+});
+
 test('a chat is opened at the message that carries an artifact last, by what has the shape Chat gives them', () => {
   const branchId = '3f2a9c41-7d5e-4b8a-9c21-2d4e6f8a0b13';
   const use = {threadId: documentId, branchId, messageId: 42};
@@ -38,6 +48,20 @@ test('a chat is opened at the message that carries an artifact last, by what has
     {...use, messageId: 1.5}, {...use, messageId: '42'}, {...use, messageId: undefined}]) {
     assert.equal(chatMessageHash(broken), undefined, JSON.stringify(broken));
   }
+});
+
+test('Ambient reserves slots for uploads and confirmations before consuming pasted links', () => {
+  const existing = artifactHref(document, origin);
+  const foreign = artifactHref(file, 'https://example.com/');
+  const next = artifactHref(file, origin);
+  const extra = artifactHref(draft, origin);
+  const text = `${existing} ${foreign} ${next}。 ${extra}`;
+  const slots = remainingAttachmentSlots(1, 4, 2);
+  assert.deepEqual(pasteArtifactLinks(text, origin, [document], slots), {
+    targets: [file], rest: `${existing} ${foreign} 。 ${extra}`, overflow: true,
+  });
+  assert.deepEqual(pasteArtifactLinks(extra, origin, [document], remainingAttachmentSlots(1, 5, 2)),
+    {targets: [], rest: extra, overflow: true});
 });
 
 test('the address of another site is not an internal link', () => {

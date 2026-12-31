@@ -16,6 +16,7 @@
 !packages/ui/TimeText.svelte
 !packages/ui/time-format.ts
 !packages/ui/schedule.ts
+!packages/ui/artifact-links.ts
 !packages/ui/ScheduleFields.svelte
 !packages/ui/ScheduleTarget.svelte
 !services/chat/Dockerfile

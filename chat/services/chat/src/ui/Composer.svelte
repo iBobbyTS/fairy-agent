@@ -5,7 +5,7 @@
   import '@agent/ui/composer.css';
   import { onDestroy, tick } from 'svelte';
   import { request, type ChatFile, type DraftArtifact, type ModelCatalog, type ModelChoice, type Thread, type ThreadPage } from './api';
-import { artifactKey, artifactLinks, withoutArtifactLinks, type ArtifactLinkTarget } from './artifact-links';
+  import { artifactKey, pasteChatArtifacts, type ArtifactLinkTarget } from './artifact-links';
   import IconButton from './IconButton.svelte';
   import Icon from './Icon.svelte';
   import ModelControls from './ModelControls.svelte';
@@ -174,7 +174,6 @@ import { artifactKey, artifactLinks, withoutArtifactLinks, type ArtifactLinkTarg
   // no longer exists stays as well and keeps the message from being sent until it is removed.
   async function attachLink(target: ArtifactLinkTarget) {
     const key = artifactKey(target);
-    if (artifacts.some(item => artifactKey(item) === key)) return;
     if (target.kind === 'email_draft') {
       artifacts = [...artifacts, target];
       onDraft?.(value, files, artifacts);
@@ -286,16 +285,17 @@ import { artifactKey, artifactLinks, withoutArtifactLinks, type ArtifactLinkTarg
       onclick={event => checkReference(event.currentTarget)}
       onblur={event => { if (!(event.relatedTarget instanceof HTMLElement && event.relatedTarget.closest('.ac-chat-reference-menu'))) referenceInput = undefined; }}
       onpaste={event => {
+        if (readOnly) return;
         const plain = event.clipboardData?.getData('text/plain') ?? '';
         const items = event.clipboardData?.files;
-        const links = disabled ? [] : artifactLinks(plain);
+        const paste = disabled ? undefined : pasteChatArtifacts(plain, artifacts);
         if (items?.length && !plain) event.preventDefault();
-        else if (links.length) event.preventDefault();
+        else if (paste?.targets.length) event.preventDefault();
         if (items?.length) add(items);
-        if (!links.length) return;
+        if (!paste?.targets.length) return;
         // The rest of the pasted text takes the place of the selection, as a paste would have written it.
         const field = event.currentTarget;
-        const rest = withoutArtifactLinks(plain, links);
+        const { rest } = paste;
         const start = field.selectionStart;
         const end = field.selectionEnd;
         value = value.slice(0, start) + rest + value.slice(end);
@@ -304,7 +304,7 @@ import { artifactKey, artifactLinks, withoutArtifactLinks, type ArtifactLinkTarg
           textarea?.focus();
           textarea?.setSelectionRange(start + rest.length, start + rest.length);
         });
-        for (const link of links) void attachLink(link.target);
+        for (const target of paste.targets) void attachLink(target);
       }}
       onkeydown={event => {
         if (event.isComposing || event.keyCode === 229) return;

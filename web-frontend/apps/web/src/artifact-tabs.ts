@@ -120,12 +120,17 @@ export function readArtifactTabs(storage: ArtifactTabStorage | undefined, scopeK
   const value = (stored as Record<string, unknown>)[scopeKey];
   if (!value || typeof value !== 'object' || Array.isArray(value)) return emptyArtifactTabs();
   const record = value as {tabs?: unknown; active?: unknown; preview?: unknown};
-  const tabs = Array.isArray(record.tabs) ? record.tabs.map(parseArtifactTab).filter((tab): tab is ArtifactTarget => Boolean(tab)) : [];
-  if (!tabs.length) return emptyArtifactTabs();
-  const active = typeof record.active === 'number' && Number.isInteger(record.active) && record.active >= 0 && record.active < tabs.length
-    ? record.active : 0;
-  const preview = typeof record.preview === 'number' && Number.isInteger(record.preview) && record.preview >= 0 && record.preview < tabs.length
-    ? record.preview : undefined;
+  if (!Array.isArray(record.tabs)) return emptyArtifactTabs();
+  const tabs: ArtifactTarget[] = [];
+  let active = 0;
+  let preview: number | undefined;
+  for (const [index, value] of record.tabs.entries()) {
+    const tab = parseArtifactTab(value);
+    if (!tab) continue;
+    if (index === record.active) active = tabs.length;
+    if (index === record.preview) preview = tabs.length;
+    tabs.push(tab);
+  }
   return withPreview({tabs, active}, preview);
 }
 
